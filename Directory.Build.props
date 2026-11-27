@@ -1,0 +1,35 @@
+<Project>
+  <PropertyGroup>
+    <Authors>YANGLI</Authors>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/mr-yangli/QuickRedis</PackageProjectUrl>
+    <RepositoryType>git</RepositoryType>
+    <RepositoryUrl>https://github.com/mr-yangli/QuickRedis.git</RepositoryUrl>
+
+    <TargetFrameworks>net11.0</TargetFrameworks>
+    <LangVersion>preview</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <InvariantGlobalization>false</InvariantGlobalization>
+
+    <Version>1.1.0</Version>
+    <PackageReadmeFile>quickredis-usage.md</PackageReadmeFile>
+    <PackageTags>redis;client;connection;high-performance;aot;sentinel;cluster</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)docs/quickredis-usage.md" Pack="true" PackagePath="/" Visible="false" />
+  </ItemGroup>
+
+  <!-- 库工程走 AOT/trim 门禁；测试、基准、示例显式关闭（沿用 sql/term 的家规） -->
+  <PropertyGroup Condition="'$(IsTestProject)' != 'true' and '$(OutputType)' != 'Exe'">
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+  </PropertyGroup>
+</Project>

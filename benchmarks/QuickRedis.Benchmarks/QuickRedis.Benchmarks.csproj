@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="BenchmarkDotNet" />
+    <PackageReference Include="FreeRedis" />
+    <PackageReference Include="SharpRedis" />
+    <ProjectReference Include="..\..\src\QuickRedis\QuickRedis.csproj" />
+  </ItemGroup>
+</Project>

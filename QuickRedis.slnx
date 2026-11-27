@@ -1,0 +1,15 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/QuickRedis/QuickRedis.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/QuickRedis.Tests/QuickRedis.Tests.csproj" />
+    <Project Path="tests/QuickRedis.Tests.AotSmoke/QuickRedis.Tests.AotSmoke.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/QuickRedis.Sample/QuickRedis.Sample.csproj" />
+  </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/QuickRedis.Benchmarks/QuickRedis.Benchmarks.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,10 @@
+bin/
+obj/
+.vs/
+.vscode/
+.scratch/
+TestResults/
+BenchmarkDotNet.Artifacts/
+.aot-smoke-out/
+*.user
+*.suo

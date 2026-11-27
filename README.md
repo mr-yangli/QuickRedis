@@ -1,0 +1,77 @@
+# QuickRedis
+
+高性能、AOT 友好的 Redis 连接客户端：单机 / 哨兵 / 集群 / 主从四种拓扑一套 API，零反射、span 编解码、完整命令集。
+
+MIT 协议。
+
+## 安装
+
+```bash
+dotnet add package QuickRedis
+```
+
+## 快速上手
+
+```csharp
+using QuickRedis;
+
+await using var redis = QuickRedisClient.Standalone("127.0.0.1:6379,defaultDatabase=0");
+
+await redis.SetAsync("key", "value", TimeSpan.FromMinutes(1));
+var value = await redis.GetAsync("key");
+
+await redis.HMSetAsync("user:1", new Dictionary<string, string>
+{
+    ["name"] = "alice",
+    ["age"] = "30"
+});
+var name = await redis.HGetAsync("user:1", "name");
+```
+
+四种拓扑：
+
+```csharp
+var standalone   = QuickRedisClient.Standalone("host:6379,password=...,defaultDatabase=9");
+var sentinel     = QuickRedisClient.Sentinel("mymaster", "s1:26379", "s2:26379");
+var cluster      = QuickRedisClient.Cluster("n1:6379", "n2:6379", "n3:6379");
+var masterReplica= QuickRedisClient.MasterReplica("master:6379", "replica1:6379");
+```
+
+## 特性
+
+- **四种拓扑**：单机、哨兵（自动发现主/从、故障切换刷新）、集群（CRC16 槽位、MOVED/ASK 重定向）、主从（写主读从、轮询）。
+- **AOT / trimming 干净**：RESP 编解码基于 `IBufferWriter<byte>` / `Span<byte>` / `Utf8Formatter`，无反射、无动态代码；库工程开启 `IsAotCompatible` 与 trim/single-file/AOT 分析器，Native AOT 冒烟真发布真运行。
+- **完整命令**：String / Hash / List / Set / SortedSet / Key / Script / Bitmap / HyperLogLog / Geo / Stream / Server / PubSub（频道+模式）/ Transaction（WATCH）/ Pipeline / SCAN 家族。
+- **二进制友好**：`RedisValueInput` 联合类型（string / byte[] / Memory / Span 隐式转换），二进制值无需中间字符串。
+- **连接池**：节点独立池、最小/最大连接数、失败连接直接丢弃、命令串行化保证 RESP 顺序；TLS（`ssl=true`）与连接超时生效。
+- **异步优先**：全链路 `ValueTask` + `CancellationToken`，同步场景可直接使用同一 API。
+
+## 构建、测试与基准
+
+```bash
+dotnet build QuickRedis.slnx -c Release
+
+# 测试（直接运行测试 exe；默认本机 127.0.0.1:6379 db12）
+./tests/QuickRedis.Tests/bin/Release/net11.0/QuickRedis.Tests.exe
+
+# 指向其它服务器（高版本命令按服务器版本自动跳过，低版本不会误报）
+QUICKREDIS_TEST_CONNECTION="192.168.0.228:6379,defaultDatabase=12" \
+  ./tests/QuickRedis.Tests/bin/Release/net11.0/QuickRedis.Tests.exe
+
+# 基准（需 Redis，默认 127.0.0.1:6379 db12，可用 QUICKREDIS_BENCH_CONNECTION 覆盖）
+dotnet run -c Release --project benchmarks/QuickRedis.Benchmarks -- --job short
+
+# Native AOT 冒烟（需安装 AOT toolchain）
+./scripts/run-aot-smoke.ps1
+```
+
+基准对比 FreeRedis，数据以本机实测为准；未实测的性能结论不写入文档。
+
+## 文档
+
+- [使用文档](docs/quickredis-usage.md)
+- [变更记录](CHANGELOG.md)
+
+## License
+
+MIT

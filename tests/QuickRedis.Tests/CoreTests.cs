@@ -1,0 +1,151 @@
+using System.Buffers;
+using System.Text;
+using QuickRedis;
+using QuickRedis.Internal;
+
+namespace QuickRedis.Tests;
+
+public class CoreTests
+{
+    [Fact]
+    public void connection_string_parses_all_options()
+    {
+        RedisEndPoint ep = RedisEndPoint.Parse(
+            "example.com:6380,password=pwd,user=usr,defaultDatabase=7,minPoolSize=2,maxPoolSize=64,connectTimeout=1234,receiveTimeout=2345,ssl=true"
+        );
+
+        Assert.Equal("example.com", ep.Host);
+        Assert.Equal(6380, ep.Port);
+        Assert.Equal("pwd", ep.Password);
+        Assert.Equal("usr", ep.User);
+        Assert.Equal(7, ep.Database);
+        Assert.Equal(2, ep.MinPoolSize);
+        Assert.Equal(64, ep.MaxPoolSize);
+        Assert.Equal(1234, ep.ConnectTimeoutMs);
+        Assert.Equal(2345, ep.ReceiveTimeoutMs);
+        Assert.True(ep.Ssl);
+    }
+
+    [Fact]
+    public void resp_command_encoding_is_valid()
+    {
+        byte[] encoded = RespWriter.Encode("SET", "key", "value");
+        Assert.Equal("*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n", Encoding.UTF8.GetString(encoded));
+    }
+
+    [Fact]
+    public void resp_command_supports_utf8_values()
+    {
+        byte[] encoded = RespWriter.Encode("SET", "键", "值");
+        Assert.Contains("$3\r\n键\r\n", Encoding.UTF8.GetString(encoded));
+    }
+
+    [Fact]
+    public void slot_uses_hash_tag()
+    {
+        int a = RedisSlot.GetSlot(Encoding.UTF8.GetBytes("user:{1000}:profile"));
+        int b = RedisSlot.GetSlot(Encoding.UTF8.GetBytes("user:{1000}:settings"));
+        int c = RedisSlot.GetSlot(Encoding.UTF8.GetBytes("user:{2000}:profile"));
+
+        Assert.Equal(a, b);
+        Assert.NotEqual(a, c);
+    }
+
+    [Fact]
+    public void redis_value_conversions()
+    {
+        Assert.True(RedisValue.Null.IsNull);
+        Assert.Equal(42, new RedisValue(Encoding.UTF8.GetBytes("42")).ToInt64());
+        Assert.True(new RedisValue(Encoding.UTF8.GetBytes("1")).ToBoolean());
+        RedisValue ok = "OK";
+        Assert.Equal("OK", ok.ToString());
+    }
+
+    [Fact]
+    public void topology_factories_set_kind()
+    {
+        Assert.Equal(RedisTopology.Standalone, RedisOptions.Standalone("127.0.0.1:6379").Topology);
+        Assert.Equal(RedisTopology.MasterReplica, RedisOptions.MasterReplica("m:6379", "s:6379").Topology);
+        Assert.Equal(RedisTopology.Sentinel, RedisOptions.Sentinel("mymaster", "s1:26379").Topology);
+        Assert.Equal(RedisTopology.Cluster, RedisOptions.Cluster("n1:6379", "n2:6379").Topology);
+    }
+
+    [Fact]
+    public async Task encode_inputs_long_cjk_char_memory_roundtrips()
+    {
+        // 回归：WriteBulk(char span) 曾按 GetMaxByteCount 预留 scratch，长文本/CJK 会溢出。
+        string longValue = new string('键', 500) + new string('a', 500);
+        byte[] encoded = RespWriter.EncodeInputs("SET", "key", longValue.AsMemory());
+
+        using var stream = new MemoryStream(encoded);
+        var reader = new RespReader(stream);
+        RedisResult result = await reader.ReadAsync();
+
+        Assert.True(result.IsArray);
+        RedisResult[] parts = result.AsArray();
+        Assert.Equal(3, parts.Length);
+        Assert.Equal("SET", parts[0].AsValue().ToString());
+        Assert.Equal("key", parts[1].AsValue().ToString());
+        Assert.Equal(longValue, parts[2].AsValue().ToString());
+    }
+
+    [Fact]
+    public async Task encode_inputs_binary_roundtrips()
+    {
+        byte[] payload = [0, 1, 2, 255, 254, 13, 10];
+        byte[] encoded = RespWriter.EncodeInputs("SET", "key", payload);
+
+        using var stream = new MemoryStream(encoded);
+        var reader = new RespReader(stream);
+        RedisResult result = await reader.ReadAsync();
+
+        RedisResult[] parts = result.AsArray();
+        Assert.Equal(payload, parts[2].AsValue().ToArray());
+    }
+
+    [Fact]
+    public void value_input_is_null_or_empty_semantics()
+    {
+        Assert.True(RedisValueInput.Empty.IsNullOrEmpty);
+        Assert.True(new RedisValueInput("").IsNullOrEmpty);
+        Assert.False(new RedisValueInput("x").IsNullOrEmpty);
+        Assert.True(new RedisValueInput(ReadOnlyMemory<char>.Empty).IsNullOrEmpty);
+        Assert.True(new RedisValueInput(ReadOnlyMemory<byte>.Empty).IsNullOrEmpty);
+        Assert.False(new RedisValueInput(new byte[] { 1 }).IsNullOrEmpty);
+        Assert.False(new RedisValueInput("abc".AsMemory()).IsNullOrEmpty);
+    }
+
+    [Fact]
+    public async Task set_rejects_keepTtl_conflicts()
+    {
+        await using var client = QuickRedisClient.Standalone("127.0.0.1:6379");
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.SetAsync("k", "v", TimeSpan.FromSeconds(1), keepTtl: true).AsTask());
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.SetAsync("k", "v", onlyIfNotExists: true, keepTtl: true).AsTask());
+    }
+
+    [Fact]
+    public async Task getex_rejects_expiry_with_persist()
+    {
+        await using var client = QuickRedisClient.Standalone("127.0.0.1:6379");
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.GetExAsync("k", TimeSpan.FromSeconds(1), persist: true).AsTask());
+    }
+
+    [Fact]
+    public async Task zrangebyscore_requires_full_limit()
+    {
+        await using var client = QuickRedisClient.Standalone("127.0.0.1:6379");
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.ZRangeByScoreAsync("k", "-inf", "+inf", offset: 0).AsTask());
+    }
+
+    [Fact]
+    public async Task bitpos_requires_full_range()
+    {
+        await using var client = QuickRedisClient.Standalone("127.0.0.1:6379");
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.BitPosAsync("k", true, start: 0).AsTask());
+    }
+}
