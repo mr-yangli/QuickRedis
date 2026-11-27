@@ -128,6 +128,35 @@ internal static class RespWriter
     }
 
     /// <summary>
+    /// 管道批量编码：所有命令直接写进同一块缓冲，只产生一次精确大小复制（而非每命令一个 byte[]）。
+    /// </summary>
+    public static byte[] EncodeBatch(IReadOnlyList<string[]> commands)
+    {
+        int sizeHint = 64;
+        for (int i = 0; i < commands.Count; i++)
+        {
+            string[] arguments = commands[i];
+            sizeHint += arguments.Sum(a => Encoding.UTF8.GetByteCount(a)) * 2 + arguments.Length * 40;
+        }
+
+        byte[] rented = ArrayPool<byte>.Shared.Rent(sizeHint);
+        try
+        {
+            var writer = new PooledBufferWriter(rented);
+            for (int i = 0; i < commands.Count; i++)
+            {
+                WriteCommand(writer, commands[i]);
+            }
+
+            return writer.WrittenSpan.ToArray();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>
     /// 用联合类型参数编码命令：每个参数可为 string / byte[] / Memory / Span。
     /// </summary>
     public static byte[] EncodeInputs(params RedisValueInput[] arguments)
@@ -270,20 +299,52 @@ internal sealed class RespReader(Stream stream)
         int written = 0;
         while (true)
         {
-            int b = await ReadByteAsync(cancellationToken);
-            if (b == '\r')
+            if (_position == _length)
             {
-                await ExpectAsync((byte)'\n', cancellationToken);
-                return written;
+                await FillAsync(cancellationToken);
             }
 
-            if (written >= _line.Length)
+            // 缓冲内整段扫描 CRLF，避免逐字节读取（管道回复密集时是热点）。
+            ReadOnlySpan<byte> available = _buffer.AsSpan(_position, _length - _position);
+            int lf = available.IndexOf((byte)'\n');
+            if (lf >= 0)
             {
-                // 长行（如长错误消息、INFO 字段）动态扩容，避免固定 256 字节上限。
-                Array.Resize(ref _line, _line.Length * 2);
+                if (lf == 0)
+                {
+                    // '\r' 位于上一块缓冲末尾：行内容已并入 _line，校验最后字节即可。
+                    if (written == 0 || _line[written - 1] != (byte)'\r')
+                    {
+                        throw new InvalidDataException("RESP 行缺少 CRLF 结尾");
+                    }
+
+                    _position += 1;
+                    return written - 1;
+                }
+
+                if (available[lf - 1] != (byte)'\r')
+                {
+                    throw new InvalidDataException("RESP 行缺少 CRLF 结尾");
+                }
+
+                int lineLength = lf - 1;
+                EnsureLineCapacity(written + lineLength);
+                available[..lineLength].CopyTo(_line.AsSpan(written));
+                _position += lf + 1;
+                return written + lineLength;
             }
 
-            _line[written++] = (byte)b;
+            EnsureLineCapacity(written + available.Length);
+            available.CopyTo(_line.AsSpan(written));
+            written += available.Length;
+            _position = _length;
+        }
+    }
+
+    private void EnsureLineCapacity(int required)
+    {
+        if (required > _line.Length)
+        {
+            Array.Resize(ref _line, Math.Max(_line.Length * 2, required));
         }
     }
 

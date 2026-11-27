@@ -6,6 +6,5 @@
     <PackageVersion Include="BenchmarkDotNet" Version="0.16.0-preview.2" />
     <PackageVersion Include="xunit.v3" Version="4.0.3" />
     <PackageVersion Include="FreeRedis" Version="1.5.5" />
-    <PackageVersion Include="SharpRedis" Version="1.0.1" />
   </ItemGroup>
 </Project>

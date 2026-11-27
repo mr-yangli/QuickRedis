@@ -16,7 +16,7 @@ host:port,password=...,user=...,defaultDatabase=9,minPoolSize=1,maxPoolSize=32,c
 
 ## 连接模型
 
-- **多路复用（默认）**：普通命令在节点的一组共享连接上执行——命令入 FIFO 队列，连接空闲时由调用方直接写（单发无额外调度），并发积压时由写循环合并成一次 `write`；单一读循环按序把回复交给对应命令。并发请求天然批处理；取消只放弃该命令的等待，回复仍被按序消费，不影响连接和其他命令。
+- **多路复用（默认）**：普通命令在节点的一组共享连接上执行——命令入 FIFO 待答队列；连接空闲且近期无积压时由调用方直接写（单发零额外调度），并发积压时交给写循环合并成一次 `write`（阻塞前短暂自旋，持续负载下少一次唤醒）；单一读循环按序把回复交给对应命令。在途命令用 `IValueTaskSource` 承载完成，不产生 Task/TCS 分配。取消只放弃该命令的等待，回复仍被按序消费，不影响连接和其他命令；服务端错误按命令隔离。
 - **独占连接**：事务（MULTI/EXEC）、订阅者、阻塞命令（BLPOP/BRPOP、BLOCK 的 XREAD/XREADGROUP）各占一条专用连接，避免阻塞读卡住共享连接的应答队列。独占连接仍是串行一问一答。
 
 ## 拓扑口径
@@ -49,6 +49,8 @@ host:port,password=...,user=...,defaultDatabase=9,minPoolSize=1,maxPoolSize=32,c
 | Pipeline | `PipelineAsync(IReadOnlyList<string[]>)` |
 
 版本提示：GETDEL / GETEX / LMOVE / SMISMEMBER / ZMSCORE / ZRANDMEMBER / HRANDFIELD / COPY / SET KEEPTTL 需 Redis 6.2+（LPOS 6.0.6+、KEEPTTL 6.0+）；EXPIRETIME / PEXPIRETIME / SINTERCARD 需 7.0+；阻塞命令的小数超时需 6.0+。低版本服务端会返回 `ERR unknown command`，以 `RedisServerException` 抛出。
+
+值语义提示：`Ttl` 返回毫秒（PTTL），-1 永不过期、-2 不存在；`ExpireTime` / `PExpireTime` 返回过期 Unix 时间戳，语义同上；`XAdd` 返回条目 ID 字符串（如 `1638126030001-0`）。
 
 ## 值与二进制
 
@@ -99,6 +101,135 @@ do
 }
 while (cursor != 0);
 ```
+
+## 常用场景
+
+### 分布式锁
+
+SET NX PX 获取，Lua 属主校验释放（防止误删他人锁），需要长任务时加看门狗续期：
+
+```csharp
+string token = Guid.NewGuid().ToString("N");
+bool acquired = await redis.SetAsync("lock:order:1", token, TimeSpan.FromSeconds(10), onlyIfNotExists: true);
+try
+{
+    // ... 临界区 ...
+}
+finally
+{
+    if (acquired)
+    {
+        await redis.EvalAsync(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+            ["lock:order:1"], [token]);
+    }
+}
+
+// 续期（看门狗）：仍持有才延长
+await redis.EvalAsync(
+    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end",
+    ["lock:order:1"], [token, "10000"]);
+```
+
+### 事务与 WATCH 乐观锁
+
+```csharp
+// 原子转账
+await using (var tx = await redis.BeginTransactionAsync())
+{
+    tx.Queue(["DECRBY", "acct:from", "30"]).Queue(["INCRBY", "acct:to", "30"]);
+    await tx.ExecAsync();
+}
+
+// CAS：WATCH 后写入冲突则 ExecAsync 返回 null，重试
+while (true)
+{
+    long observed = (await redis.GetAsync("cart:1:qty")).ToInt64();
+    await using var tx = await redis.BeginTransactionAsync(["cart:1:qty"]);
+    tx.Queue(["SET", "cart:1:qty", (observed + 1).ToString(CultureInfo.InvariantCulture)]);
+    if (await tx.ExecAsync() is not null)
+    {
+        break;
+    }
+}
+```
+
+未 Exec/Discard 就 Dispose 会自动 DISCARD，MULTI 状态不会泄漏回连接池。
+
+### 批量导入
+
+```csharp
+// Hash：分块 HMSet
+for (int i = 0; i < fields.Count; i += 500)
+{
+    await redis.HMSetAsync("big:hash", fields.Skip(i).Take(500).ToDictionary(f => f.Key, f => (RedisValueInput)f.Value));
+}
+
+// 多键：管道分块（EncodeBatch 单缓冲合并写）
+for (int i = 0; i < commands.Length; i += 100)
+{
+    await redis.PipelineAsync(commands[i..Math.Min(i + 100, commands.Length)]);
+}
+
+// 清理用 Unlink（异步回收，不阻塞服务端）
+await redis.UnlinkAsync("big:hash");
+```
+
+### 限流计数器
+
+```csharp
+long hits = await redis.IncrAsync("rl:api:1m");
+if (hits == 1)
+{
+    await redis.ExpireAsync("rl:api:1m", TimeSpan.FromMinutes(1));
+}
+bool allowed = hits <= 100;
+```
+
+## 性能实测
+
+同机对比（2026-11-27，Windows 11 / Ryzen 7 5700G / .NET 11 / 本机 Redis 5.0.14 db12，
+BenchmarkDotNet 0.16 InProcess，5 预热 + 10 迭代；数字为单次操作均值与分配）：
+
+| 场景 | QuickRedis | SharpRedis | FreeRedis |
+|---|--:|--:|--:|
+| GET 单发 | **47.2 µs** / 1.79 KB | 68.1 µs / 1.37 KB | 59.6 µs / 3.79 KB |
+| SET 单发 | **46.5 µs** / 2.27 KB | 51.0 µs / 1.63 KB | 57.9 µs / 3.12 KB |
+| 32 并发 GET | 134.2 µs | 121.1 µs | 1897.9 µs |
+| 100 条管道 GET | **142.8 µs** / 22.1 KB | 147.2 µs / 15.0 KB | — |
+
+单命令延迟与分配 QuickRedis 最优；并发/管道吞吐与 SharpRedis 同量级（差距 ≤1.1×，且远低于本机服务端单线程处理带来的公共下限），两者都大幅领先 FreeRedis。表中 SharpRedis 列来自临时加入对照包的一次性测量，仓库基准默认只内置 FreeRedis 基线；换服务器/平台数字会变，复跑基准即可：`dotnet run -c Release --project benchmarks/QuickRedis.Benchmarks`。
+
+## 测试覆盖
+
+共 60 个测试（xunit.v3，直接运行测试 exe），分四册 + AOT 冒烟：
+
+| 册 | 内容 |
+|---|---|
+| CoreTests | 连接串解析、RESP 编解码（含长 CJK/二进制）、CRC16 槽位、值转换、参数校验、`IRedisClient` 接口实现 |
+| ConcurrencyTests | 并发计数/读写隔离/哈希字段并发/管道保序 |
+| CommandTests | 全命令族真机往返（String/Hash/List/Set/ZSet/Key/Bitmap/HLL/Geo/Stream/Server/PubSub/事务） |
+| MultiplexTests | 单连接并发 FIFO 配对、错误按命令隔离、管道保序与健康 |
+| ScenarioTests | 分布式锁互斥/属主/过期/续期、原子转账、WATCH CAS、5000 字段/2000 成员批量、1MB 大 value、限流 |
+
+6.2+/7.0 才有的命令按服务器版本动态跳过（本机 5.0.14 跳 6 个，192.168.0.228 的 7.4.9 全跑）。测试目标用 `QUICKREDIS_TEST_CONNECTION` 覆盖，默认 `127.0.0.1:6379,defaultDatabase=12`。
+
+## 依赖注入与抽象
+
+`IRedisClient` 覆盖客户端全部命令面；`QuickRedisClient` 是其唯一实现（线程安全，内部连接池），一个拓扑注册一个单例：
+
+```csharp
+// Program.cs（Microsoft.Extensions.DependencyInjection）
+builder.Services.AddSingleton<IRedisClient>(sp =>
+    QuickRedisClient.Standalone(sp.GetRequiredService<IConfiguration>().GetConnectionString("Redis")!));
+```
+
+要点：
+
+- 用**工厂委托**注册；`AddSingleton<IRedisClient>(实例)` 容器不会负责释放，连接池不会在应用停止时关闭。容器在关闭时会对 `IAsyncDisposable` 调用 `DisposeAsync`（.NET 8+）。
+- 多实例用 keyed services：`AddKeyedSingleton<IRedisClient>("session", (sp, _) => QuickRedisClient.Standalone(csSession))`，消费端 `[FromKeyedServices("session")]`。
+- 其它拓扑换成对应工厂：`Cluster(...)` / `Sentinel(...)` / `MasterReplica(...)` / `Create(RedisOptions)`。
+- 单元测试替身直接实现 `IRedisClient`，或集成测试连真实实例（参考 `tests/QuickRedis.Tests`）。
 
 ## AOT 家规
 

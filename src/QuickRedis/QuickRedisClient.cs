@@ -7,7 +7,7 @@ namespace QuickRedis;
 /// <summary>
 /// QuickRedis 客户端：支持单机、哨兵、集群、主从四种拓扑，完整命令集，AOT 友好。
 /// </summary>
-public sealed partial class QuickRedisClient : IAsyncDisposable
+public sealed partial class QuickRedisClient : IRedisClient
 {
     private readonly ITopologyRouter _router;
     private readonly bool _ownsRouter;

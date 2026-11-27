@@ -371,7 +371,8 @@ public sealed partial class QuickRedisClient
         int slot = RedisSlot.GetSlot(routeBytes[..routeWritten]);
         RedisConnectionPool pool = await _router.ResolveAsync(false, slot, cancellationToken);
         RedisResult[] results = await pool.SendBatchAsync(
-            commands.Select(c => RespWriter.Encode(c)).ToArray(),
+            RespWriter.EncodeBatch(commands),
+            commands.Count,
             cancellationToken
         );
 

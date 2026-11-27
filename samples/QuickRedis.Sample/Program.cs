@@ -1,8 +1,6 @@
 using QuickRedis;
 
-
-
-// 单机：直接传 FreeRedis 兼容连接串
+// 单机
 await using var client = QuickRedisClient.Standalone("127.0.0.1:6379,defaultDatabase=12");
 
 if (!await client.PingAsync())

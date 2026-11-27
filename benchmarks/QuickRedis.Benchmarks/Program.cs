@@ -5,7 +5,6 @@ using BenchmarkDotNet.Jobs;
 using BenchmarkDotNet.Running;
 using BenchmarkDotNet.Toolchains.InProcess.Emit;
 using QuickRedis;
-using SharpRedis;
 
 // FreeRedis 包内程序集未标记 optimized；BDN 生成的子进程也会继承多目标 props。
 // 沿用 QuickJob 基准的家规：禁用优化校验 + InProcess 工具链。
@@ -30,7 +29,6 @@ public class ClientBenchmarks
 
     private QuickRedisClient? _quick;
     private FreeRedis.RedisClient? _free;
-    private Redis? _sharp;
 
     [GlobalSetup]
     public async Task SetupAsync()
@@ -39,9 +37,6 @@ public class ClientBenchmarks
                     ?? "127.0.0.1:6379,defaultDatabase=12";
         _quick = QuickRedisClient.Standalone(cs);
         _free = new FreeRedis.RedisClient(cs);
-        _sharp = Redis.UseStandalone(
-            Environment.GetEnvironmentVariable("SHARPREDIS_BENCH_CONNECTION")
-            ?? "host=127.0.0.1,port=6379,database=12");
         await _quick.PingAsync();
     }
 
@@ -54,7 +49,6 @@ public class ClientBenchmarks
         }
 
         _free?.Dispose();
-        _sharp?.Dispose();
     }
 
     [Benchmark(Baseline = true)]
@@ -64,16 +58,10 @@ public class ClientBenchmarks
     public async Task<long> QuickRedis_GetAsync() => (await _quick!.GetAsync("bench:key")).ToInt64();
 
     [Benchmark]
-    public async Task SharpRedis_GetAsync() => await _sharp!.String.GetAsync("bench:key");
-
-    [Benchmark]
     public async Task FreeRedis_SetAsync() => await _free!.SetAsync("bench:key", "123");
 
     [Benchmark]
     public async Task QuickRedis_SetAsync() => await _quick!.SetAsync("bench:key", "123");
-
-    [Benchmark]
-    public async Task SharpRedis_SetAsync() => await _sharp!.String.SetAsync("bench:key", "123");
 
     private const int Concurrency = 32;
 
@@ -89,27 +77,9 @@ public class ClientBenchmarks
         await Task.WhenAll(Enumerable.Range(0, Concurrency).Select(_ => _free!.GetAsync("bench:key")));
     }
 
-    [Benchmark]
-    public async Task SharpRedis_ConcurrentGet32()
-    {
-        await Task.WhenAll(Enumerable.Range(0, Concurrency).Select(async _ => await _sharp!.String.GetAsync("bench:key")));
-    }
-
     private static readonly string[][] PipelineCommands =
         Enumerable.Range(0, 100).Select(_ => new[] { "GET", "bench:key" }).ToArray();
 
     [Benchmark]
     public async Task QuickRedis_Pipeline100() => await _quick!.PipelineAsync(PipelineCommands);
-
-    [Benchmark]
-    public async Task SharpRedis_Pipeline100()
-    {
-        using var pipe = _sharp!.StartPipelining();
-        for (int i = 0; i < PipelineCommands.Length; i++)
-        {
-            _ = pipe.String.Get("bench:key");
-        }
-
-        await pipe.ExecutePipeliningAsync();
-    }
 }

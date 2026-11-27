@@ -20,7 +20,7 @@ internal sealed class RedisConnection : IAsyncDisposable
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _enqueueLock = new();
     private readonly ConcurrentQueue<PendingCommand> _pending = [];
-    private readonly Queue<(PendingCommand Pending, byte[] Command)> _unsent = new();
+    private readonly Queue<byte[]> _unsent = new();
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly SemaphoreSlim _wake = new(0);
     private readonly CancellationTokenSource _loopCts = new();
@@ -158,12 +158,53 @@ internal sealed class RedisConnection : IAsyncDisposable
                 var pending = new PendingCommand(asyncCompletion);
                 pendings[i] = pending;
                 _pending.Enqueue(pending);
-                _unsent.Enqueue((pending, commands[i]));
+                _unsent.Enqueue(commands[i]);
             }
         }
 
         await TryInlineFlushAsync(inline);
+        return await AwaitBatchAsync(pendings, cancellationToken);
+    }
 
+    /// <summary>
+    /// 预合并的管道缓冲：N 条命令一个 byte[]，只入队一次写（回复仍按 N 个等待者配对）。
+    /// </summary>
+    public async ValueTask<RedisResult[]> SendBatchMultiplexedAsync(
+        byte[] encodedBatch,
+        int commandCount,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (commandCount == 0)
+        {
+            return [];
+        }
+
+        var pendings = new PendingCommand[commandCount];
+        bool inline;
+        lock (_enqueueLock)
+        {
+            ThrowIfFaulted();
+            bool idle = _pending.Count == 0;
+            UpdateBurstScore(idle);
+            inline = idle;
+            bool asyncCompletion = !idle;
+            for (int i = 0; i < commandCount; i++)
+            {
+                var pending = new PendingCommand(asyncCompletion);
+                pendings[i] = pending;
+                _pending.Enqueue(pending);
+            }
+
+            _unsent.Enqueue(encodedBatch);
+        }
+
+        await TryInlineFlushAsync(inline);
+        return await AwaitBatchAsync(pendings, cancellationToken);
+    }
+
+    private static async ValueTask<RedisResult[]> AwaitBatchAsync(PendingCommand[] pendings, CancellationToken cancellationToken)
+    {
         var results = new RedisResult[pendings.Length];
         for (int i = 0; i < pendings.Length; i++)
         {
@@ -187,7 +228,7 @@ internal sealed class RedisConnection : IAsyncDisposable
             inline = idle && _burstScore == 0;
             pending = new PendingCommand(!idle);
             _pending.Enqueue(pending);
-            _unsent.Enqueue((pending, command));
+            _unsent.Enqueue(command);
         }
 
         return (pending, inline);
@@ -242,7 +283,7 @@ internal sealed class RedisConnection : IAsyncDisposable
             int index = 0;
             while (_unsent.Count > 0)
             {
-                commands[index++] = _unsent.Dequeue().Command;
+                commands[index++] = _unsent.Dequeue();
             }
         }
 
@@ -281,7 +322,11 @@ internal sealed class RedisConnection : IAsyncDisposable
         {
             while (!_loopCts.IsCancellationRequested)
             {
-                await _wake.WaitAsync(_loopCts.Token);
+                if (!SpinWaitForSignal())
+                {
+                    await _wake.WaitAsync(_loopCts.Token);
+                }
+
                 Interlocked.Exchange(ref _flushRequested, 0);
                 if (!_writeGate.Wait(0, _loopCts.Token))
                 {
@@ -319,6 +364,29 @@ internal sealed class RedisConnection : IAsyncDisposable
         {
             FailAll(ex);
         }
+    }
+
+    private bool SpinWaitForSignal()
+    {
+        // 持续负载下短暂自旋探测新命令，避免每批一次线程池唤醒；很快让出，空闲时不烧 CPU。
+        for (int i = 0; i < 48 && !_loopCts.IsCancellationRequested; i++)
+        {
+            if (Volatile.Read(ref _flushRequested) == 1)
+            {
+                return true;
+            }
+
+            if (i < 24)
+            {
+                Thread.SpinWait(8);
+            }
+            else
+            {
+                Thread.Yield();
+            }
+        }
+
+        return Volatile.Read(ref _flushRequested) == 1;
     }
 
     private async Task ReadLoopAsync()
@@ -648,6 +716,12 @@ internal sealed class RedisConnectionPool(RedisEndPoint endPoint) : IAsyncDispos
     {
         RedisConnection connection = await PickSharedAsync(cancellationToken);
         return await connection.SendBatchMultiplexedAsync(commands, cancellationToken);
+    }
+
+    public async ValueTask<RedisResult[]> SendBatchAsync(byte[] encodedBatch, int commandCount, CancellationToken cancellationToken = default)
+    {
+        RedisConnection connection = await PickSharedAsync(cancellationToken);
+        return await connection.SendBatchMultiplexedAsync(encodedBatch, commandCount, cancellationToken);
     }
 
     private async ValueTask<RedisConnection> PickSharedAsync(CancellationToken cancellationToken)

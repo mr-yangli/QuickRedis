@@ -1,0 +1,387 @@
+namespace QuickRedis;
+
+/// <summary>
+/// Redis 客户端抽象：QuickRedisClient 的接口视图，便于依赖注入与测试替身。
+/// 一个拓扑注册一个单例即可（内部连接池线程安全）；释放交由容器 DisposeAsync。
+/// 构造入口仍用 QuickRedisClient 的静态工厂（Standalone / Sentinel / Cluster / MasterReplica / Create）。
+/// </summary>
+public interface IRedisClient : IAsyncDisposable
+{
+    RedisTopology Topology { get; }
+
+    // ---- String ------------------------------------------------------------------------
+
+    ValueTask<RedisValue> GetAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> SetAsync(
+        string key,
+        RedisValueInput value,
+        TimeSpan? expiry = null,
+        bool onlyIfNotExists = false,
+        bool keepTtl = false,
+        CancellationToken cancellationToken = default
+    );
+
+    ValueTask<bool> SetNxAsync(string key, RedisValueInput value, int expireSeconds, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> SetExAsync(string key, RedisValueInput value, TimeSpan expiry, CancellationToken cancellationToken = default);
+
+    ValueTask<long> IncrAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<long> IncrByAsync(string key, long value, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> IncrByFloatAsync(string key, double value, CancellationToken cancellationToken = default);
+
+    ValueTask<long> DecrAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<long> DecrByAsync(string key, long value, CancellationToken cancellationToken = default);
+
+    ValueTask<long> AppendAsync(string key, RedisValueInput value, CancellationToken cancellationToken = default);
+
+    ValueTask<long> StrLenAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> GetSetAsync(string key, RedisValueInput value, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> GetDelAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> GetExAsync(string key, TimeSpan? expiry = null, bool persist = false, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> GetRangeAsync(string key, long start, long end, CancellationToken cancellationToken = default);
+
+    ValueTask<long> SetRangeAsync(string key, long offset, RedisValueInput value, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> MGetAsync(IEnumerable<string> keys, CancellationToken cancellationToken = default);
+
+    ValueTask MSetAsync(IEnumerable<KeyValuePair<string, RedisValueInput>> items, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> MSetNxAsync(IEnumerable<KeyValuePair<string, RedisValueInput>> items, CancellationToken cancellationToken = default);
+
+    // ---- Hash --------------------------------------------------------------------------
+
+    ValueTask<RedisValue> HGetAsync(string key, string field, CancellationToken cancellationToken = default);
+
+    ValueTask<long> HSetAsync(string key, string field, RedisValueInput value, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> HSetNxAsync(string key, string field, RedisValueInput value, CancellationToken cancellationToken = default);
+
+    ValueTask HMSetAsync(string key, IReadOnlyDictionary<string, RedisValueInput> fields, CancellationToken cancellationToken = default);
+
+    ValueTask HMSetAsync(string key, IReadOnlyDictionary<string, string> fields, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> HMGetAsync(string key, IEnumerable<string> fields, CancellationToken cancellationToken = default);
+
+    ValueTask<Dictionary<string, RedisValue>> HGetAllAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<long> HDelAsync(string key, params string[] fields);
+
+    ValueTask<long> HDelAsync(string key, IEnumerable<string> fields, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> HExistsAsync(string key, string field, CancellationToken cancellationToken = default);
+
+    ValueTask<long> HLenAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> HKeysAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> HValsAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<long> HIncrByAsync(string key, string field, long value, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> HIncrByFloatAsync(string key, string field, double value, CancellationToken cancellationToken = default);
+
+    ValueTask<long> HStrLenAsync(string key, string field, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> HRandFieldAsync(string key, int count, bool withValues = false, CancellationToken cancellationToken = default);
+
+    ValueTask<(long Cursor, RedisValue[] Items)> HScanAsync(string key, long cursor = 0, string? match = null, long? count = null, CancellationToken cancellationToken = default);
+
+    // ---- Key ---------------------------------------------------------------------------
+
+    ValueTask<long> DelAsync(params string[] keys);
+
+    ValueTask<long> UnlinkAsync(params string[] keys);
+
+    ValueTask<bool> ExistsAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<long> ExistsManyAsync(IEnumerable<string> keys, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> ExpireAsync(string key, TimeSpan expiry, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> ExpireAtAsync(string key, DateTimeOffset when, CancellationToken cancellationToken = default);
+
+    ValueTask<long> ExpireTimeAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<long> PExpireTimeAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> PersistAsync(string key, CancellationToken cancellationToken = default);
+
+    /// <summary>剩余存活时间（毫秒，PTTL）：-1 永不过期，-2 不存在。</summary>
+    ValueTask<long> TtlAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> TypeAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> RenameAsync(string key, string newKey, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> RenameNxAsync(string key, string newKey, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> KeysAsync(string pattern, CancellationToken cancellationToken = default);
+
+    ValueTask<(long Cursor, RedisValue[] Items)> ScanAsync(long cursor = 0, string? match = null, long? count = null, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> RandomKeyAsync(CancellationToken cancellationToken = default);
+
+    ValueTask<long> TouchAsync(params string[] keys);
+
+    ValueTask<bool> CopyAsync(string source, string destination, bool replace = false, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> DumpAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> RestoreAsync(string key, long ttlMilliseconds, RedisValueInput payload, bool replace = false, CancellationToken cancellationToken = default);
+
+    // ---- List --------------------------------------------------------------------------
+
+    ValueTask<long> LPushAsync(string key, params string[] values);
+
+    ValueTask<long> RPushAsync(string key, params string[] values);
+
+    ValueTask<long> LPushXAsync(string key, params string[] values);
+
+    ValueTask<long> RPushXAsync(string key, params string[] values);
+
+    ValueTask<RedisValue> LPopAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> RPopAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<(string Key, RedisValue Value)?> BLPopAsync(IEnumerable<string> keys, double timeoutSeconds, CancellationToken cancellationToken = default);
+
+    ValueTask<(string Key, RedisValue Value)?> BRPopAsync(IEnumerable<string> keys, double timeoutSeconds, CancellationToken cancellationToken = default);
+
+    ValueTask<long> LLenAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> LRangeAsync(string key, long start, long stop, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> LIndexAsync(string key, long index, CancellationToken cancellationToken = default);
+
+    ValueTask<long> LRemAsync(string key, long count, string value, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> LSetAsync(string key, long index, string value, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> LTrimAsync(string key, long start, long stop, CancellationToken cancellationToken = default);
+
+    ValueTask<long> LInsertAsync(string key, bool before, string pivot, string value, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> LMoveAsync(string source, string destination, RedisListSide from, RedisListSide to, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> RPopLPushAsync(string source, string destination, CancellationToken cancellationToken = default);
+
+    ValueTask<long?> LPosAsync(string key, string element, long? rank = null, long? maxLen = null, CancellationToken cancellationToken = default);
+
+    // ---- Set ---------------------------------------------------------------------------
+
+    ValueTask<long> SAddAsync(string key, params string[] members);
+
+    ValueTask<long> SRemAsync(string key, params string[] members);
+
+    ValueTask<RedisValue[]> SMembersAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> SIsMemberAsync(string key, string member, CancellationToken cancellationToken = default);
+
+    ValueTask<bool[]> SMIsMemberAsync(string key, IEnumerable<string> members, CancellationToken cancellationToken = default);
+
+    ValueTask<long> SCardAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> SPopAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> SRandMemberAsync(string key, int count, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> SUnionAsync(params string[] keys);
+
+    ValueTask<RedisValue[]> SInterAsync(params string[] keys);
+
+    ValueTask<RedisValue[]> SDiffAsync(params string[] keys);
+
+    ValueTask<bool> SMoveAsync(string source, string destination, string member, CancellationToken cancellationToken = default);
+
+    ValueTask<long> SUnionStoreAsync(string destination, params string[] keys);
+
+    ValueTask<long> SInterStoreAsync(string destination, params string[] keys);
+
+    ValueTask<long> SDiffStoreAsync(string destination, params string[] keys);
+
+    ValueTask<long> SInterCardAsync(IEnumerable<string> keys, long? limit = null, CancellationToken cancellationToken = default);
+
+    ValueTask<(long Cursor, RedisValue[] Items)> SScanAsync(string key, long cursor = 0, string? match = null, long? count = null, CancellationToken cancellationToken = default);
+
+    // ---- Sorted Set ---------------------------------------------------------------------
+
+    ValueTask<long> ZAddAsync(string key, IEnumerable<KeyValuePair<double, string>> members, CancellationToken cancellationToken = default);
+
+    ValueTask<long> ZRemAsync(string key, params string[] members);
+
+    ValueTask<RedisValue> ZScoreAsync(string key, string member, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> ZMScoreAsync(string key, IEnumerable<string> members, CancellationToken cancellationToken = default);
+
+    ValueTask<long> ZCardAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<long> ZCountAsync(string key, string min, string max, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> ZRangeAsync(string key, long start, long stop, bool withScores = false, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> ZRevRangeAsync(string key, long start, long stop, bool withScores = false, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> ZRangeByScoreAsync(string key, string min, string max, bool withScores = false, long? offset = null, long? count = null, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> ZRevRangeByScoreAsync(string key, string max, string min, bool withScores = false, long? offset = null, long? count = null, CancellationToken cancellationToken = default);
+
+    ValueTask<long> ZRankAsync(string key, string member, CancellationToken cancellationToken = default);
+
+    ValueTask<long?> ZRevRankAsync(string key, string member, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> ZIncrByAsync(string key, double increment, string member, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> ZPopMinAsync(string key, int count = 1, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> ZPopMaxAsync(string key, int count = 1, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> ZRandMemberAsync(string key, int count, bool withScores = false, CancellationToken cancellationToken = default);
+
+    ValueTask<long> ZRemRangeByScoreAsync(string key, string min, string max, CancellationToken cancellationToken = default);
+
+    ValueTask<long> ZRemRangeByRankAsync(string key, long start, long stop, CancellationToken cancellationToken = default);
+
+    ValueTask<long> ZUnionStoreAsync(string destination, IReadOnlyList<string> keys, IReadOnlyList<double>? weights = null, string? aggregate = null, CancellationToken cancellationToken = default);
+
+    ValueTask<long> ZInterStoreAsync(string destination, IReadOnlyList<string> keys, IReadOnlyList<double>? weights = null, string? aggregate = null, CancellationToken cancellationToken = default);
+
+    ValueTask<(long Cursor, RedisValue[] Items)> ZScanAsync(string key, long cursor = 0, string? match = null, long? count = null, CancellationToken cancellationToken = default);
+
+    // ---- Bitmap / HyperLogLog / Geo -------------------------------------------------------
+
+    ValueTask<bool> SetBitAsync(string key, long offset, bool value, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> GetBitAsync(string key, long offset, CancellationToken cancellationToken = default);
+
+    ValueTask<long> BitCountAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<long> BitCountAsync(string key, long start, long end, CancellationToken cancellationToken = default);
+
+    ValueTask<long> BitPosAsync(string key, bool bit, long? start = null, long? end = null, CancellationToken cancellationToken = default);
+
+    ValueTask<long> BitOpAsync(string operation, string destination, params string[] keys);
+
+    ValueTask<long> PfAddAsync(string key, params string[] elements);
+
+    ValueTask<long> PfCountAsync(params string[] keys);
+
+    ValueTask<bool> PfMergeAsync(string destination, params string[] sources);
+
+    ValueTask<long> GeoAddAsync(string key, IEnumerable<(double Longitude, double Latitude, string Member)> positions, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> GeoDistanceAsync(string key, string member1, string member2, string unit = "km", CancellationToken cancellationToken = default);
+
+    ValueTask<(double Longitude, double Latitude)?[]> GeoPosAsync(string key, IEnumerable<string> members, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> GeoHashAsync(string key, IEnumerable<string> members, CancellationToken cancellationToken = default);
+
+    // ---- Stream ---------------------------------------------------------------------------
+
+    /// <summary>追加流条目，返回条目 ID（如 "1638126030001-0"）。</summary>
+    ValueTask<RedisValue> XAddAsync(
+        string key,
+        IEnumerable<KeyValuePair<string, RedisValueInput>> entries,
+        string? id = null,
+        CancellationToken cancellationToken = default
+    );
+
+    ValueTask<RedisValue> XAddAsync(string key, string field, string value, CancellationToken cancellationToken = default);
+
+    ValueTask<long> XLenAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisResult[]> XRangeAsync(string key, string start = "-", string end = "+", long? count = null, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisResult[]> XRevRangeAsync(string key, string end = "+", string start = "-", long? count = null, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisResult[]> XReadAsync(IEnumerable<KeyValuePair<string, string>> streams, long? count = null, long? blockMs = null, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisResult[]> XReadGroupAsync(string group, string consumer, IEnumerable<KeyValuePair<string, string>> streams, long? count = null, long? blockMs = null, bool noAck = false, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> XGroupCreateAsync(string key, string group, string id = "$", bool mkStream = false, CancellationToken cancellationToken = default);
+
+    ValueTask<long> XAckAsync(string key, string group, params string[] ids);
+
+    ValueTask<long> XDelAsync(string key, params string[] ids);
+
+    ValueTask<long> XTrimAsync(string key, long maxLen, bool approximate = true, CancellationToken cancellationToken = default);
+
+    // ---- Script ---------------------------------------------------------------------------
+
+    ValueTask<RedisValue> EvalAsync(
+        string script,
+        IReadOnlyList<string> keys,
+        IReadOnlyList<string> arguments,
+        CancellationToken cancellationToken = default
+    );
+
+    ValueTask<RedisValue> EvalAsync(string script, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> EvalShaAsync(
+        string sha1,
+        IReadOnlyList<string> keys,
+        IReadOnlyList<string> arguments,
+        CancellationToken cancellationToken = default
+    );
+
+    ValueTask<RedisValue> ScriptLoadAsync(string script, CancellationToken cancellationToken = default);
+
+    ValueTask<bool[]> ScriptExistsAsync(params string[] sha1s);
+
+    ValueTask<bool> ScriptFlushAsync(CancellationToken cancellationToken = default);
+
+    // ---- Server ---------------------------------------------------------------------------
+
+    ValueTask<bool> PingAsync(CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> InfoAsync(string section = "server", CancellationToken cancellationToken = default);
+
+    ValueTask<long> DbSizeAsync(CancellationToken cancellationToken = default);
+
+    ValueTask FlushDbAsync(CancellationToken cancellationToken = default);
+
+    ValueTask<(long Seconds, long Microseconds)> TimeAsync(CancellationToken cancellationToken = default);
+
+    ValueTask<Dictionary<string, string>> ConfigGetAsync(string parameter, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> ConfigSetAsync(string parameter, string value, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> ClientSetNameAsync(string name, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> ClientGetNameAsync(CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> ClusterInfoAsync(CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> ClusterNodesAsync(CancellationToken cancellationToken = default);
+
+    // ---- Pub/Sub ---------------------------------------------------------------------------
+
+    ValueTask<long> PublishAsync(string channel, string message, CancellationToken cancellationToken = default);
+
+    /// <summary>创建专用订阅者（独占连接）；回调 onMessage(频道, 内容)、onPatternMessage(模式, 频道, 内容)。</summary>
+    ValueTask<QuickRedisSubscriber> SubscribeAsync(
+        Action<string, RedisValue> onMessage,
+        Action<string, string, RedisValue>? onPatternMessage = null,
+        CancellationToken cancellationToken = default
+    );
+
+    ValueTask<RedisValue[]> PubSubChannelsAsync(string? pattern = null, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> PubSubNumSubAsync(IEnumerable<string> channels, CancellationToken cancellationToken = default);
+
+    // ---- Transaction / Pipeline -------------------------------------------------------------
+
+    ValueTask<QuickRedisTransaction> BeginTransactionAsync(CancellationToken cancellationToken = default);
+
+    ValueTask<QuickRedisTransaction> BeginTransactionAsync(IEnumerable<string> watchKeys, CancellationToken cancellationToken = default);
+
+    /// <summary>管道：一次性发送多条命令并按顺序读取回复（同一路由节点）。</summary>
+    ValueTask<RedisResult[]> PipelineAsync(IReadOnlyList<string[]> commands, CancellationToken cancellationToken = default);
+}

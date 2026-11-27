@@ -62,6 +62,15 @@ public class CoreTests
     }
 
     [Fact]
+    public async Task client_satisfies_iredisclient_interface()
+    {
+        // 构造不建立连接；接口应覆盖客户端全部公开能力
+        await using IRedisClient client = QuickRedisClient.Standalone("127.0.0.1:6379,defaultDatabase=15");
+        Assert.Equal(RedisTopology.Standalone, client.Topology);
+        Assert.IsAssignableFrom<IRedisClient>(client);
+    }
+
+    [Fact]
     public void topology_factories_set_kind()
     {
         Assert.Equal(RedisTopology.Standalone, RedisOptions.Standalone("127.0.0.1:6379").Topology);
