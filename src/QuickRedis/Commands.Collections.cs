@@ -226,7 +226,8 @@ public sealed partial class QuickRedisClient
             [command, .. keyArray, timeoutSeconds.ToString("R", CultureInfo.InvariantCulture)],
             keyArray[0],
             true,
-            cancellationToken
+            cancellationToken,
+            blocking: true
         );
         if (!result.IsArray)
         {

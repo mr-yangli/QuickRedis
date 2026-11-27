@@ -12,7 +12,12 @@ host:port,password=...,user=...,defaultDatabase=9,minPoolSize=1,maxPoolSize=32,c
 
 - `ssl=true` 走 `SslStream`（TLS 客户端握手，目标主机名取连接串 host）。
 - `connectTimeout` 生效于 TCP 连接与 TLS 握手；`receiveTimeout` 作用于同步 socket 超时（异步命令路径不受其限制，阻塞命令可正常长等待）。
-- `minPoolSize` 在首次租用时后台补齐；`maxPoolSize` 是并发租用上限。
+- `minPoolSize` 在首次使用时后台补齐多路复用连接；`maxPoolSize` 是多路复用连接与独占连接各自的上限。
+
+## 连接模型
+
+- **多路复用（默认）**：普通命令在节点的一组共享连接上执行——命令入 FIFO 队列，连接空闲时由调用方直接写（单发无额外调度），并发积压时由写循环合并成一次 `write`；单一读循环按序把回复交给对应命令。并发请求天然批处理；取消只放弃该命令的等待，回复仍被按序消费，不影响连接和其他命令。
+- **独占连接**：事务（MULTI/EXEC）、订阅者、阻塞命令（BLPOP/BRPOP、BLOCK 的 XREAD/XREADGROUP）各占一条专用连接，避免阻塞读卡住共享连接的应答队列。独占连接仍是串行一问一答。
 
 ## 拓扑口径
 
@@ -104,7 +109,7 @@ while (cursor != 0);
 
 ## 错误语义
 
-- Redis 服务端错误 → `RedisServerException`，保留原始消息（如 `WRONGTYPE`）；连接健康，直接归还池。
-- 集群重定向 → 内部 `RedisRedirectException`，客户端自动处理 MOVED/ASK，最多重试 4 次后抛 `RedisException`。
-- 连接断开 → 丢弃连接并重试；取消/解析异常可能留下半条回复，连接一律丢弃不回池。
+- Redis 服务端错误 → `RedisServerException`，保留原始消息（如 `WRONGTYPE`），以命令为单位抛回；多路复用下同一连接上的其他并发命令不受影响。
+- 集群重定向 → 内部 `RedisRedirectException`，客户端自动处理 MOVED/ASK（ASK 的 `ASKING` 与命令同批原子写出），最多重试 4 次后抛 `RedisException`。
+- 连接断开 → 读循环把故障归到所有在途命令，命令侧换连接重试；取消不会破坏多路复用连接（独占连接上的取消仍丢弃连接）。
 - 客户端参数冲突（如 SET 的 KEEPTTL+NX、GETEX 的过期+PERSIST、LIMIT 缺半）→ `ArgumentException`，不发网络请求。

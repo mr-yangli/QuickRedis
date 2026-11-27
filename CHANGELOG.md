@@ -14,7 +14,7 @@
 - 补齐命令：String（DecrBy/IncrByFloat/GetDel/GetEx/GetRange/SetRange/SetEx/MSetNx）、Hash（HSetNx/HIncrByFloat/HStrLen/HRandField/HScan）、List（LInsert/LPushX/RPushX/LMove/RPopLPush/LPos/BLPop/BRPop）、Set（SMIsMember/SMove/存储型并交差/SInterCard/SScan）、SortedSet（ZCount/按分数区间/弹出/ ZMScore/ZRevRank/ZRandMember/存储型并交/ZScan）、Key（Unlink/Keys/Scan/RandomKey/RenameNx/Touch/ExpireTime/Copy/Dump/Restore/ExistsMany）、Bitmap（BitPos/BitOp/区间 BitCount）、PfMerge、GeoPos/GeoHash、Stream（XRange/XRevRange/XRead/XReadGroup/XGroupCreate/XAck/XDel/XTrim）、Server（Time/ConfigGet/ConfigSet/ClientSetName/ClientGetName/ScriptFlush）。
 - `HMSetAsync` 增加 `IReadOnlyDictionary<string, string>` 便捷重载。
 - 测试扩至 42 个：本机 Redis 5.0.14 动态跳过 6 个 6.2+/7.0 命令，192.168.0.228 的 Redis 7.4.9 上 42 个全绿；测试目标可用 `QUICKREDIS_TEST_CONNECTION` 覆盖。修复 README 快速上手示例。
-- `PipelineAsync` 改为合并写：多条命令拼进一块 ArrayPool 缓冲、单次 write syscall（ASKING+命令同样合并）。本机实测 100 条管道 777µs → 142µs（~5.4×），分配 18.1KB → 15.2KB，与 SharpRedis 持平。
+- 连接层多路复用：普通命令共享连接——空闲直写，并发积压由写循环合并写（突发感知：近期有积压时后续批次首条命令也并入写循环），单读循环按序分发；在途命令用 `IValueTaskSource` 承载完成（零 Task/TCS 分配）。事务/订阅/阻塞命令走独占连接。取消不破坏共享连接，服务端错误按命令隔离。本机实测：单发 GET 47.99µs / SET 46.25µs（FreeRedis 58.8/56.8µs，SharpRedis 71.5/55.4µs）；32 并发 GET 726µs → 135µs（SharpRedis 110µs，差距 6.1× → 1.2×）；100 条管道 777µs → 149µs、分配 47.4KB → 26.3KB（SharpRedis 138µs / 15.0KB）。
 - 基准扩展为 FreeRedis / QuickRedis / SharpRedis 三方对比（Get/Set/32 并发/100 条管道）。
 
 ## 1.0.0

@@ -72,8 +72,9 @@ public sealed partial class QuickRedisClient : IAsyncDisposable
         string[] arguments,
         string key,
         bool write = false,
-        CancellationToken cancellationToken = default
-    ) => ExecuteEncodedAsync(RespWriter.Encode(arguments), key, write, cancellationToken);
+        CancellationToken cancellationToken = default,
+        bool blocking = false
+    ) => ExecuteEncodedAsync(RespWriter.Encode(arguments), key, write, cancellationToken, blocking);
 
     private ValueTask<RedisResult> ExecuteInputsAsync(
         string key,
@@ -83,13 +84,15 @@ public sealed partial class QuickRedisClient : IAsyncDisposable
     ) => ExecuteEncodedAsync(RespWriter.EncodeInputs(arguments), key, write, cancellationToken);
 
     /// <summary>
-    /// 执行已编码的命令（泛型值路径使用，支持二进制 bulk 参数）。
+    /// 执行已编码的命令。普通命令走多路复用共享连接（并发请求合并写、单读循环分发）；
+    /// 阻塞命令（BLPOP/BRPOP/XREAD BLOCK 等）走独占连接，避免阻塞读占住共享连接的应答队列。
     /// </summary>
     private async ValueTask<RedisResult> ExecuteEncodedAsync(
         byte[] command,
         string key,
         bool write = false,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        bool blocking = false
     )
     {
         // 短 key 走栈上编码，避免每次命令都分配 byte[] 算槽位。
@@ -108,10 +111,51 @@ public sealed partial class QuickRedisClient : IAsyncDisposable
         for (int attempt = 0; attempt < 4; attempt++)
         {
             RedisConnectionPool pool = await _router.ResolveAsync(write, slot, cancellationToken);
-            RedisConnection connection = await pool.RentAsync(cancellationToken);
+
+            if (blocking)
+            {
+                RedisConnection connection = await pool.RentAsync(cancellationToken);
+                try
+                {
+                    return await connection.SendResultAsync(command, cancellationToken);
+                }
+                catch (RedisServerException ex) when (TryParseRedirect(ex.RedisMessage, out char kind, out int redirectedSlot, out string endpoint))
+                {
+                    await _router.HandleRedirectAsync(
+                        new RedisRedirectException(kind, redirectedSlot, endpoint),
+                        cancellationToken
+                    );
+                    slot = redirectedSlot;
+                    if (kind == 'A')
+                    {
+                        return await SendAskingAsync(endpoint, command, cancellationToken);
+                    }
+                }
+                catch (RedisServerException)
+                {
+                    // 普通服务端错误：回复已完整读取，连接健康，直接抛给调用方。
+                    throw;
+                }
+                catch (EndOfStreamException)
+                {
+                    await connection.DisposeAsync();
+                    continue;
+                }
+                catch (Exception)
+                {
+                    // 取消/解析异常可能留下半条未读回复：必须丢弃连接，不能带回连接池。
+                    await connection.DisposeAsync();
+                    throw;
+                }
+                finally
+                {
+                    await pool.ReturnAsync(connection);
+                }
+            }
+
             try
             {
-                return await connection.SendResultAsync(command, cancellationToken);
+                return await pool.SendAsync(command, cancellationToken);
             }
             catch (RedisServerException ex) when (TryParseRedirect(ex.RedisMessage, out char kind, out int redirectedSlot, out string endpoint))
             {
@@ -128,24 +172,13 @@ public sealed partial class QuickRedisClient : IAsyncDisposable
             }
             catch (RedisServerException)
             {
-                // 普通服务端错误（WRONGTYPE 等）：回复已完整读取，连接健康，直接抛给调用方。
+                // 普通服务端错误：读循环按命令归属抛回，连接不受影响。
                 throw;
             }
             catch (EndOfStreamException)
             {
-                // 连接失效，丢弃后重试
-                await connection.DisposeAsync();
+                // 连接失效（异常由读循环标记故障），换一条连接重试。
                 continue;
-            }
-            catch (Exception)
-            {
-                // 取消/解析异常可能留下半条未读回复：必须丢弃连接，不能带回连接池。
-                await connection.DisposeAsync();
-                throw;
-            }
-            finally
-            {
-                await pool.ReturnAsync(connection);
             }
         }
 
@@ -159,26 +192,24 @@ public sealed partial class QuickRedisClient : IAsyncDisposable
     )
     {
         RedisConnectionPool pool = await _router.ResolveEndpointAsync(endpoint, cancellationToken);
-        RedisConnection connection = await pool.RentAsync(cancellationToken);
-        try
+        // ASKING 只作用于紧随其后的命令：两条命令必须同批原子写出。
+        RedisResult[] results = await pool.SendBatchAsync([RespWriter.Encode("ASKING"), command], cancellationToken);
+        if (results.Length < 2)
         {
-            return await connection.SendAskingAsync(command, cancellationToken);
+            throw new RedisException("ASK 重定向回复缺失");
         }
-        catch (EndOfStreamException)
+
+        if (results[0].IsError)
         {
-            await connection.DisposeAsync();
-            throw new RedisException("ASK 重定向后连接中断");
+            throw new RedisException($"ASKING 失败：{results[0].ErrorMessage}");
         }
-        catch (Exception)
+
+        if (results[1].IsError)
         {
-            // 同上：半条回复不能留在复用连接里。
-            await connection.DisposeAsync();
-            throw;
+            throw new RedisServerException(results[1].ErrorMessage!);
         }
-        finally
-        {
-            await pool.ReturnAsync(connection);
-        }
+
+        return results[1];
     }
 
     private async ValueTask<RedisValue> ExecuteAsync(

@@ -213,7 +213,8 @@ internal sealed class RespReader(Stream stream)
                 ReadOnlySpan<byte> line = _line.AsSpan(0, lineLength);
                 return new RedisResult(new RedisValue(CacheCommon(line)));
             case '-':
-                throw new RedisServerException(Encoding.UTF8.GetString(_line.AsSpan(0, await ReadLineAsync(cancellationToken))));
+                // 错误作为节点返回而不是抛出：多路复用读循环必须把错误归到具体命令，且保持流对齐。
+                return RedisResult.Error(Encoding.UTF8.GetString(_line.AsSpan(0, await ReadLineAsync(cancellationToken))));
             case '$':
                 return new RedisResult(await ReadBulkAsync(cancellationToken));
             case '*':
@@ -223,8 +224,13 @@ internal sealed class RespReader(Stream stream)
         }
     }
 
-    public async ValueTask<RedisValue> ReadValueAsync(CancellationToken cancellationToken = default) =>
-        (await ReadAsync(cancellationToken)).AsValue();
+    public async ValueTask<RedisValue> ReadValueAsync(CancellationToken cancellationToken = default)
+    {
+        RedisResult result = await ReadAsync(cancellationToken);
+        return result.IsError
+            ? throw new RedisServerException(result.ErrorMessage!)
+            : result.AsValue();
+    }
 
     private async ValueTask<RedisResult> ReadArrayAsync(CancellationToken cancellationToken)
     {

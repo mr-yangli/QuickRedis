@@ -43,7 +43,7 @@ var masterReplica= QuickRedisClient.MasterReplica("master:6379", "replica1:6379"
 - **AOT / trimming 干净**：RESP 编解码基于 `IBufferWriter<byte>` / `Span<byte>` / `Utf8Formatter`，无反射、无动态代码；库工程开启 `IsAotCompatible` 与 trim/single-file/AOT 分析器，Native AOT 冒烟真发布真运行。
 - **完整命令**：String / Hash / List / Set / SortedSet / Key / Script / Bitmap / HyperLogLog / Geo / Stream / Server / PubSub（频道+模式）/ Transaction（WATCH）/ Pipeline / SCAN 家族。
 - **二进制友好**：`RedisValueInput` 联合类型（string / byte[] / Memory / Span 隐式转换），二进制值无需中间字符串。
-- **连接池**：节点独立池、最小/最大连接数、失败连接直接丢弃、命令串行化保证 RESP 顺序；TLS（`ssl=true`）与连接超时生效。
+- **多路复用连接**：普通命令共享连接——合并写、单读循环按序分发，并发请求天然批处理；事务/订阅/阻塞命令走独占连接；失败连接直接丢弃，TLS（`ssl=true`）与连接超时生效。
 - **异步优先**：全链路 `ValueTask` + `CancellationToken`，同步场景可直接使用同一 API。
 
 ## 构建、测试与基准

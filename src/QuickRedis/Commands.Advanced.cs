@@ -311,7 +311,12 @@ public sealed partial class QuickRedisClient
             args.Add(stream.Value);
         }
 
-        RedisResult result = await ExecuteResultAsync([.. args], streamArray[0].Key, cancellationToken: cancellationToken);
+        RedisResult result = await ExecuteResultAsync(
+            [.. args],
+            streamArray[0].Key,
+            cancellationToken: cancellationToken,
+            blocking: blockMs.HasValue
+        );
         return result.IsArray ? result.AsArray() : [];
     }
 
@@ -365,17 +370,19 @@ public sealed partial class QuickRedisClient
         int routeWritten = Encoding.UTF8.GetBytes(routeKey, routeBytes);
         int slot = RedisSlot.GetSlot(routeBytes[..routeWritten]);
         RedisConnectionPool pool = await _router.ResolveAsync(false, slot, cancellationToken);
-        RedisConnection connection = await pool.RentAsync(cancellationToken);
-        try
+        RedisResult[] results = await pool.SendBatchAsync(
+            commands.Select(c => RespWriter.Encode(c)).ToArray(),
+            cancellationToken
+        );
+
+        foreach (RedisResult result in results)
         {
-            return await connection.SendPipelineResultsAsync(
-                commands.Select(c => RespWriter.Encode(c)).ToArray(),
-                cancellationToken
-            );
+            if (result.IsError)
+            {
+                throw new RedisServerException(result.ErrorMessage!);
+            }
         }
-        finally
-        {
-            await pool.ReturnAsync(connection);
-        }
+
+        return results;
     }
 }

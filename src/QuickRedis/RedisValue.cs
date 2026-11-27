@@ -52,23 +52,44 @@ public readonly struct RedisValue
 
 /// <summary>
 /// RESP 回复：标量或嵌套数组，AOT 友好的纯数据容器。
+/// 顶层错误以错误节点表示（<see cref="IsError"/>），由调用层决定抛异常还是继续读流。
 /// </summary>
 public readonly struct RedisResult
 {
     private readonly RedisValue _value;
     private readonly RedisResult[]? _array;
+    private readonly bool _isError;
 
     public RedisResult(RedisValue value)
     {
         _value = value;
         _array = null;
+        _isError = false;
     }
 
     public RedisResult(RedisResult[] array)
     {
         _value = RedisValue.Null;
         _array = array;
+        _isError = false;
     }
+
+    private RedisResult(RedisValue value, bool isError)
+    {
+        _value = value;
+        _array = null;
+        _isError = isError;
+    }
+
+    /// <summary>
+    /// 错误回复节点：文本保留在 <see cref="RedisValue"/> 中。
+    /// </summary>
+    public static RedisResult Error(string message) =>
+        new(new RedisValue(Encoding.UTF8.GetBytes(message)), true);
+
+    public bool IsError => _isError;
+
+    public string? ErrorMessage => _isError ? _value.ToString() : null;
 
     public bool IsArray => _array is not null;
 
