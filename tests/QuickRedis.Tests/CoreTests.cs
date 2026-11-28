@@ -8,6 +8,31 @@ namespace QuickRedis.Tests;
 public class CoreTests
 {
     [Fact]
+    public void resp_encoder_produces_exact_protocol_bytes()
+    {
+        Assert.Equal(21, RespWriter.Measure("GET", "k0"));
+
+        var full = new byte[21];
+        int wFull = RespWriter.EncodeInto(full, new[] { "GET", "k0" });
+        Assert.Equal(21, wFull);
+        Assert.Equal("*2\r\n$3\r\nGET\r\n$2\r\nk0\r\n", Encoding.ASCII.GetString(full));
+
+        var slicedTarget = new byte[42];
+        int wSlice = RespWriter.EncodeInto(slicedTarget.AsSpan(0), new[] { "GET", "k0" });
+        Assert.Equal(21, wSlice);
+        Assert.Equal("*2\r\n$3\r\nGET\r\n$2\r\nk0\r\n", Encoding.ASCII.GetString(slicedTarget.AsSpan(0, 21)));
+
+        var single = RespWriter.Encode("GET", "k0");
+        Assert.Equal("*2\r\n$3\r\nGET\r\n$2\r\nk0\r\n", Encoding.ASCII.GetString(single));
+
+        var batch = RespWriter.EncodeBatch([new[] { "GET", "k0" }, new[] { "GET", "k1" }]);
+        Assert.Equal("*2\r\n$3\r\nGET\r\n$2\r\nk0\r\n*2\r\n$3\r\nGET\r\n$2\r\nk1\r\n", Encoding.ASCII.GetString(batch));
+
+        var inputs = RespWriter.EncodeInputs("GET", new byte[] { (byte)'k', (byte)'0' });
+        Assert.Equal("*2\r\n$3\r\nGET\r\n$2\r\nk0\r\n", Encoding.ASCII.GetString(inputs));
+    }
+
+    [Fact]
     public void connection_string_parses_all_options()
     {
         RedisEndPoint ep = RedisEndPoint.Parse(

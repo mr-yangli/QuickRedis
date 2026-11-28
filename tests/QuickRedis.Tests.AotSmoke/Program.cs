@@ -23,6 +23,26 @@ if (slot is < 0 or >= 16384)
     Environment.Exit(1);
 }
 
+try
+{
+    await client.AcquireAsync("", TimeSpan.FromSeconds(1));
+    Console.Error.WriteLine("async lock validation failed");
+    Environment.Exit(1);
+}
+catch (ArgumentException)
+{
+}
+
+try
+{
+    client.Acquire("", TimeSpan.FromSeconds(1));
+    Console.Error.WriteLine("sync lock validation failed");
+    Environment.Exit(1);
+}
+catch (ArgumentException)
+{
+}
+
 Console.WriteLine($"AOT OK slot={slot}");
 
 // 只验证能发布为原生可执行文件；不依赖 Redis 在线。

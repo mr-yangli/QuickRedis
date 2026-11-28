@@ -1,5 +1,34 @@
 # 变更记录
 
+## 10.2.2
+
+- **写路径重构（对标 SE.Redis）**：多路复用热路径的命令不再各自产生 `byte[]`——`RespWriter` 新增 `Measure` / `EncodeInto` 家族，命令在入队锁内直接编码进连接的共享写缓冲（16KB 池化累积缓冲），缓冲段落化后一次写出、写完归还池；写循环不再做合并拷贝。`PendingCommand` 池化复用（代际号守卫，迟到的取消回调不会毒化新租约；取消完成的实例不入池）。
+- 修复入队/冲刷竞态：写循环判空前必须先冲刷累积缓冲（原顺序会把刚入队、信号已消费的命令永久滞留在 accum 中，表现为并发挂死）；`EncodeBatch` 曾在编辑冲突期间产出 NUL 字节内容（长度正确、内容为零），已重写为直接下标写入并新增 `resp_encoder_produces_exact_protocol_bytes` 确定性字节级测试。
+
+- 写入命令的值参数由 `string` 升级为 `RedisValueInput` 联合类型（参考 SharpRedis `SharpValue`）：`SetAsync` / `AppendAsync` / `GetSetAsync` / `MSetAsync` / `HSetAsync` / `HMSetAsync` / `SetRangeAsync` / `SetExAsync` / `MSetNxAsync` / `HSetNxAsync` / `RestoreAsync` / `HSet` 现可直接接收 `string`、`byte[]`、`ReadOnlyMemory<char>`、`ReadOnlyMemory<byte>`、`Span` / `ArraySegment`，二进制值无需中转字符串。
+- 管道改走独占连接"一次写出、顺序直读 N 条"（与事务/阻塞命令同通道）：消除逐命令 PendingCommand 分配、取消注册与读循环内联续体乒乓；`RedisConnection.SendPipelineResultsAsync(byte[] batch, int count)` 新重载承载。100 条 GET 管道 net11.0 实测 145.4µs/22.3KB → 120.3µs/9.0KB（-17%/-60%），反超 NewLife（124.7µs/20.9KB）与 SharpRedis（146.5µs/14.9KB）。并发管道各自租独占连接（上限受 MaxPoolSize 约束）；EOS 换连接重试、取消/解析异常丢弃连接，语义与阻塞命令一致。另修复：管道路由由按读改为按写解析——SET 管道在主从拓扑原来可能被路由到只读副本（READONLY 错误）。
+- **API 新增**：预编码 EVAL 转正为公开面（原为锁看门狗 internal 快路径）——`EvalAsync(byte[] script, string key, IReadOnlyList<RedisValueInput>?, CancellationToken)` 与同步 `Eval(...)`。脚本字节只编码一次、参数为联合类型（string/byte[]/Memory）、返回 `RedisResult`（标量/表均保真，不走会丢表的 `AsValue()`）；已入 `IRedisClient` 接口，新增标量/表/二进制参数回归测试。
+- RESP 编码器重写为两遍式精确编码：第一遍求各参数 UTF-8 字节数与总容量，第二遍一次性写入精确大小的最终缓冲。消除 scratch 池租借、`ToArray` 精确拷贝、容量估算 LINQ 与长文本三遍拷贝（GetByteCount → GetBytes → copy），每条命令只分配一块发送缓冲，调用方签名与所有权语义零改动。net11.0 实测：GET 1406B→1311B、SET 1847B→1751B、PING 56.6→50.1µs、100 条管道 153.7→145.4µs；大 payload（SET 1MB）收益按比例放大。
+- **API 变更**：移除泛型序列化相关代码（`Commands.Generic.cs`、`QuickRedisSerializer`、`QuickRedisJsonSerializer`、`Internal/ValueCodec` 与 `RedisValue.As<T>()`）。序列化职责回归调用方：对象先自行转为 `byte[]` / `ReadOnlyMemory<byte>` 再传入，客户端保持"只处理原始字节"的纯粹定位。
+- net11.0 启用 `runtime-async=on`（`<Features>` 编译开关，仅 net11.0 条件；net10.0 无编译开关维持现状）。背靠背实测（同机同负载，对照 FreeRedis/NewLife 同轮不变）：GET 72.2µs/3.50KB → 54.7µs/1.41KB（-24%/-60%）、32 并发 GET 609µs/86.6KB → 180µs/36.5KB（-70%/-58%）、100 条管道 272µs → 153.7µs（-44%）。net11.0 测试 64/64 通过（含 IValueTaskSource 重度路径），NativeAOT 冒烟通过。另发现 net11.0 默认编译器 async 的单发分配（3.50KB）反而高于 net10.0（1.86KB）——net11.0 目标务必开启该开关。
+- 同步 `HSet` 与异步写入路径统一走 `ExecuteInputs`；修复 `RentSync` / `RentAsync` 空闲池死连接先释放再补建（原来覆盖引用泄漏 socket 到 finalizer）；`AcquireSync` 无限等待统一走 linked CTS，不依赖 `CancellationToken.None.WaitHandle` 的运行时实现细节。
+- 基准扩为五方对比：新增 StackExchange.Redis 3.4.35 与 NewLife.Redis 7.0.2026.1024。注意：NewLife 显式管道读需 `FullPipeline=true`（默认只收写，管道内 `Get` 会让 `StopPipeline` 永久等待），基准已设置并注释防坑。
+- 全解决方案 0 警告 0 错误，140 例测试双 TFM（net10.0/net11.0）128 过 / 12 个版本门槛跳过 / 0 失败（含同步锁无限等待、等待期取消 2 个新用例）；AOT 冒烟通过。
+
+## 1.2.1
+
+- 同步 `Acquire` / `Dispose` / `HGetAll` / `HSet` 改为独占连接真同步 I/O（同步 RESP 读取、连接/租还/路由），单机与主从缓存就绪时零 `Task.Run`；哨兵/集群需要发现或重定向时保留 `Task.Run + 异步` 安全回退。本机 BDN：同步锁 157µs→110µs（分配 5.07KB→1.48KB）、HSet 70.5µs→50.7µs（2.19KB→424B）、HGetAll 116.3µs→71.3µs。
+- 锁重试改为 2ms 起步指数退避 + 25% 抖动（上限 50ms）；8 路竞争一批 430.7ms→143.9ms。Lua 常量脚本预编码、TTL 文本复用，新增同步 `QuickRedisLock.Release`；同步 Dispose 不等待看门狗任务，避免读循环线程与共享连接续期互相等待。
+- 新增锁/Hash/批量删除基准与读循环同步调用风险测试；测试扩至 68 个，net10.0/net11.0 双 TFM 与本机 5.0.14、远端 7.4.9 全绿。`DelAsync` 超阈值分块方案经基准验证反而更慢（10k 键 4.75ms→11.58ms、分配 362KB→5.1MB），已撤回，保留单条大 DEL。
+
+## 1.2.0
+
+- 新增分布式锁 API：`Acquire` / `AcquireAsync` 返回 `QuickRedisLock`，支持无限等待、指定等待超时、属主校验释放、看门狗续期、`HandleLostToken` 与 `IsLost`。
+- `QuickRedisLock` 同时实现 `IDisposable` / `IAsyncDisposable`，提供 `RefreshAsync` / `ReleaseAsync`，重复释放安全。
+- 同步 `Acquire` / `Dispose` 使用独占连接执行 `SET` / `EVAL`，避免调用线程恰好是多路复用读循环时发生自等待。
+- `DelAsync` 新增 `IEnumerable<string>` + `CancellationToken` 重载，批量删除可传播取消信号。
+- 新增锁互斥、等待释放、自动续期、丢锁通知和参数校验测试；AOT 冒烟同时覆盖同步与异步 `Acquire` 入口。
+
 ## 1.1.0
 
 - 修复 ASK 重定向：`ASKING` + 命令发往迁移目标节点（原来发往旧节点），且读掉 ASKING 自身的 +OK 回复，不再污染连接。
@@ -18,7 +47,7 @@
 - 连接层多路复用：普通命令共享连接——空闲直写，并发积压由写循环合并写（突发感知 + 写前自旋探测），单读循环按序分发；在途命令用 `IValueTaskSource` 承载完成（零 Task/TCS 分配）。事务/订阅/阻塞命令走独占连接。取消不破坏共享连接，服务端错误按命令隔离。
 - 管道批量编码 `RespWriter.EncodeBatch`：N 条命令写进同一块缓冲、单次复制（原来每命令一个 byte[]）；RESP 读行改为缓冲内整段扫描 CRLF（原来逐字节）。
 - 本机实测：单发 GET 47.2µs / SET 46.5µs（FreeRedis 59.6/57.9µs，SharpRedis 68.1/51.0µs）；32 并发 GET 726µs → 134µs（SharpRedis 121µs，差距 6.1× → 1.1×）；100 条管道 777µs → 143µs、分配 47.4KB → 22.1KB（SharpRedis 147µs / 15.0KB，吞吐已反超）。
-- 基准内置 FreeRedis 对比（Get/Set/32 并发/100 条管道）；SharpRedis 对照为一次性测量，其包引用与基准代码已从工程移除。
+- 基准内置 FreeRedis / QuickRedis / SharpRedis 1.0.1 三方对比（Get/Set/32 并发/100 条管道），保留 PING canary 与 EVAL 预编码 A/B；SharpRedis 连接串可用 `SHARPREDIS_BENCH_CONNECTION` 单独覆盖。
 
 ## 1.0.0
 

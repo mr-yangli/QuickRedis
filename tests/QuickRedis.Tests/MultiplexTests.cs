@@ -144,4 +144,61 @@ public class MultiplexTests
             await client.DelAsync(key);
         }
     }
+
+    [Fact]
+    public async Task large_one_off_commands_interleaved_with_small_ones_keep_reply_order()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        // 回归：大命令（>32KB，one-off 段直写 _unsent）曾绕过 accum 冲刷，
+        // 线上字节序乱于 _pending 序 → 回复错位配对。大 SET 与小 GET 并发混发，
+        // 每个 GET 必须拿到自己的值（错配会拿到 "+OK"）。
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.SingleConnection);
+        var bigKeys = Enumerable.Range(0, 20).Select(i => K($"big{i}")).ToArray();
+        var smallKeys = Enumerable.Range(0, 50).Select(i => K($"s{i}")).ToArray();
+        try
+        {
+            // 预置小键值，便于 GET 回复可区分归属。
+            await client.PipelineAsync(smallKeys.Select((k, i) => new[] { "SET", k, $"v{i}" }).ToArray());
+
+            var bigValues = bigKeys.ToDictionary(
+                k => k,
+                k => string.Create(40 * 1024, k, (span, key) =>
+                {
+                    key.AsSpan().CopyTo(span);
+                    span[key.Length..].Fill('x');
+                }));
+
+            await Task.WhenAll(
+                Task.Run(async () =>
+                {
+                    for (int round = 0; round < 5; round++)
+                    {
+                        foreach (var (key, value) in bigValues)
+                        {
+                            await client.SetAsync(key, value);
+                        }
+                    }
+                }),
+                Task.Run(async () =>
+                {
+                    for (int round = 0; round < 6; round++)
+                    {
+                        for (int i = 0; i < smallKeys.Length; i++)
+                        {
+                            RedisValue got = await client.GetAsync(smallKeys[i]);
+                            Assert.Equal($"v{i}", got.ToString());
+                        }
+                    }
+                }));
+
+            foreach (var (key, value) in bigValues)
+            {
+                Assert.Equal(value, (await client.GetAsync(key)).ToString());
+            }
+        }
+        finally
+        {
+            await client.DelAsync(bigKeys.Concat(smallKeys).ToArray());
+        }
+    }
 }

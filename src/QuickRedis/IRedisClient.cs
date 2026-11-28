@@ -9,6 +9,24 @@ public interface IRedisClient : IAsyncDisposable
 {
     RedisTopology Topology { get; }
 
+    // ---- Distributed Lock ---------------------------------------------------------------
+
+    QuickRedisLock? Acquire(
+        string key,
+        TimeSpan lockTimeout,
+        TimeSpan? waitTimeout = null,
+        TimeSpan? refreshInterval = null,
+        CancellationToken cancellationToken = default
+    );
+
+    ValueTask<QuickRedisLock?> AcquireAsync(
+        string key,
+        TimeSpan lockTimeout,
+        TimeSpan? waitTimeout = null,
+        TimeSpan? refreshInterval = null,
+        CancellationToken cancellationToken = default
+    );
+
     // ---- String ------------------------------------------------------------------------
 
     ValueTask<RedisValue> GetAsync(string key, CancellationToken cancellationToken = default);
@@ -60,6 +78,8 @@ public interface IRedisClient : IAsyncDisposable
 
     ValueTask<RedisValue> HGetAsync(string key, string field, CancellationToken cancellationToken = default);
 
+    long HSet(string key, string field, RedisValueInput value, CancellationToken cancellationToken = default);
+
     ValueTask<long> HSetAsync(string key, string field, RedisValueInput value, CancellationToken cancellationToken = default);
 
     ValueTask<bool> HSetNxAsync(string key, string field, RedisValueInput value, CancellationToken cancellationToken = default);
@@ -69,6 +89,8 @@ public interface IRedisClient : IAsyncDisposable
     ValueTask HMSetAsync(string key, IReadOnlyDictionary<string, string> fields, CancellationToken cancellationToken = default);
 
     ValueTask<RedisValue[]> HMGetAsync(string key, IEnumerable<string> fields, CancellationToken cancellationToken = default);
+
+    Dictionary<string, RedisValue> HGetAll(string key, CancellationToken cancellationToken = default);
 
     ValueTask<Dictionary<string, RedisValue>> HGetAllAsync(string key, CancellationToken cancellationToken = default);
 
@@ -97,6 +119,8 @@ public interface IRedisClient : IAsyncDisposable
     // ---- Key ---------------------------------------------------------------------------
 
     ValueTask<long> DelAsync(params string[] keys);
+
+    ValueTask<long> DelAsync(IEnumerable<string> keys, CancellationToken cancellationToken);
 
     ValueTask<long> UnlinkAsync(params string[] keys);
 
@@ -323,6 +347,22 @@ public interface IRedisClient : IAsyncDisposable
     );
 
     ValueTask<RedisValue> EvalAsync(string script, CancellationToken cancellationToken = default);
+
+    /// <summary>预编码脚本的 EVAL（热路径：脚本字节只编码一次）；无 key 传 <see cref="string.Empty"/>；标量/表均保真。</summary>
+    ValueTask<RedisResult> EvalAsync(
+        byte[] script,
+        string key,
+        IReadOnlyList<RedisValueInput>? arguments = null,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary>同步版预编码 EVAL（独占连接同步 I/O）。</summary>
+    RedisResult Eval(
+        byte[] script,
+        string key,
+        IReadOnlyList<RedisValueInput>? arguments = null,
+        CancellationToken cancellationToken = default
+    );
 
     ValueTask<RedisValue> EvalShaAsync(
         string sha1,

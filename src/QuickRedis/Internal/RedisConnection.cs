@@ -20,7 +20,13 @@ internal sealed class RedisConnection : IAsyncDisposable
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _enqueueLock = new();
     private readonly ConcurrentQueue<PendingCommand> _pending = [];
-    private readonly Queue<byte[]> _unsent = new();
+    private readonly Queue<WriteSegment> _unsent = new();
+    // 共享写缓冲：多路复用路径的命令在入队锁内直接编码进这块缓冲（同 SE.Redis 模型），
+    // 缓冲段落化后一次写出——消除每命令 byte[] 与写循环合并拷贝。
+    private byte[]? _accumBuffer;
+    private int _accumLength;
+    private const int AccumBufferMinBytes = 16 * 1024;
+    private const int LargeCommandBytes = 32 * 1024;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly SemaphoreSlim _wake = new(0);
     private readonly CancellationTokenSource _loopCts = new();
@@ -125,11 +131,105 @@ internal sealed class RedisConnection : IAsyncDisposable
         }
     }
 
+    public void ConnectSync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var client = new TcpClient();
+        Task connect = client.ConnectAsync(_endPoint.Host, _endPoint.Port);
+        try
+        {
+            if (_endPoint.ConnectTimeoutMs > 0 && !connect.Wait(_endPoint.ConnectTimeoutMs))
+            {
+                throw new TimeoutException($"连接 {_endPoint.HostAndPort} 超时（{_endPoint.ConnectTimeoutMs}ms）");
+            }
+
+            connect.GetAwaiter().GetResult();
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
+        }
+
+        client.NoDelay = true;
+        if (_endPoint.ReceiveTimeoutMs > 0)
+        {
+            client.ReceiveTimeout = _endPoint.ReceiveTimeoutMs;
+            client.SendTimeout = _endPoint.ReceiveTimeoutMs;
+        }
+
+        try
+        {
+            Stream stream = client.GetStream();
+            if (_endPoint.Ssl)
+            {
+                var ssl = new SslStream(stream, leaveInnerStreamOpen: false);
+                ssl.AuthenticateAsClient(_endPoint.Host);
+                stream = ssl;
+            }
+
+            _client = client;
+            _stream = stream;
+            _reader = new RespReader(stream);
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
+        }
+
+        if (!string.IsNullOrEmpty(_endPoint.Password))
+        {
+            string[] authArgs = string.IsNullOrEmpty(_endPoint.User)
+                ? ["AUTH", _endPoint.Password]
+                : ["AUTH", _endPoint.User, _endPoint.Password];
+            SendCoreSync(RespWriter.Encode(authArgs), cancellationToken);
+        }
+
+        if (_endPoint.Database != 0)
+        {
+            SendCoreSync(RespWriter.Encode("SELECT", _endPoint.Database.ToString()), cancellationToken);
+        }
+    }
+
     // ---- 多路复用路径 ----------------------------------------------------------------
 
-    public async ValueTask<RedisResult> SendMultiplexedAsync(byte[] command, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// 待写出的缓冲段。Pooled 段来自连接的共享写缓冲（写完归还池），非 Pooled 段是一次性精确缓冲；
+    /// 每块缓冲同一时刻至多对应一个段，归还无需引用计数。
+    /// </summary>
+    private readonly struct WriteSegment(byte[] buffer, int length, bool pooled)
+    {
+        public readonly byte[] Buffer = buffer;
+        public readonly int Length = length;
+        public readonly bool Pooled = pooled;
+    }
+
+    public ValueTask<RedisResult> SendMultiplexedAsync(string[] arguments, CancellationToken cancellationToken = default)
+    {
+        (PendingCommand pending, bool inline) = EnqueueEncoded(arguments);
+        return SendAndAwaitAsync(pending, inline, cancellationToken);
+    }
+
+    public ValueTask<RedisResult> SendMultiplexedAsync(RedisValueInput[] arguments, CancellationToken cancellationToken = default)
+    {
+        (PendingCommand pending, bool inline) = EnqueueEncoded(arguments);
+        return SendAndAwaitAsync(pending, inline, cancellationToken);
+    }
+
+    public ValueTask<RedisResult> SendMultiplexedAsync(byte[] command, CancellationToken cancellationToken = default)
     {
         (PendingCommand pending, bool inline) = Enqueue(command);
+        return SendAndAwaitAsync(pending, inline, cancellationToken);
+    }
+
+    private async ValueTask<RedisResult> SendAndAwaitAsync(
+        PendingCommand pending,
+        bool inline,
+        CancellationToken cancellationToken
+    )
+    {
         await TryInlineFlushAsync(inline);
         return await pending.WaitAsync(cancellationToken);
     }
@@ -153,50 +253,15 @@ internal sealed class RedisConnection : IAsyncDisposable
             UpdateBurstScore(idle);
             inline = idle;
             bool asyncCompletion = !idle;
+            // 批量段直写 _unsent：先冲刷 accum，保住与 _pending 一致的线上序。
+            FlushAccumulatedLocked();
             for (int i = 0; i < commands.Count; i++)
             {
-                var pending = new PendingCommand(asyncCompletion);
+                var pending = PendingCommand.Lease(asyncCompletion);
                 pendings[i] = pending;
                 _pending.Enqueue(pending);
-                _unsent.Enqueue(commands[i]);
+                _unsent.Enqueue(new WriteSegment(commands[i], commands[i].Length, pooled: false));
             }
-        }
-
-        await TryInlineFlushAsync(inline);
-        return await AwaitBatchAsync(pendings, cancellationToken);
-    }
-
-    /// <summary>
-    /// 预合并的管道缓冲：N 条命令一个 byte[]，只入队一次写（回复仍按 N 个等待者配对）。
-    /// </summary>
-    public async ValueTask<RedisResult[]> SendBatchMultiplexedAsync(
-        byte[] encodedBatch,
-        int commandCount,
-        CancellationToken cancellationToken = default
-    )
-    {
-        if (commandCount == 0)
-        {
-            return [];
-        }
-
-        var pendings = new PendingCommand[commandCount];
-        bool inline;
-        lock (_enqueueLock)
-        {
-            ThrowIfFaulted();
-            bool idle = _pending.Count == 0;
-            UpdateBurstScore(idle);
-            inline = idle;
-            bool asyncCompletion = !idle;
-            for (int i = 0; i < commandCount; i++)
-            {
-                var pending = new PendingCommand(asyncCompletion);
-                pendings[i] = pending;
-                _pending.Enqueue(pending);
-            }
-
-            _unsent.Enqueue(encodedBatch);
         }
 
         await TryInlineFlushAsync(inline);
@@ -226,12 +291,121 @@ internal sealed class RedisConnection : IAsyncDisposable
             // 空闲且近期无积压：调用方直写（单发延迟关键路径，无写循环唤醒）；
             // 并发在途或突发余温未退：交给写循环合并，避免每批首条命令单独写一次。
             inline = idle && _burstScore == 0;
-            pending = new PendingCommand(!idle);
+            pending = PendingCommand.Lease(!idle);
             _pending.Enqueue(pending);
-            _unsent.Enqueue(command);
+            // byte[] 路径（同步回退）绕过 accum：先冲刷，保住与 _pending 一致的线上序。
+            FlushAccumulatedLocked();
+            _unsent.Enqueue(new WriteSegment(command, command.Length, pooled: false));
         }
 
         return (pending, inline);
+    }
+
+    // string / RedisValueInput 参数：在入队锁内直接编码进共享写缓冲，段满或换段时才段落化。
+    private (PendingCommand Pending, bool Inline) EnqueueEncoded(string[] arguments)
+    {
+        PendingCommand pending;
+        bool inline;
+        lock (_enqueueLock)
+        {
+            ThrowIfFaulted();
+            bool idle = _pending.Count == 0;
+            UpdateBurstScore(idle);
+            inline = idle && _burstScore == 0;
+            pending = PendingCommand.Lease(!idle);
+            _pending.Enqueue(pending);
+
+            int needed = RespWriter.Measure(arguments);
+            if (needed > LargeCommandBytes)
+            {
+                // 大命令（如大 value 写入）：一次性精确缓冲单独成段，避免在锁内做长拷贝。
+                // 必须先冲刷 accum：one-off 段直写 _unsent，若 accum 尚有先入队命令未段落化，
+                // 线上字节序会乱于 _pending 序（回复错位配对）。
+                FlushAccumulatedLocked();
+                byte[] oneOff = RespWriter.Encode(arguments);
+                _unsent.Enqueue(new WriteSegment(oneOff, oneOff.Length, pooled: false));
+                return (pending, inline);
+            }
+
+            EnsureAccumCapacityLocked(needed);
+            _accumLength += RespWriter.EncodeInto(_accumBuffer.AsSpan(_accumLength), arguments);
+        }
+
+        return (pending, inline);
+    }
+
+    private (PendingCommand Pending, bool Inline) EnqueueEncoded(RedisValueInput[] arguments)
+    {
+        PendingCommand pending;
+        bool inline;
+        lock (_enqueueLock)
+        {
+            ThrowIfFaulted();
+            bool idle = _pending.Count == 0;
+            UpdateBurstScore(idle);
+            inline = idle && _burstScore == 0;
+            pending = PendingCommand.Lease(!idle);
+            _pending.Enqueue(pending);
+
+            int needed = RespWriter.MeasureInputs(arguments);
+            if (needed > LargeCommandBytes)
+            {
+                // 同上：直写 _unsent 前先冲刷 accum，保住线上字节序与 _pending 序一致。
+                FlushAccumulatedLocked();
+                byte[] oneOff = RespWriter.EncodeInputs(arguments);
+                _unsent.Enqueue(new WriteSegment(oneOff, oneOff.Length, pooled: false));
+                return (pending, inline);
+            }
+
+            EnsureAccumCapacityLocked(needed);
+            _accumLength += RespWriter.EncodeInputsInto(_accumBuffer.AsSpan(_accumLength), arguments);
+        }
+
+        return (pending, inline);
+    }
+
+    /// <summary>确保累积缓冲能容纳 needed 字节；装不下则先段落化当前缓冲并换取（或扩容）新缓冲。</summary>
+    private void EnsureAccumCapacityLocked(int needed)
+    {
+        if (_accumBuffer is not null && _accumBuffer.Length - _accumLength >= needed)
+        {
+            return;
+        }
+
+        FlushAccumulatedLocked();
+        _accumBuffer = ArrayPool<byte>.Shared.Rent(Math.Max(AccumBufferMinBytes, needed));
+        _accumLength = 0;
+    }
+
+    /// <summary>把累积缓冲整体段落化入队（缓冲随段移交，写出后归还池）。</summary>
+    private void FlushAccumulatedLocked()
+    {
+        if (_accumLength > 0 && _accumBuffer is not null)
+        {
+            _unsent.Enqueue(new WriteSegment(_accumBuffer, _accumLength, pooled: true));
+            _accumBuffer = null;
+            _accumLength = 0;
+        }
+    }
+
+    /// <summary>故障清退：未发送段与累积缓冲全部归还（段中的在途命令已由 FailAll 统一置错）。</summary>
+    private void ReturnUnsentBuffersLocked()
+    {
+        while (_unsent.TryDequeue(out WriteSegment segment))
+        {
+            if (segment.Pooled)
+            {
+                ArrayPool<byte>.Shared.Return(segment.Buffer);
+            }
+        }
+
+        if (_accumBuffer is not null)
+        {
+            ArrayPool<byte>.Shared.Return(_accumBuffer);
+            _accumBuffer = null;
+        }
+
+        _accumLength = 0;
     }
 
     // 突发感知：有并发在途则累积，连续空闲则衰减；衰减到 0 后恢复"空闲直写"。
@@ -271,23 +445,43 @@ internal sealed class RedisConnection : IAsyncDisposable
 
     private async ValueTask DrainAndWriteAsync()
     {
-        byte[][] commands;
+        WriteSegment[] segments;
         lock (_enqueueLock)
         {
+            FlushAccumulatedLocked();
             if (_unsent.Count == 0)
             {
                 return;
             }
 
-            commands = new byte[_unsent.Count][];
+            segments = new WriteSegment[_unsent.Count];
             int index = 0;
-            while (_unsent.Count > 0)
+            while (_unsent.TryDequeue(out WriteSegment segment))
             {
-                commands[index++] = _unsent.Dequeue();
+                segments[index++] = segment;
             }
         }
 
-        await WriteBatchAsync(commands, _loopCts.Token);
+        foreach (WriteSegment segment in segments)
+        {
+            try
+            {
+                if (_stream is null)
+                {
+                    throw new InvalidOperationException("连接尚未建立");
+                }
+
+                await _stream.WriteAsync(segment.Buffer.AsMemory(0, segment.Length), _loopCts.Token);
+            }
+            finally
+            {
+                // 写完成（或失败——故障连接的缓冲本就不可复用）即归还。
+                if (segment.Pooled)
+                {
+                    ArrayPool<byte>.Shared.Return(segment.Buffer);
+                }
+            }
+        }
     }
 
     private void SignalFlush()
@@ -339,6 +533,9 @@ internal sealed class RedisConnection : IAsyncDisposable
                         bool any;
                         lock (_enqueueLock)
                         {
+                            // 必须先冲刷累积缓冲再判空：入队编码进 accum 时 _unsent 仍为空，
+                            // 若先判空会漏掉刚入队的命令，且其 flush 信号已被本轮消费（永久 stall）。
+                            FlushAccumulatedLocked();
                             any = _unsent.Count > 0;
                         }
 
@@ -431,11 +628,26 @@ internal sealed class RedisConnection : IAsyncDisposable
 
         lock (_enqueueLock)
         {
-            _unsent.Clear();
+            ReturnUnsentBuffersLocked();
         }
     }
 
     // ---- 独占路径 --------------------------------------------------------------------
+
+    public RedisResult SendResultSync(byte[] command, CancellationToken cancellationToken = default)
+    {
+        _gate.Wait(cancellationToken);
+        try
+        {
+            WriteSync(command, cancellationToken);
+            RedisResult result = _reader!.ReadSync(cancellationToken);
+            return result.IsError ? throw new RedisServerException(result.ErrorMessage!) : result;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
 
     public async ValueTask<RedisResult> SendResultAsync(byte[] command, CancellationToken cancellationToken = default)
     {
@@ -485,6 +697,43 @@ internal sealed class RedisConnection : IAsyncDisposable
     }
 
     /// <summary>
+    /// 预合并管道缓冲（一块 byte[] 承载 N 条命令）：一次写出、顺序直读 N 条回复。
+    /// 与逐命令入队多路复用不同，此路径无 PendingCommand/注册开销，供 PipelineAsync 独占连接使用。
+    /// </summary>
+    public async ValueTask<RedisResult[]> SendPipelineResultsAsync(
+        byte[] batch,
+        int commandCount,
+        CancellationToken cancellationToken = default
+    )
+    {
+        await AcquireGateAsync(cancellationToken);
+        try
+        {
+            await WriteAsync(batch, cancellationToken);
+
+            var results = new RedisResult[commandCount];
+            for (int i = 0; i < commandCount; i++)
+            {
+                results[i] = await _reader!.ReadAsync(cancellationToken);
+            }
+
+            foreach (RedisResult result in results)
+            {
+                if (result.IsError)
+                {
+                    throw new RedisServerException(result.ErrorMessage!);
+                }
+            }
+
+            return results;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
     /// 只写不读（订阅模式：确认与消息统一由接收循环读取）。
     /// </summary>
     public async ValueTask WriteCommandAsync(byte[] command, CancellationToken cancellationToken = default)
@@ -506,6 +755,12 @@ internal sealed class RedisConnection : IAsyncDisposable
     /// </summary>
     public ValueTask<RedisResult> ReadPushAsync(CancellationToken cancellationToken = default) =>
         _reader!.ReadAsync(cancellationToken);
+
+    private void SendCoreSync(byte[] command, CancellationToken cancellationToken)
+    {
+        WriteSync(command, cancellationToken);
+        _reader!.ReadValueSync(cancellationToken);
+    }
 
     private async ValueTask<RedisValue> SendCoreAsync(byte[] command, CancellationToken cancellationToken)
     {
@@ -560,6 +815,17 @@ internal sealed class RedisConnection : IAsyncDisposable
         }
     }
 
+    private void WriteSync(byte[] command, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_stream is null)
+        {
+            throw new InvalidOperationException("连接尚未建立");
+        }
+
+        _stream.Write(command);
+    }
+
     private async ValueTask WriteAsync(byte[] command, CancellationToken cancellationToken)
     {
         if (_stream is null)
@@ -574,6 +840,21 @@ internal sealed class RedisConnection : IAsyncDisposable
         _gate.Wait(0, cancellationToken)
             ? ValueTask.CompletedTask
             : new ValueTask(_gate.WaitAsync(cancellationToken));
+
+    public void DisposeSync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _gate.Dispose();
+        _wake.Dispose();
+        _loopCts.Dispose();
+        _stream?.Dispose();
+        _client?.Dispose();
+        FailAll(new ObjectDisposedException(nameof(RedisConnection)));
+    }
 
     public async ValueTask DisposeAsync()
     {
@@ -621,29 +902,39 @@ internal sealed class RedisConnection : IAsyncDisposable
 /// 多路复用下的一条在途命令：读循环按 FIFO 完成；调用方取消不破坏连接（回复仍会被消费）。
 /// 用 <see cref="IValueTaskSource{T}"/> 承载完成（无 Task/TCS 分配）；
 /// 完成回调按场景选择同步/异步——单发同步（省线程池调度），并发异步（避免读循环被续体拖延）。
+/// 对象经 <see cref="Lease"/> 池化复用：归还发生在消费者 <see cref="IValueTaskSource{RedisResult}.GetResult"/>
+/// 之后；代际号保证迟到的取消回调不会毒化已复用的新租约。
 /// </summary>
 internal sealed class PendingCommand : IValueTaskSource<RedisResult>
 {
+    private static readonly ConcurrentBag<PendingCommand> Pool = [];
+
     private ManualResetValueTaskSourceCore<RedisResult> _core;
     private int _completed;
-
-    public PendingCommand(bool runContinuationsAsynchronously) =>
-        _core = new ManualResetValueTaskSourceCore<RedisResult>
-        {
-            RunContinuationsAsynchronously = runContinuationsAsynchronously
-        };
+    private bool _canceled;
+    private int _generation;
 
     public ValueTask<RedisResult> WaitAsync(CancellationToken cancellationToken)
     {
+        int generation = _generation;
         ValueTask<RedisResult> task = new(this, _core.Version);
         return cancellationToken.CanBeCanceled
-            ? WaitWithCancellationAsync(task, cancellationToken)
+            ? WaitWithCancellationAsync(task, cancellationToken, generation)
             : task;
     }
 
-    private async ValueTask<RedisResult> WaitWithCancellationAsync(ValueTask<RedisResult> task, CancellationToken cancellationToken)
+    private async ValueTask<RedisResult> WaitWithCancellationAsync(
+        ValueTask<RedisResult> task,
+        CancellationToken cancellationToken,
+        int generation
+    )
     {
-        using (cancellationToken.Register(static state => ((PendingCommand)state!).TrySetCanceled(), this))
+        // 状态携带租约代际：迟到的取消（对象已归还并被新命令租走）直接失效。
+        using (cancellationToken.Register(static state =>
+        {
+            var (pending, generation) = ((PendingCommand, int))state!;
+            pending.TrySetCanceled(generation);
+        }, (this, generation)))
         {
             return await task;
         }
@@ -665,16 +956,54 @@ internal sealed class PendingCommand : IValueTaskSource<RedisResult>
         }
     }
 
-    public void TrySetCanceled()
+    public void TrySetCanceled(int generation)
     {
-        // ManualResetValueTaskSourceCore 没有 SetCanceled：用 OCE 表达取消，await 侧语义一致。
+        if (generation != Volatile.Read(ref _generation))
+        {
+            return;
+        }
+
         if (Interlocked.Exchange(ref _completed, 1) == 0)
         {
+            // ManualResetValueTaskSourceCore 没有 SetCanceled：用 OCE 表达取消，await 侧语义一致。
+            // 取消完成的对象不入池（否则迟到取消与新租约竞态），交由 GC 回收。
+            _canceled = true;
             _core.SetException(new OperationCanceledException());
         }
     }
 
-    RedisResult IValueTaskSource<RedisResult>.GetResult(short token) => _core.GetResult(token);
+    /// <summary>从池中租取（或新建）一条在途命令并完成复位。</summary>
+    public static PendingCommand Lease(bool runContinuationsAsynchronously)
+    {
+        PendingCommand command = Pool.TryTake(out PendingCommand? pooled) ? pooled : new PendingCommand();
+        command.ResetForLease(runContinuationsAsynchronously);
+        return command;
+    }
+
+    private void ResetForLease(bool runContinuationsAsynchronously)
+    {
+        _generation++;
+        _completed = 0;
+        _canceled = false;
+        _core.Reset();
+        _core.RunContinuationsAsynchronously = runContinuationsAsynchronously;
+    }
+
+    RedisResult IValueTaskSource<RedisResult>.GetResult(short token)
+    {
+        try
+        {
+            return _core.GetResult(token);
+        }
+        finally
+        {
+            // 正常完成（含服务端错误回复）可复用；取消完成的交由 GC。finally 保证异常路径同样归还。
+            if (!_canceled)
+            {
+                Pool.Add(this);
+            }
+        }
+    }
 
     ValueTaskSourceStatus IValueTaskSource<RedisResult>.GetStatus(short token) => _core.GetStatus(token);
 
@@ -718,10 +1047,16 @@ internal sealed class RedisConnectionPool(RedisEndPoint endPoint) : IAsyncDispos
         return await connection.SendBatchMultiplexedAsync(commands, cancellationToken);
     }
 
-    public async ValueTask<RedisResult[]> SendBatchAsync(byte[] encodedBatch, int commandCount, CancellationToken cancellationToken = default)
+    public async ValueTask<RedisResult> SendAsync(string[] arguments, CancellationToken cancellationToken = default)
     {
         RedisConnection connection = await PickSharedAsync(cancellationToken);
-        return await connection.SendBatchMultiplexedAsync(encodedBatch, commandCount, cancellationToken);
+        return await connection.SendMultiplexedAsync(arguments, cancellationToken);
+    }
+
+    public async ValueTask<RedisResult> SendAsync(RedisValueInput[] arguments, CancellationToken cancellationToken = default)
+    {
+        RedisConnection connection = await PickSharedAsync(cancellationToken);
+        return await connection.SendMultiplexedAsync(arguments, cancellationToken);
     }
 
     private async ValueTask<RedisConnection> PickSharedAsync(CancellationToken cancellationToken)
@@ -870,6 +1205,60 @@ internal sealed class RedisConnectionPool(RedisEndPoint endPoint) : IAsyncDispos
 
     // ---- 独占路径（事务 / 订阅 / 阻塞命令） ------------------------------------------
 
+    public RedisConnection RentSync(CancellationToken cancellationToken = default)
+    {
+        _limiter.Wait(cancellationToken);
+        try
+        {
+            if (_idleExclusive.TryTake(out RedisConnection? connection))
+            {
+                if (connection.IsConnected)
+                {
+                    return connection;
+                }
+
+                // 已失效的空闲连接：先释放再补建，不能覆盖引用后泄漏 socket。
+                connection.DisposeSync();
+            }
+
+            connection = new RedisConnection(EndPoint);
+            try
+            {
+                connection.ConnectSync(cancellationToken);
+                return connection;
+            }
+            catch
+            {
+                connection.DisposeSync();
+                throw;
+            }
+        }
+        catch
+        {
+            _limiter.Release();
+            throw;
+        }
+    }
+
+    public void ReturnSync(RedisConnection connection)
+    {
+        try
+        {
+            if (connection.IsConnected && Volatile.Read(ref _disposed) == 0)
+            {
+                _idleExclusive.Add(connection);
+            }
+            else
+            {
+                connection.DisposeSync();
+            }
+        }
+        finally
+        {
+            _limiter.Release();
+        }
+    }
+
     public async ValueTask<RedisConnection> RentAsync(CancellationToken cancellationToken = default)
     {
         if (!_limiter.Wait(0, cancellationToken))
@@ -878,9 +1267,15 @@ internal sealed class RedisConnectionPool(RedisEndPoint endPoint) : IAsyncDispos
         }
         try
         {
-            if (_idleExclusive.TryTake(out RedisConnection? connection) && connection.IsConnected)
+            if (_idleExclusive.TryTake(out RedisConnection? connection))
             {
-                return connection;
+                if (connection.IsConnected)
+                {
+                    return connection;
+                }
+
+                // 已失效的空闲连接：先释放再补建，不能覆盖引用后泄漏 socket。
+                await connection.DisposeAsync();
             }
 
             connection = new RedisConnection(EndPoint);

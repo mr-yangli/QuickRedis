@@ -19,11 +19,44 @@ public sealed partial class QuickRedisClient
         cmd.AddRange(keys);
         cmd.AddRange(arguments);
         string key = keys.Count > 0 ? keys[0] : string.Empty;
-        return await ExecuteAsync([.. cmd], key, true, cancellationToken);
+        RedisResult result = await ExecuteResultAsync([.. cmd], key, true, cancellationToken);
+        return result.AsValue();
     }
 
     public ValueTask<RedisValue> EvalAsync(string script, CancellationToken cancellationToken = default) =>
         EvalAsync(script, [], [], cancellationToken);
+
+    /// <summary>
+    /// 执行预编码的 Lua 脚本（重复执行同一脚本的热路径：脚本字节只编码一次，参数为联合类型）。
+    /// 单 key 路由（集群按 key 定槽）；无 key 传 <see cref="string.Empty"/>。
+    /// 返回 <see cref="RedisResult"/>：脚本返回表时用 <see cref="RedisResult.AsArray"/>，标量用 <see cref="RedisResult.AsValue"/>。
+    /// </summary>
+    public ValueTask<RedisResult> EvalAsync(
+        byte[] script,
+        string key,
+        IReadOnlyList<RedisValueInput>? arguments = null,
+        CancellationToken cancellationToken = default
+    ) =>
+        EvalPreEncodedResultAsync(
+            key,
+            script,
+            cancellationToken,
+            arguments as RedisValueInput[] ?? arguments?.ToArray() ?? []
+        );
+
+    /// <summary>同步版预编码 EVAL（独占连接同步 I/O）；返回 <see cref="RedisResult"/>，标量/表均保真。</summary>
+    public RedisResult Eval(
+        byte[] script,
+        string key,
+        IReadOnlyList<RedisValueInput>? arguments = null,
+        CancellationToken cancellationToken = default
+    ) =>
+        EvalPreEncodedResultSync(
+            key,
+            script,
+            cancellationToken,
+            arguments as RedisValueInput[] ?? arguments?.ToArray() ?? []
+        );
 
     public async ValueTask<RedisValue> EvalShaAsync(
         string sha1,
@@ -354,6 +387,8 @@ public sealed partial class QuickRedisClient
 
     /// <summary>
     /// 管道：一次性发送多条命令并按顺序读取回复（同一路由节点）。
+    /// 走独占连接"一次写出、顺序直读 N 条"（与事务/阻塞命令同通道）：无逐命令 PendingCommand/
+    /// 取消注册/读循环续体乒乓开销。并发管道各自租独占连接，上限受 MaxPoolSize 约束。
     /// </summary>
     public async ValueTask<RedisResult[]> PipelineAsync(
         IReadOnlyList<string[]> commands,
@@ -369,21 +404,38 @@ public sealed partial class QuickRedisClient
         Span<byte> routeBytes = stackalloc byte[Encoding.UTF8.GetMaxByteCount(routeKey.Length)];
         int routeWritten = Encoding.UTF8.GetBytes(routeKey, routeBytes);
         int slot = RedisSlot.GetSlot(routeBytes[..routeWritten]);
-        RedisConnectionPool pool = await _router.ResolveAsync(false, slot, cancellationToken);
-        RedisResult[] results = await pool.SendBatchAsync(
-            RespWriter.EncodeBatch(commands),
-            commands.Count,
-            cancellationToken
-        );
-
-        foreach (RedisResult result in results)
+        // 管道常含写命令：按写路由（主节点/主从主库），避免 SET 管道被路由到只读副本。
+        byte[] batch = RespWriter.EncodeBatch(commands);
+        for (int attempt = 0; attempt < 4; attempt++)
         {
-            if (result.IsError)
+            RedisConnectionPool pool = await _router.ResolveAsync(true, slot, cancellationToken);
+            RedisConnection connection = await pool.RentAsync(cancellationToken);
+            try
             {
-                throw new RedisServerException(result.ErrorMessage!);
+                return await connection.SendPipelineResultsAsync(batch, commands.Count, cancellationToken);
+            }
+            catch (RedisServerException)
+            {
+                // 错误回复已完整读取，连接健康：直接抛给调用方（与多路复用语义一致）。
+                throw;
+            }
+            catch (EndOfStreamException)
+            {
+                await connection.DisposeAsync();
+                continue;
+            }
+            catch
+            {
+                // 取消/解析异常可能留下半条未读回复：必须丢弃连接，不能带回连接池。
+                await connection.DisposeAsync();
+                throw;
+            }
+            finally
+            {
+                await pool.ReturnAsync(connection);
             }
         }
 
-        return results;
+        throw new RedisException("Redis 请求重试次数已用尽");
     }
 }

@@ -705,4 +705,61 @@ public class CommandTests
             await client.DelAsync(key);
         }
     }
+
+    [Fact]
+    public async Task hash_sync_helpers_roundtrip_without_multiplexed_reader()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string key = K("hash:sync");
+        try
+        {
+            Assert.Equal(1, client.HSet(key, "a", "1"));
+            Assert.Equal(0, client.HSet(key, "a", "2"));
+
+            Dictionary<string, RedisValue> values = client.HGetAll(key);
+            Assert.Equal("2", values["a"].ToString());
+            Assert.Equal("2", (await client.HGetAsync(key, "a")).ToString());
+        }
+        finally
+        {
+            await client.DelAsync(key);
+        }
+    }
+
+    [Fact]
+    public async Task eval_preencoded_script_returns_scalars_tables_and_binary_args()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string key = K("eval:pre");
+        byte[] tableScript = System.Text.Encoding.UTF8.GetBytes("return {KEYS[1], ARGV[2]}");
+        byte[] binary = [0xE4, 0xB8, 0xAD];
+        try
+        {
+            // 表回复：RedisResult 保真（AsValue() 路径会丢表）。
+            RedisResult table = await client.EvalAsync(tableScript, key, [key, binary]);
+            Assert.True(table.IsArray);
+            RedisResult[] items = table.AsArray();
+            Assert.Equal(2, items.Length);
+            Assert.Equal(key, items[0].AsValue().ToString());
+            Assert.True(binary.AsSpan().SequenceEqual(items[1].AsValue().AsSpan));
+
+            // 标量回复 + 无 key 调用。
+            RedisResult scalar = await client.EvalAsync(
+                System.Text.Encoding.UTF8.GetBytes("return 7"),
+                string.Empty
+            );
+            Assert.Equal(7, scalar.AsValue().ToInt64());
+
+            // 同步路径。
+            RedisResult synced = client.Eval(tableScript, key, [key, binary]);
+            Assert.True(synced.IsArray);
+            Assert.True(binary.AsSpan().SequenceEqual(synced.AsArray()[1].AsValue().AsSpan));
+        }
+        finally
+        {
+            await client.DelAsync(key);
+        }
+    }
 }

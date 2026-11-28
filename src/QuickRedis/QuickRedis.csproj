@@ -5,6 +5,12 @@
     <RootNamespace>QuickRedis</RootNamespace>
   </PropertyGroup>
 
+  <!-- .NET 11 runtime async：运行时托管挂起替代编译器状态机（消除 async 分配、真调用栈）。
+       net10.0 无此编译开关（仅实验环境变量通道），故仅在 net11.0 启用。 -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net11.0'">
+    <Features>runtime-async=on</Features>
+  </PropertyGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="QuickRedis.Tests" />
     <InternalsVisibleTo Include="QuickRedis.Benchmarks" />

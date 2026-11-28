@@ -74,14 +74,159 @@ public sealed partial class QuickRedisClient : IRedisClient
         bool write = false,
         CancellationToken cancellationToken = default,
         bool blocking = false
-    ) => ExecuteEncodedAsync(RespWriter.Encode(arguments), key, write, cancellationToken, blocking);
+    ) => blocking
+        ? ExecuteEncodedAsync(RespWriter.Encode(arguments), key, write, cancellationToken, blocking: true)
+        : ExecuteEncodedMultiplexedAsync(arguments, null, key, write, cancellationToken);
 
     private ValueTask<RedisResult> ExecuteInputsAsync(
         string key,
         bool write,
         CancellationToken cancellationToken,
         params RedisValueInput[] arguments
-    ) => ExecuteEncodedAsync(RespWriter.EncodeInputs(arguments), key, write, cancellationToken);
+    ) => ExecuteEncodedMultiplexedAsync(null, arguments, key, write, cancellationToken);
+
+    private RedisResult ExecuteResultSync(
+        string[] arguments,
+        string key,
+        bool write = false,
+        CancellationToken cancellationToken = default
+    ) => ExecuteEncodedSync(RespWriter.Encode(arguments), key, write, cancellationToken);
+
+    private RedisResult ExecuteInputsSync(
+        string key,
+        bool write,
+        CancellationToken cancellationToken,
+        params RedisValueInput[] arguments
+    ) => ExecuteEncodedSync(RespWriter.EncodeInputs(arguments), key, write, cancellationToken);
+
+    /// <summary>
+    /// 同步命令：缓存就绪的拓扑走独占连接同步 I/O（零 Task.Run）；
+    /// 需要异步发现/重定向的拓扑安全回退到 Task.Run + 异步路径。
+    /// </summary>
+    private RedisResult ExecuteEncodedSync(
+        byte[] command,
+        string key,
+        bool write = false,
+        CancellationToken cancellationToken = default
+    )
+    {
+        int slot = ComputeSlot(key);
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            if (!_router.TryResolveSync(write, slot, cancellationToken, out RedisConnectionPool? pool))
+            {
+                return ExecuteEncodedFallback(command, key, write, cancellationToken);
+            }
+
+            RedisConnection connection = pool!.RentSync(cancellationToken);
+            try
+            {
+                return connection.SendResultSync(command, cancellationToken);
+            }
+            catch (RedisServerException ex) when (TryParseRedirect(ex.RedisMessage, out _, out _, out _))
+            {
+                // 重定向涉及拓扑刷新/ASK 批量，交给异步路径统一处理。
+                return ExecuteEncodedFallback(command, key, write, cancellationToken);
+            }
+            catch (RedisServerException)
+            {
+                throw;
+            }
+            catch (EndOfStreamException)
+            {
+                connection.DisposeSync();
+                continue;
+            }
+            catch
+            {
+                connection.DisposeSync();
+                throw;
+            }
+            finally
+            {
+                pool.ReturnSync(connection);
+            }
+        }
+
+        throw new RedisException("Redis 请求重试次数已用尽");
+    }
+
+    private RedisResult ExecuteEncodedFallback(
+        byte[] command,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    ) => Task.Run(async () =>
+        {
+            SynchronizationContext.SetSynchronizationContext(null);
+            return await ExecuteEncodedAsync(command, key, write, cancellationToken).ConfigureAwait(false);
+        })
+        .GetAwaiter()
+        .GetResult();
+
+    private static int ComputeSlot(string key)
+    {
+        if (key.Length <= 128)
+        {
+            Span<byte> stackKey = stackalloc byte[Encoding.UTF8.GetMaxByteCount(key.Length)];
+            int written = Encoding.UTF8.GetBytes(key, stackKey);
+            return RedisSlot.GetSlot(stackKey[..written]);
+        }
+
+        return RedisSlot.GetSlot(Encoding.UTF8.GetBytes(key));
+    }
+
+    /// <summary>
+    /// 非阻塞热路径：参数列表直接进多路复用共享写缓冲编码（零中间 byte[]）；
+    /// 重定向时按需编码回退到 <see cref="ExecuteEncodedAsync"/> 的统一重试语义。
+    /// </summary>
+    private async ValueTask<RedisResult> ExecuteEncodedMultiplexedAsync(
+        string[]? stringArguments,
+        RedisValueInput[]? inputArguments,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    )
+    {
+        int slot = ComputeSlot(key);
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            RedisConnectionPool pool = await _router.ResolveAsync(write, slot, cancellationToken);
+            try
+            {
+                return stringArguments is not null
+                    ? await pool.SendAsync(stringArguments, cancellationToken)
+                    : await pool.SendAsync(inputArguments!, cancellationToken);
+            }
+            catch (RedisServerException ex) when (TryParseRedirect(ex.RedisMessage, out char kind, out int redirectedSlot, out string endpoint))
+            {
+                await _router.HandleRedirectAsync(
+                    new RedisRedirectException(kind, redirectedSlot, endpoint),
+                    cancellationToken
+                );
+                slot = redirectedSlot;
+                if (kind == 'A')
+                {
+                    byte[] command = stringArguments is not null
+                        ? RespWriter.Encode(stringArguments)
+                        : RespWriter.EncodeInputs(inputArguments!);
+                    return await SendAskingAsync(endpoint, command, cancellationToken);
+                }
+            }
+            catch (RedisServerException)
+            {
+                // 普通服务端错误：读循环按命令归属抛回，连接不受影响。
+                throw;
+            }
+            catch (EndOfStreamException)
+            {
+                // 连接失效（异常由读循环标记故障），换一条连接重试。
+                continue;
+            }
+        }
+
+        throw new RedisException("Redis 请求重试次数已用尽");
+    }
 
     /// <summary>
     /// 执行已编码的命令。普通命令走多路复用共享连接（并发请求合并写、单读循环分发）；
@@ -95,18 +240,7 @@ public sealed partial class QuickRedisClient : IRedisClient
         bool blocking = false
     )
     {
-        // 短 key 走栈上编码，避免每次命令都分配 byte[] 算槽位。
-        int slot;
-        if (key.Length <= 128)
-        {
-            Span<byte> stackKey = stackalloc byte[Encoding.UTF8.GetMaxByteCount(key.Length)];
-            int written = Encoding.UTF8.GetBytes(key, stackKey);
-            slot = RedisSlot.GetSlot(stackKey[..written]);
-        }
-        else
-        {
-            slot = RedisSlot.GetSlot(Encoding.UTF8.GetBytes(key));
-        }
+        int slot = ComputeSlot(key);
 
         for (int attempt = 0; attempt < 4; attempt++)
         {
@@ -184,6 +318,52 @@ public sealed partial class QuickRedisClient : IRedisClient
 
         throw new RedisException("Redis 请求重试次数已用尽");
     }
+
+    internal async ValueTask<RedisResult> EvalPreEncodedResultAsync(
+        string key,
+        byte[] script,
+        CancellationToken cancellationToken,
+        params RedisValueInput[] arguments
+    )
+    {
+        var command = new RedisValueInput[arguments.Length + 4];
+        command[0] = "EVAL";
+        command[1] = script;
+        command[2] = "1";
+        command[3] = key;
+        arguments.CopyTo(command, 4);
+        return await ExecuteInputsAsync(key, true, cancellationToken, command);
+    }
+
+    internal async ValueTask<RedisValue> EvalPreEncodedAsync(
+        string key,
+        byte[] script,
+        CancellationToken cancellationToken,
+        params RedisValueInput[] arguments
+    ) => (await EvalPreEncodedResultAsync(key, script, cancellationToken, arguments)).AsValue();
+
+    internal RedisResult EvalPreEncodedResultSync(
+        string key,
+        byte[] script,
+        CancellationToken cancellationToken,
+        params RedisValueInput[] arguments
+    )
+    {
+        var command = new RedisValueInput[arguments.Length + 4];
+        command[0] = "EVAL";
+        command[1] = script;
+        command[2] = "1";
+        command[3] = key;
+        arguments.CopyTo(command, 4);
+        return ExecuteInputsSync(key, true, cancellationToken, command);
+    }
+
+    internal RedisValue EvalPreEncodedSync(
+        string key,
+        byte[] script,
+        CancellationToken cancellationToken,
+        params RedisValueInput[] arguments
+    ) => EvalPreEncodedResultSync(key, script, cancellationToken, arguments).AsValue();
 
     private async ValueTask<RedisResult> SendAskingAsync(
         string endpoint,

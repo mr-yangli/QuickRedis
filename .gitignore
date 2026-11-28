@@ -8,3 +8,4 @@ BenchmarkDotNet.Artifacts/
 .aot-smoke-out/
 *.user
 *.suo
+artifacts/

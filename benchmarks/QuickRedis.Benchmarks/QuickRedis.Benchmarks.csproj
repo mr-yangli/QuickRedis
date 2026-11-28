@@ -2,9 +2,16 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
   </PropertyGroup>
+  <!-- 与库一致：net11.0 启用 runtime async，基准方法自身的状态机开销不计入库的对比数字。 -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net11.0'">
+    <Features>runtime-async=on</Features>
+  </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="BenchmarkDotNet" />
     <PackageReference Include="FreeRedis" />
+    <PackageReference Include="NewLife.Redis" />
+    <PackageReference Include="SharpRedis" />
+    <PackageReference Include="StackExchange.Redis" />
     <ProjectReference Include="..\..\src\QuickRedis\QuickRedis.csproj" />
   </ItemGroup>
 </Project>

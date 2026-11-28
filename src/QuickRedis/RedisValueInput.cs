@@ -67,25 +67,50 @@ public readonly struct RedisValueInput : IEquatable<RedisValueInput>
 
     public static implicit operator RedisValueInput(ArraySegment<byte> value) => new(value);
 
-    /// <summary>按 UTF-8 写入 RESP bulk 字符串。</summary>
-    internal void WriteTo(IBufferWriter<byte> writer)
+    /// <summary>负载的 UTF-8/原始字节数（不含 bulk 头尾）。</summary>
+    internal int PayloadByteCount()
     {
         if (_rawString is not null)
         {
-            RespWriter.WriteBulk(writer, _rawString);
+            return Encoding.UTF8.GetByteCount(_rawString);
+        }
+
+        if (_memoryChar.HasValue)
+        {
+            return Encoding.UTF8.GetByteCount(_memoryChar.Value.Span);
+        }
+
+        if (_memoryByte.HasValue)
+        {
+            return _memoryByte.Value.Length;
+        }
+
+        return 0;
+    }
+
+    /// <summary>把负载作为 RESP bulk 写入目标缓冲（头部按预计算的 byteCount 写出），返回写出字节数。</summary>
+    internal int WriteBulkTo(Span<byte> target, int byteCount)
+    {
+        int offset = 0;
+        target[offset++] = (byte)'$';
+        offset += RespWriter.WriteInt32(target[offset..], byteCount);
+        offset += RespWriter.WriteCrlf(target[offset..]);
+        if (_rawString is not null)
+        {
+            offset += Encoding.UTF8.GetBytes(_rawString, target[offset..]);
         }
         else if (_memoryChar.HasValue)
         {
-            RespWriter.WriteBulk(writer, _memoryChar.Value.Span);
+            offset += Encoding.UTF8.GetBytes(_memoryChar.Value.Span, target[offset..]);
         }
         else if (_memoryByte.HasValue)
         {
-            RespWriter.WriteBulkBytes(writer, _memoryByte.Value.Span);
+            _memoryByte.Value.Span.CopyTo(target[offset..]);
+            offset += byteCount;
         }
-        else
-        {
-            RespWriter.WriteBulkBytes(writer, []);
-        }
+
+        offset += RespWriter.WriteCrlf(target[offset..]);
+        return offset;
     }
 
     public bool Equals(RedisValueInput other)

@@ -11,6 +11,11 @@ internal interface ITopologyRouter : IAsyncDisposable
     ValueTask<RedisConnectionPool> ResolveAsync(bool write, int slot, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// 尝试同步路由（缓存已就绪的拓扑直接返回）；需要异步发现时返回 false，由同步 API 安全回退。
+    /// </summary>
+    bool TryResolveSync(bool write, int slot, CancellationToken cancellationToken, out RedisConnectionPool? pool);
+
+    /// <summary>
     /// 按端点直连（仅集群 ASK 重定向使用）。
     /// </summary>
     ValueTask<RedisConnectionPool> ResolveEndpointAsync(string endpoint, CancellationToken cancellationToken = default);
@@ -24,6 +29,12 @@ internal sealed class StandaloneRouter(RedisConnectionPool pool) : ITopologyRout
 {
     public ValueTask<RedisConnectionPool> ResolveAsync(bool write, int slot, CancellationToken cancellationToken = default) =>
         ValueTask.FromResult(pool);
+
+    public bool TryResolveSync(bool write, int slot, CancellationToken cancellationToken, out RedisConnectionPool? result)
+    {
+        result = pool;
+        return true;
+    }
 
     public ValueTask<RedisConnectionPool> ResolveEndpointAsync(string endpoint, CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("ASK 重定向仅出现在集群拓扑");
@@ -58,6 +69,14 @@ internal sealed class MasterReplicaRouter(RedisConnectionPool primary, IReadOnly
 
     public ValueTask<RedisConnectionPool> ResolveEndpointAsync(string endpoint, CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("ASK 重定向仅出现在集群拓扑");
+
+    public bool TryResolveSync(bool write, int slot, CancellationToken cancellationToken, out RedisConnectionPool? pool)
+    {
+        pool = write || replicas.Count == 0
+            ? primary
+            : replicas[(int)((uint)Interlocked.Increment(ref _next) % (uint)replicas.Count)];
+        return true;
+    }
 
     public ValueTask HandleRedirectAsync(RedisRedirectException exception, CancellationToken cancellationToken = default) =>
         ValueTask.CompletedTask;
@@ -122,6 +141,24 @@ internal sealed class SentinelRouter : ITopologyRouter
         }
 
         return primary ?? throw new InvalidOperationException("哨兵未返回可用主节点");
+    }
+
+    public bool TryResolveSync(bool write, int slot, CancellationToken cancellationToken, out RedisConnectionPool? pool)
+    {
+        lock (_stateLock)
+        {
+            // 同 ClusterRouter：时效窗口保留，窗口过期由异步回退触发刷新自愈。
+            if (_primary is null || DateTimeOffset.UtcNow - _lastRefresh > TimeSpan.FromSeconds(10))
+            {
+                pool = null;
+                return false;
+            }
+
+            pool = !write && _replicas.Count > 0
+                ? _replicas[Random.Shared.Next(_replicas.Count)]
+                : _primary;
+            return true;
+        }
     }
 
     public ValueTask<RedisConnectionPool> ResolveEndpointAsync(string endpoint, CancellationToken cancellationToken = default) =>
@@ -292,6 +329,27 @@ internal sealed class ClusterRouter : ITopologyRouter
         }
 
         return GetPool(slotMap.TryGetValue(slot, out RedisEndPoint? endPoint) ? endPoint : _seedNodes[0]);
+    }
+
+    public bool TryResolveSync(bool write, int slot, CancellationToken cancellationToken, out RedisConnectionPool? pool)
+    {
+        RedisEndPoint endPoint;
+        lock (_stateLock)
+        {
+            // 刷新时效窗口必须保留：窗口过期返回 false 让同步 API 走异步回退，
+            // 回退路径的 ResolveAsync 会顺手 RefreshAsync——这是同步命令在
+            // 拓扑变化（如集群故障转移）后的唯一自愈机制。
+            if (_slotMap.Count == 0 || DateTimeOffset.UtcNow - _lastRefresh > TimeSpan.FromMinutes(1))
+            {
+                pool = null;
+                return false;
+            }
+
+            endPoint = _slotMap.TryGetValue(slot, out RedisEndPoint? mapped) ? mapped : _seedNodes[0];
+        }
+
+        pool = GetPool(endPoint);
+        return true;
     }
 
     public ValueTask<RedisConnectionPool> ResolveEndpointAsync(string endpoint, CancellationToken cancellationToken = default)
