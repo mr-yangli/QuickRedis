@@ -24,6 +24,72 @@ public sealed partial class QuickRedisClient : IRedisClient
     /// <summary>诊断：拓扑路由器（内部测试观测连接池状态用）。</summary>
     internal ITopologyRouter RouterForDiagnostics => _router;
 
+    /// <summary>同步命令视图（独占连接真同步 I/O，共用连接池）。</summary>
+    public ISyncRedisClient Sync => _sync ??= new SyncRedisClient(this);
+
+    private ISyncRedisClient? _sync;
+
+    /// <summary>
+    /// 同步解析连接池：缓存就绪直接返回；需要异步发现时回退 Task.Run + 异步解析（罕见路径）。
+    /// </summary>
+    internal RedisConnectionPool ResolvePoolSync(bool write, int slot, CancellationToken cancellationToken)
+    {
+        if (_router.TryResolveSync(write, slot, cancellationToken, out RedisConnectionPool? pool))
+        {
+            return pool!;
+        }
+
+        return Task.Run(async () => await _router.ResolveAsync(write, slot, cancellationToken))
+            .GetAwaiter()
+            .GetResult();
+    }
+
+    /// <summary>同步管道（独占连接一次写出、顺序直读 N 条）。</summary>
+    internal RedisResult[] PipelineSync(IReadOnlyList<string[]> commands, CancellationToken cancellationToken)
+    {
+        if (commands.Count == 0)
+        {
+            return [];
+        }
+
+        string routeKey = commands[0].Length > 1 ? commands[0][1] : string.Empty;
+        Span<byte> routeBytes = stackalloc byte[System.Text.Encoding.UTF8.GetMaxByteCount(routeKey.Length)];
+        int routeWritten = System.Text.Encoding.UTF8.GetBytes(routeKey, routeBytes);
+        int slot = RedisSlot.GetSlot(routeBytes[..routeWritten]);
+        byte[] batch = RespWriter.EncodeBatch(commands);
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            RedisConnectionPool pool = ResolvePoolSync(true, slot, cancellationToken);
+            RedisConnection connection = pool.RentSync(cancellationToken);
+            try
+            {
+                return connection.SendPipelineResultsSync(batch, commands.Count, cancellationToken);
+            }
+            catch (RedisServerException)
+            {
+                // 错误回复已完整读取，连接健康：直接抛给调用方。
+                throw;
+            }
+            catch (EndOfStreamException)
+            {
+                connection.DisposeSync();
+                continue;
+            }
+            catch
+            {
+                // 取消/解析异常可能留下半条未读回复：丢弃连接，不能带回连接池。
+                connection.DisposeSync();
+                throw;
+            }
+            finally
+            {
+                pool.ReturnSync(connection);
+            }
+        }
+
+        throw new RedisException("Redis 请求重试次数已用尽");
+    }
+
     public static QuickRedisClient Create(RedisOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -88,14 +154,14 @@ public sealed partial class QuickRedisClient : IRedisClient
         params RedisValueInput[] arguments
     ) => ExecuteEncodedMultiplexedAsync(null, arguments, key, write, cancellationToken);
 
-    private RedisResult ExecuteResultSync(
+    internal RedisResult ExecuteResultSync(
         string[] arguments,
         string key,
         bool write = false,
         CancellationToken cancellationToken = default
     ) => ExecuteEncodedSync(RespWriter.Encode(arguments), key, write, cancellationToken);
 
-    private RedisResult ExecuteInputsSync(
+    internal RedisResult ExecuteInputsSync(
         string key,
         bool write,
         CancellationToken cancellationToken,

@@ -5,7 +5,7 @@
 兼容 FreeRedis / StackExchange.Redis 的常见写法：
 
 ```
-host:port,password=...,user=...,defaultDatabase=9,minPoolSize=1,maxPoolSize=32,connectTimeout=5000,receiveTimeout=5000,ssl=false,idleseconds=300
+host:port,password=...,user=...,defaultDatabase=12,minPoolSize=1,maxPoolSize=32,connectTimeout=5000,receiveTimeout=5000,ssl=false,idleseconds=300
 ```
 
 `RedisEndPoint.Parse` 解析，`RedisOptions` 提供四种拓扑的快捷工厂。
@@ -201,11 +201,11 @@ BenchmarkDotNet 0.16 InProcess，5 预热 + 10 迭代；数字为单次操作均
 | 32 并发 GET | 134.2 µs | 121.1 µs | 1897.9 µs |
 | 100 条管道 GET | **142.8 µs** / 22.1 KB | 147.2 µs / 15.0 KB | — |
 
-单命令延迟与分配 QuickRedis 最优；并发/管道吞吐与 SharpRedis 同量级（差距 ≤1.1×，且远低于本机服务端单线程处理带来的公共下限），两者都大幅领先 FreeRedis。仓库基准内置 FreeRedis / QuickRedis / SharpRedis 1.0.1 三方对比与 PING canary；换服务器/平台数字会变，复跑基准即可：`dotnet run -c Release -f net11.0 --project benchmarks/QuickRedis.Benchmarks -- --filter "*"`。
+单命令延迟与分配 QuickRedis 最优；并发/管道吞吐与 SharpRedis 同量级（差距 ≤1.1×，且远低于本机服务端单线程处理带来的公共下限），两者都大幅领先 FreeRedis。仓库基准内置 QuickRedis / SharpRedis 1.0.1 / FreeRedis 1.5.5 / StackExchange.Redis 3.4.35 / NewLife.Redis 7.0.2026.1024 五方对比与 PING canary（上表列出前三方实测数据；NewLife 显式管道读需 `FullPipeline=true`）；换服务器/平台数字会变，复跑基准即可：`dotnet run -c Release -f net11.0 --project benchmarks/QuickRedis.Benchmarks -- --filter "*"`。
 
 ## 测试覆盖
 
-共 68 个测试（xunit.v3，直接运行测试 exe），分六册 + AOT 冒烟：
+共 152 例测试（xunit.v3，直接运行测试 exe；140 通过 / 12 跳过），分七册 + AOT 冒烟：
 
 | 册 | 内容 |
 |---|---|
@@ -215,6 +215,7 @@ BenchmarkDotNet 0.16 InProcess，5 预热 + 10 迭代；数字为单次操作均
 | MultiplexTests | 单连接并发 FIFO 配对、错误按命令隔离、管道保序与健康 |
 | ScenarioTests | 分布式锁互斥/属主/过期/续期、原子转账、WATCH CAS、5000 字段/2000 成员批量、1MB 大 value、限流 |
 | LockTests | 分布式锁互斥/等待释放/看门狗/丢锁/参数校验、同步锁与看门狗从读循环续体调用不死锁 |
+| IdleEvictionTests | 空闲连接逐出到下限、独占空闲全逐出、`idleseconds=0` 关闭开关 |
 
 6.2+/7.0 才有的命令按服务器版本动态跳过（本机 5.0.14 跳 6 个，192.168.0.228 的 7.4.9 全跑）。测试目标用 `QUICKREDIS_TEST_CONNECTION` 覆盖，默认 `127.0.0.1:6379,defaultDatabase=12`。
 

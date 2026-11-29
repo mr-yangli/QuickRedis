@@ -112,6 +112,16 @@ public class ClientBenchmarks
         return true;
     }
 
+    [Benchmark]
+    public QuickRedis.RedisValue QuickRedis_SyncGet() => _quick!.Sync.Get("bench:key");
+
+    [Benchmark]
+    public bool QuickRedis_SyncSet() => _quick!.Sync.Set("bench:key", "123");
+
+    [Benchmark]
+    public QuickRedis.RedisResult[] QuickRedis_SyncPipeline100() =>
+        _quick!.Sync.Pipeline(Enumerable.Range(0, 100).Select(_ => new[] { "GET", "bench:key" }).ToArray());
+
     private const int Concurrency = 32;
 
     [Benchmark]

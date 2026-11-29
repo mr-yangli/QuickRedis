@@ -31,7 +31,7 @@ var name = await redis.HGetAsync("user:1", "name");
 四种拓扑：
 
 ```csharp
-var standalone   = QuickRedisClient.Standalone("host:6379,password=...,defaultDatabase=9");
+var standalone   = QuickRedisClient.Standalone("host:6379,password=...,defaultDatabase=12");
 var sentinel     = QuickRedisClient.Sentinel("mymaster", "s1:26379", "s2:26379");
 var cluster      = QuickRedisClient.Cluster("n1:6379", "n2:6379", "n3:6379");
 var masterReplica= QuickRedisClient.MasterReplica("master:6379", "replica1:6379");
@@ -92,7 +92,7 @@ for (int i = 0; i < keys.Length; i += 100)
 ```bash
 dotnet build QuickRedis.slnx -c Release
 
-# 测试（直接运行测试 exe；68 个测试，默认本机 127.0.0.1:6379 db12）
+# 测试（直接运行测试 exe；152 例：140 通过 / 12 跳过，默认本机 127.0.0.1:6379 db12）
 ./tests/QuickRedis.Tests/bin/Release/net11.0/QuickRedis.Tests.exe
 
 # 指向其它服务器（高版本命令按服务器版本自动跳过，低版本不会误报）
@@ -106,7 +106,7 @@ dotnet run -c Release -f net11.0 --project benchmarks/QuickRedis.Benchmarks -- -
 ./scripts/run-aot-smoke.ps1
 ```
 
-测试覆盖核心编解码、并发正确性、全命令族、多路复用、事务/订阅与业务场景（分布式锁、CAS、批量插入、大 value）；基准内置 FreeRedis / QuickRedis / SharpRedis 1.0.1 三方对比、PING canary 与 EVAL 预编码 A/B，数据以本机实测为准（见使用文档"性能实测"），未实测的性能结论不写入文档。
+测试覆盖核心编解码、并发正确性、全命令族、多路复用、事务/订阅与业务场景（分布式锁、CAS、批量插入、大 value）；基准内置 QuickRedis / SharpRedis 1.0.1 / FreeRedis 1.5.5 / StackExchange.Redis 3.4.35 / NewLife.Redis 7.0.2026.1024 五方对比、PING canary 与 EVAL 预编码 A/B（NewLife 显式管道读需 `FullPipeline=true`），数据以本机实测为准（见使用文档"性能实测"），未实测的性能结论不写入文档。
 
 ## 文档
 

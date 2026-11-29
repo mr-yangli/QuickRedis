@@ -711,6 +711,100 @@ internal sealed class RedisConnection : IAsyncDisposable
     }
 
     /// <summary>
+    /// 预合并管道缓冲（一块 byte[] 承载 N 条命令）：一次写出、顺序直读 N 条回复（同步版）。
+    /// </summary>
+    public RedisResult[] SendPipelineResultsSync(IReadOnlyList<byte[]> commands, CancellationToken cancellationToken = default)
+    {
+        Touch();
+        _gate.Wait(cancellationToken);
+        try
+        {
+            if (commands.Count == 1)
+            {
+                WriteSync(commands[0], cancellationToken);
+            }
+            else
+            {
+                int total = 0;
+                for (int i = 0; i < commands.Count; i++)
+                {
+                    total += commands[i].Length;
+                }
+
+                byte[] rented = ArrayPool<byte>.Shared.Rent(total);
+                try
+                {
+                    int offset = 0;
+                    for (int i = 0; i < commands.Count; i++)
+                    {
+                        commands[i].CopyTo(rented, offset);
+                        offset += commands[i].Length;
+                    }
+
+                    WriteSync(rented, 0, offset, cancellationToken);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
+
+            var results = new RedisResult[commands.Count];
+            for (int i = 0; i < commands.Count; i++)
+            {
+                results[i] = _reader!.ReadSync(cancellationToken);
+            }
+
+            foreach (RedisResult result in results)
+            {
+                if (result.IsError)
+                {
+                    throw new RedisServerException(result.ErrorMessage!);
+                }
+            }
+
+            return results;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 预合并管道缓冲（一块 byte[] 承载 N 条命令）：一次写出、顺序直读 N 条回复（同步版）。
+    /// </summary>
+    public RedisResult[] SendPipelineResultsSync(byte[] batch, int commandCount, CancellationToken cancellationToken = default)
+    {
+        Touch();
+        _gate.Wait(cancellationToken);
+        try
+        {
+            WriteSync(batch, 0, batch.Length, cancellationToken);
+
+            var results = new RedisResult[commandCount];
+            for (int i = 0; i < commandCount; i++)
+            {
+                results[i] = _reader!.ReadSync(cancellationToken);
+            }
+
+            foreach (RedisResult result in results)
+            {
+                if (result.IsError)
+                {
+                    throw new RedisServerException(result.ErrorMessage!);
+                }
+            }
+
+            return results;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
     /// 预合并管道缓冲（一块 byte[] 承载 N 条命令）：一次写出、顺序直读 N 条回复。
     /// 与逐命令入队多路复用不同，此路径无 PendingCommand/注册开销，供 PipelineAsync 独占连接使用。
     /// </summary>
@@ -833,13 +927,18 @@ internal sealed class RedisConnection : IAsyncDisposable
 
     private void WriteSync(byte[] command, CancellationToken cancellationToken)
     {
+        WriteSync(command, 0, command.Length, cancellationToken);
+    }
+
+    private void WriteSync(byte[] buffer, int offset, int length, CancellationToken cancellationToken)
+    {
         cancellationToken.ThrowIfCancellationRequested();
         if (_stream is null)
         {
             throw new InvalidOperationException("连接尚未建立");
         }
 
-        _stream.Write(command);
+        _stream.Write(buffer, offset, length);
     }
 
     private async ValueTask WriteAsync(byte[] command, CancellationToken cancellationToken)

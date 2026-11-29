@@ -2,6 +2,7 @@
 
 ## 10.2.3
 
+- **同步命令接口 ISyncRedisClient**：`client.Sync` 同步视图（独立接口，与异步视图共用连接池与拓扑；**真同步 I/O 而非 sync-over-async**——独占连接直接 socket 读写，零 Task/状态机/线程池跳转）。~150 方法全量镜像命令组（String/Hash/Key/List/Set/SortedSet/Bitmap/HLL/Geo/Stream/Script/Server/Publish）+ 同步管道 + 同步事务（WATCH/EXEC/DISCARD，未 Exec 即 Dispose 自动 DISCARD）+ 阻塞命令同步化（BLPOP/BRPOP/XREAD BLOCK 同步阻塞）+ 逃逸舱 `Execute` / `ExecuteInputs`；订阅需常驻接收循环，不在同步面。实测：SyncGet 49.97µs/**128B**（延迟与 NewLife 同步打平、分配反超——全场最低同步 GET 分配；SE sync-over-async 75.4µs）、SyncPipeline100 118.9µs/13.4KB。新增 SyncTests 七用例（各命令组往返、管道有序、事务 WATCH 中止/自动 DISCARD、BLPOP 阻塞、并发配对）。
 - **空闲连接逐出（内存占用治理）**：新增 `idleseconds` 配置（默认 300，0 关闭）。突发期撑起的连接在超过该时长无使用后由池内定时清扫逐出（共享逐出到 `minPoolSize` 下限，独占空闲全逐出——突发资源重连成本低），回收 socket 句柄与每连接缓冲（读 4KB + 写缓冲 ≤16KB）。`Pick` 预留即 Touch，刚被选中的连接不会被误逐；清扫周期为阈值的 1/5（1s–60s）。突发型应用保持默认即可，常驻高吞吐应用可设 0 关闭以免重连抖动。新增 IdleEvictionTests（逐出到下限、独占逐出、关闭开关三用例）与池诊断计数（SharedConnectionCount / IdleExclusiveCount）。
 
 ## 10.2.2

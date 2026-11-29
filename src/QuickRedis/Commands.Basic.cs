@@ -262,7 +262,7 @@ public sealed partial class QuickRedisClient
         return ParseHashFields(result);
     }
 
-    private static Dictionary<string, RedisValue> ParseHashFields(RedisResult result)
+    internal static Dictionary<string, RedisValue> ParseHashFields(RedisResult result)
     {
         RedisResult[] fields = result.IsArray ? result.AsArray() : [];
         var dict = new Dictionary<string, RedisValue>(fields.Length / 2, StringComparer.Ordinal);

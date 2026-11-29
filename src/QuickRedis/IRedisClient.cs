@@ -9,6 +9,9 @@ public interface IRedisClient : IAsyncDisposable
 {
     RedisTopology Topology { get; }
 
+    /// <summary>同步命令视图（独占连接真同步 I/O，非 sync-over-async；共用连接池与拓扑）。</summary>
+    ISyncRedisClient Sync { get; }
+
     // ---- Distributed Lock ---------------------------------------------------------------
 
     QuickRedisLock? Acquire(
