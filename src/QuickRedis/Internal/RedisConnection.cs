@@ -1013,16 +1013,19 @@ internal sealed class RedisConnection : IAsyncDisposable
     }
 }
 
-/// <summary>
-/// 多路复用下的一条在途命令：读循环按 FIFO 完成；调用方取消不破坏连接（回复仍会被消费）。
-/// 用 <see cref="IValueTaskSource{T}"/> 承载完成（无 Task/TCS 分配）；
-/// 完成回调按场景选择同步/异步——单发同步（省线程池调度），并发异步（避免读循环被续体拖延）。
-/// 对象经 <see cref="Lease"/> 池化复用：归还发生在消费者 <see cref="IValueTaskSource{RedisResult}.GetResult"/>
-/// 之后；代际号保证迟到的取消回调不会毒化已复用的新租约。
-/// </summary>
-internal sealed class PendingCommand : IValueTaskSource<RedisResult>
-{
-    private static readonly ConcurrentBag<PendingCommand> Pool = [];
+    /// <summary>
+    /// 多路复用下的一条在途命令：读循环按 FIFO 完成；调用方取消不破坏连接（回复仍会被消费）。
+    /// 用 <see cref="IValueTaskSource{T}"/> 承载完成（无 Task/TCS 分配）；
+    /// 完成回调按场景选择同步/异步——单发同步（省线程池调度），并发异步（避免读循环被续体拖延）。
+    /// 对象经 <see cref="Lease"/> 池化复用（软上限 1024，超出走 GC）：归还发生在消费者
+    /// <see cref="IValueTaskSource{RedisResult}.GetResult"/> 之后；代际号保证迟到的取消回调
+    /// 不会毒化已复用的新租约。
+    /// </summary>
+    internal sealed class PendingCommand : IValueTaskSource<RedisResult>
+    {
+        private static readonly ConcurrentBag<PendingCommand> Pool = [];
+        private const int MaxPooled = 1024;
+        private static int _pooled;
 
     private ManualResetValueTaskSourceCore<RedisResult> _core;
     private int _completed;
@@ -1090,7 +1093,17 @@ internal sealed class PendingCommand : IValueTaskSource<RedisResult>
     /// <summary>从池中租取（或新建）一条在途命令并完成复位。</summary>
     public static PendingCommand Lease(bool runContinuationsAsynchronously)
     {
-        PendingCommand command = Pool.TryTake(out PendingCommand? pooled) ? pooled : new PendingCommand();
+        PendingCommand command;
+        if (Pool.TryTake(out PendingCommand? pooled))
+        {
+            Interlocked.Decrement(ref _pooled);
+            command = pooled;
+        }
+        else
+        {
+            command = new PendingCommand();
+        }
+
         command.ResetForLease(runContinuationsAsynchronously);
         return command;
     }
@@ -1113,9 +1126,11 @@ internal sealed class PendingCommand : IValueTaskSource<RedisResult>
         finally
         {
             // 正常完成（含服务端错误回复）可复用；取消完成的交由 GC。finally 保证异常路径同样归还。
-            if (!_canceled)
+            // 软上限：Add 与计数非原子，峰值时可能轻微越界——无害（下一轮不再入池）。
+            if (!_canceled && Volatile.Read(ref _pooled) < MaxPooled)
             {
                 Pool.Add(this);
+                Interlocked.Increment(ref _pooled);
             }
         }
     }

@@ -1,5 +1,9 @@
 # 变更记录
 
+## 10.2.4
+
+- 审查遗留 P3 处理：`Execute` / `ExecuteInputs` 逃逸舱新增带取消令牌的重载（params 必须为尾参，ct 位于其前）；`PendingCommand` 池化加软上限 1024（峰值驻留有界，越界走 GC）；删除无调用方的 `RespWriter.EncodeBytes` 死代码。
+
 ## 10.2.3
 
 - **同步命令接口 ISyncRedisClient**（单入口直接挂类上）：`client.Get(...)` / `client.HSet(...)` 同步方法与 `GetAsync` 等异步方法并存于同一入口，`client.Sync` 为类型化视图（`=> this`）；共用连接池与拓扑；**真同步 I/O 而非 sync-over-async**——独占连接直接 socket 读写，零 Task/状态机/线程池跳转。partial 文件 `Commands.Sync.cs` 承载同步体。~150 方法全量镜像命令组（String/Hash/Key/List/Set/SortedSet/Bitmap/HLL/Geo/Stream/Script/Server/Publish）+ 同步管道 + 同步事务（WATCH/EXEC/DISCARD，未 Exec 即 Dispose 自动 DISCARD）+ 阻塞命令同步化（BLPOP/BRPOP/XREAD BLOCK 同步阻塞）+ 逃逸舱 `Execute` / `ExecuteInputs`；订阅需常驻接收循环，不在同步面。实测：SyncGet 49.97µs/**128B**（延迟与 NewLife 同步打平、分配反超——全场最低同步 GET 分配；SE sync-over-async 75.4µs）、SyncPipeline100 118.9µs/13.4KB。新增 SyncTests 七用例（各命令组往返、管道有序、事务 WATCH 中止/自动 DISCARD、BLPOP 阻塞、并发配对）。

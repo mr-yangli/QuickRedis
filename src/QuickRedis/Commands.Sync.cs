@@ -1243,8 +1243,16 @@ public sealed partial class QuickRedisClient
     public RedisResult Execute(string key, bool write, params string[] arguments) =>
         ExecuteResultSync(arguments, key, write);
 
+    /// <summary>带取消令牌的重载（params 必须是尾参，故 ct 位于其前）。</summary>
+    public RedisResult Execute(string key, bool write, CancellationToken cancellationToken, params string[] arguments) =>
+        ExecuteResultSync(arguments, key, write, cancellationToken);
+
     public RedisResult ExecuteInputs(string key, bool write, params RedisValueInput[] arguments) =>
         ExecuteInputsSync(key, write, CancellationToken.None, arguments);
+
+    /// <summary>带取消令牌的重载（params 必须是尾参，故 ct 位于其前）。</summary>
+    public RedisResult ExecuteInputs(string key, bool write, CancellationToken cancellationToken, params RedisValueInput[] arguments) =>
+        ExecuteInputsSync(key, write, cancellationToken, arguments);
 
     private static int SlotOf(string key)
     {

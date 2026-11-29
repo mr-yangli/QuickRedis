@@ -384,6 +384,12 @@ public interface ISyncRedisClient
     /// <summary>原始命令直通（参数已构造时避免为每个命令定义同步重载）：write 标记路由语义。</summary>
     RedisResult Execute(string key, bool write, params string[] arguments);
 
+    /// <summary>带取消令牌的重载（params 必须是尾参，故 ct 位于其前）。</summary>
+    RedisResult Execute(string key, bool write, CancellationToken cancellationToken, params string[] arguments);
+
     /// <summary>联合类型参数直通。</summary>
     RedisResult ExecuteInputs(string key, bool write, params RedisValueInput[] arguments);
+
+    /// <summary>带取消令牌的重载。</summary>
+    RedisResult ExecuteInputs(string key, bool write, CancellationToken cancellationToken, params RedisValueInput[] arguments);
 }

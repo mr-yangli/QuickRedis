@@ -124,34 +124,6 @@ internal static class RespWriter
         return buffer;
     }
 
-    public static byte[] EncodeBytes(params byte[][] arguments)
-    {
-        int count = arguments.Length;
-        int total = 1 + DigitCount(count) + 2;
-        foreach (byte[] argument in arguments)
-        {
-            total += 1 + DigitCount(argument.Length) + 2 + argument.Length + 2;
-        }
-
-        var buffer = new byte[total];
-        int offset = 0;
-        buffer[offset++] = (byte)'*';
-        offset += WriteInt32(buffer[offset..], count);
-        offset += WriteCrlf(buffer[offset..]);
-        foreach (byte[] argument in arguments)
-        {
-            buffer[offset++] = (byte)'$';
-            offset += WriteInt32(buffer[offset..], argument.Length);
-            offset += WriteCrlf(buffer[offset..]);
-            argument.CopyTo(buffer, offset);
-            offset += argument.Length;
-            offset += WriteCrlf(buffer[offset..]);
-        }
-
-        Verify(offset, total);
-        return buffer;
-    }
-
     // ---- 底层写入 ---------------------------------------------------------------------
 
     internal static int WriteInt32(Span<byte> target, int value)
