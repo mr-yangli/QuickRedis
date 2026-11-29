@@ -201,7 +201,9 @@ public sealed partial class QuickRedisClient
     }
 
     // ---- Hash --------------------------------------------------------------------------
-    // HSet / HGetAll 已在主类实现（ISyncRedisClient 隐式绑定），此处不重复。
+
+    public long HSet(string key, string field, RedisValueInput value, CancellationToken cancellationToken = default) =>
+        ExecuteInputsSync(key, true, cancellationToken, "HSET", key, field, value).AsValue().ToInt64();
 
     public RedisValue HGet(string key, string field, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["HGET", key, field], key, cancellationToken: cancellationToken).AsValue();
@@ -253,7 +255,8 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
-    // HGetAll 已在主类实现（ISyncRedisClient 隐式绑定），此处不重复。
+    public Dictionary<string, RedisValue> HGetAll(string key, CancellationToken cancellationToken = default) =>
+        ParseHashFields(ExecuteResultSync(["HGETALL", key], key, cancellationToken: cancellationToken));
 
     public long HDel(string key, params string[] fields) => HDel(key, (IEnumerable<string>)fields, CancellationToken.None);
 

@@ -164,13 +164,6 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     ) => await ExecuteAsync(["HGET", key, field], key, cancellationToken: cancellationToken);
 
-    public long HSet(
-        string key,
-        string field,
-        RedisValueInput value,
-        CancellationToken cancellationToken = default
-    ) => ExecuteInputsSync(key, true, cancellationToken, "HSET", key, field, value).AsValue().ToInt64();
-
     public ValueTask<long> HSetAsync(
         string key,
         string field,
@@ -247,11 +240,6 @@ public sealed partial class QuickRedisClient
         );
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
-
-    public Dictionary<string, RedisValue> HGetAll(
-        string key,
-        CancellationToken cancellationToken = default
-    ) => ParseHashFields(ExecuteResultSync(["HGETALL", key], key, cancellationToken: cancellationToken));
 
     public async ValueTask<Dictionary<string, RedisValue>> HGetAllAsync(
         string key,
