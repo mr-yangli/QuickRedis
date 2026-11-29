@@ -7,7 +7,7 @@ namespace QuickRedis;
 /// <summary>
 /// QuickRedis 客户端：支持单机、哨兵、集群、主从四种拓扑，完整命令集，AOT 友好。
 /// </summary>
-public sealed partial class QuickRedisClient : IRedisClient
+public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient
 {
     private readonly ITopologyRouter _router;
     private readonly bool _ownsRouter;
@@ -25,9 +25,9 @@ public sealed partial class QuickRedisClient : IRedisClient
     internal ITopologyRouter RouterForDiagnostics => _router;
 
     /// <summary>同步命令视图（独占连接真同步 I/O，共用连接池）。</summary>
-    public ISyncRedisClient Sync => _sync ??= new SyncRedisClient(this);
+    public ISyncRedisClient Sync => this;
 
-    private ISyncRedisClient? _sync;
+    
 
     /// <summary>
     /// 同步解析连接池：缓存就绪直接返回；需要异步发现时回退 Task.Run + 异步解析（罕见路径）。

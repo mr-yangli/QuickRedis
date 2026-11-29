@@ -5,22 +5,16 @@ using QuickRedis.Internal;
 namespace QuickRedis;
 
 /// <summary>
-/// <see cref="ISyncRedisClient"/> 实现：<see cref="QuickRedisClient"/> 的同步视图。
-/// 全部走独占连接真同步 I/O（直接 socket 读写，零异步机制），与异步视图共用连接池与拓扑。
-/// 同一实例无状态，可在多线程并发调用（连接由池串行化）。
+/// 同步命令面（ISyncRedisClient 实现）：全部走独占连接真同步 I/O（直接 socket 读写，
+/// 零 Task/状态机/线程池跳转），与异步视图共用连接池与拓扑。多线程并发调用时连接由池串行化。
+/// 高并发 Web 场景建议用异步接口（多路复用合并写的吞吐天花板更高）。
 /// </summary>
-public sealed class SyncRedisClient : ISyncRedisClient
+public sealed partial class QuickRedisClient
 {
-    private readonly QuickRedisClient _client;
-
-    internal SyncRedisClient(QuickRedisClient client) => _client = client;
-
-    public RedisTopology Topology => _client.Topology;
-
     // ---- String ------------------------------------------------------------------------
 
     public RedisValue Get(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["GET", key], key, cancellationToken: cancellationToken).AsValue();
+        ExecuteResultSync(["GET", key], key, cancellationToken: cancellationToken).AsValue();
 
     public bool Set(
         string key,
@@ -53,7 +47,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add("KEEPTTL");
         }
 
-        RedisValue result = _client.ExecuteInputsSync(key, true, cancellationToken, [.. args]).AsValue();
+        RedisValue result = ExecuteInputsSync(key, true, cancellationToken, [.. args]).AsValue();
         return result.ToString().Equals("OK", StringComparison.OrdinalIgnoreCase);
     }
 
@@ -64,10 +58,10 @@ public sealed class SyncRedisClient : ISyncRedisClient
         Set(key, value, expiry, false, false, cancellationToken);
 
     public long Incr(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["INCR", key], key, true, cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["INCR", key], key, true, cancellationToken).AsValue().ToInt64();
 
     public long IncrBy(string key, long value, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(
+        ExecuteResultSync(
             ["INCRBY", key, value.ToString(CultureInfo.InvariantCulture)],
             key,
             true,
@@ -75,7 +69,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
         ).AsValue().ToInt64();
 
     public RedisValue IncrByFloat(string key, double value, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(
+        ExecuteResultSync(
             ["INCRBYFLOAT", key, value.ToString("R", CultureInfo.InvariantCulture)],
             key,
             true,
@@ -83,10 +77,10 @@ public sealed class SyncRedisClient : ISyncRedisClient
         ).AsValue();
 
     public long Decr(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["DECR", key], key, true, cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["DECR", key], key, true, cancellationToken).AsValue().ToInt64();
 
     public long DecrBy(string key, long value, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(
+        ExecuteResultSync(
             ["DECRBY", key, value.ToString(CultureInfo.InvariantCulture)],
             key,
             true,
@@ -94,16 +88,16 @@ public sealed class SyncRedisClient : ISyncRedisClient
         ).AsValue().ToInt64();
 
     public long Append(string key, RedisValueInput value, CancellationToken cancellationToken = default) =>
-        _client.ExecuteInputsSync(key, true, cancellationToken, "APPEND", key, value).AsValue().ToInt64();
+        ExecuteInputsSync(key, true, cancellationToken, "APPEND", key, value).AsValue().ToInt64();
 
     public long StrLen(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["STRLEN", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["STRLEN", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
     public RedisValue GetSet(string key, RedisValueInput value, CancellationToken cancellationToken = default) =>
-        _client.ExecuteInputsSync(key, true, cancellationToken, "GETSET", key, value).AsValue();
+        ExecuteInputsSync(key, true, cancellationToken, "GETSET", key, value).AsValue();
 
     public RedisValue GetDel(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["GETDEL", key], key, true, cancellationToken).AsValue();
+        ExecuteResultSync(["GETDEL", key], key, true, cancellationToken).AsValue();
 
     public RedisValue GetEx(string key, TimeSpan? expiry = null, bool persist = false, CancellationToken cancellationToken = default)
     {
@@ -124,18 +118,18 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add("PERSIST");
         }
 
-        return _client.ExecuteResultSync([.. args], key, true, cancellationToken).AsValue();
+        return ExecuteResultSync([.. args], key, true, cancellationToken).AsValue();
     }
 
     public RedisValue GetRange(string key, long start, long end, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(
+        ExecuteResultSync(
             ["GETRANGE", key, start.ToString(CultureInfo.InvariantCulture), end.ToString(CultureInfo.InvariantCulture)],
             key,
             cancellationToken: cancellationToken
         ).AsValue();
 
     public long SetRange(string key, long offset, RedisValueInput value, CancellationToken cancellationToken = default) =>
-        _client.ExecuteInputsSync(
+        ExecuteInputsSync(
             key,
             true,
             cancellationToken,
@@ -156,7 +150,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
         string[] args = new string[keyArray.Length + 1];
         args[0] = "MGET";
         keyArray.CopyTo(args, 1);
-        RedisResult result = _client.ExecuteResultSync(args, keyArray[0], cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(args, keyArray[0], cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
@@ -180,7 +174,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
             return;
         }
 
-        _client.ExecuteInputsSync(firstKey, true, cancellationToken, [.. args]);
+        ExecuteInputsSync(firstKey, true, cancellationToken, [.. args]);
     }
 
     public bool MSetNx(IEnumerable<KeyValuePair<string, RedisValueInput>> items, CancellationToken cancellationToken = default)
@@ -203,19 +197,17 @@ public sealed class SyncRedisClient : ISyncRedisClient
             return false;
         }
 
-        return _client.ExecuteInputsSync(firstKey, true, cancellationToken, [.. args]).AsValue().ToBoolean();
+        return ExecuteInputsSync(firstKey, true, cancellationToken, [.. args]).AsValue().ToBoolean();
     }
 
     // ---- Hash --------------------------------------------------------------------------
+    // HSet / HGetAll 已在主类实现（ISyncRedisClient 隐式绑定），此处不重复。
 
     public RedisValue HGet(string key, string field, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["HGET", key, field], key, cancellationToken: cancellationToken).AsValue();
-
-    public long HSet(string key, string field, RedisValueInput value, CancellationToken cancellationToken = default) =>
-        _client.ExecuteInputsSync(key, true, cancellationToken, "HSET", key, field, value).AsValue().ToInt64();
+        ExecuteResultSync(["HGET", key, field], key, cancellationToken: cancellationToken).AsValue();
 
     public bool HSetNx(string key, string field, RedisValueInput value, CancellationToken cancellationToken = default) =>
-        _client.ExecuteInputsSync(key, true, cancellationToken, "HSETNX", key, field, value).AsValue().ToBoolean();
+        ExecuteInputsSync(key, true, cancellationToken, "HSETNX", key, field, value).AsValue().ToBoolean();
 
     public void HMSet(string key, IReadOnlyDictionary<string, RedisValueInput> fields, CancellationToken cancellationToken = default)
     {
@@ -231,7 +223,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add(field.Value);
         }
 
-        _client.ExecuteInputsSync(key, true, cancellationToken, [.. args]);
+        ExecuteInputsSync(key, true, cancellationToken, [.. args]);
     }
 
     public void HMSet(string key, IReadOnlyDictionary<string, string> fields, CancellationToken cancellationToken = default)
@@ -257,12 +249,11 @@ public sealed class SyncRedisClient : ISyncRedisClient
         args[0] = "HMGET";
         args[1] = key;
         fieldArray.CopyTo(args, 2);
-        RedisResult result = _client.ExecuteResultSync(args, key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(args, key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
-    public Dictionary<string, RedisValue> HGetAll(string key, CancellationToken cancellationToken = default) =>
-        QuickRedisClient.ParseHashFields(_client.ExecuteResultSync(["HGETALL", key], key, cancellationToken: cancellationToken));
+    // HGetAll 已在主类实现（ISyncRedisClient 隐式绑定），此处不重复。
 
     public long HDel(string key, params string[] fields) => HDel(key, (IEnumerable<string>)fields, CancellationToken.None);
 
@@ -278,29 +269,29 @@ public sealed class SyncRedisClient : ISyncRedisClient
         args[0] = "HDEL";
         args[1] = key;
         fieldArray.CopyTo(args, 2);
-        return _client.ExecuteResultSync(args, key, true, cancellationToken).AsValue().ToInt64();
+        return ExecuteResultSync(args, key, true, cancellationToken).AsValue().ToInt64();
     }
 
     public bool HExists(string key, string field, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["HEXISTS", key, field], key, cancellationToken: cancellationToken).AsValue().ToBoolean();
+        ExecuteResultSync(["HEXISTS", key, field], key, cancellationToken: cancellationToken).AsValue().ToBoolean();
 
     public long HLen(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["HLEN", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["HLEN", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
     public RedisValue[] HKeys(string key, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(["HKEYS", key], key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(["HKEYS", key], key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
     public RedisValue[] HVals(string key, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(["HVALS", key], key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(["HVALS", key], key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
     public long HIncrBy(string key, string field, long value, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(
+        ExecuteResultSync(
             ["HINCRBY", key, field, value.ToString(CultureInfo.InvariantCulture)],
             key,
             true,
@@ -308,7 +299,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
         ).AsValue().ToInt64();
 
     public RedisValue HIncrByFloat(string key, string field, double value, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(
+        ExecuteResultSync(
             ["HINCRBYFLOAT", key, field, value.ToString("R", CultureInfo.InvariantCulture)],
             key,
             true,
@@ -316,7 +307,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
         ).AsValue();
 
     public long HStrLen(string key, string field, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["HSTRLEN", key, field], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["HSTRLEN", key, field], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
     public RedisValue[] HRandField(string key, int count, bool withValues = false, CancellationToken cancellationToken = default)
     {
@@ -326,13 +317,13 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add("WITHVALUES");
         }
 
-        RedisResult result = _client.ExecuteResultSync([.. args], key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync([.. args], key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
     public (long Cursor, RedisValue[] Items) HScan(string key, long cursor = 0, string? match = null, long? count = null, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(
+        RedisResult result = ExecuteResultSync(
             QuickRedisClient.BuildScanArgs("HSCAN", key, cursor, match, count),
             key,
             cancellationToken: cancellationToken
@@ -355,7 +346,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
         string[] args = new string[keyArray.Length + 1];
         args[0] = "DEL";
         keyArray.CopyTo(args, 1);
-        return _client.ExecuteResultSync(args, keyArray[0], true, cancellationToken).AsValue().ToInt64();
+        return ExecuteResultSync(args, keyArray[0], true, cancellationToken).AsValue().ToInt64();
     }
 
     public long Unlink(params string[] keys)
@@ -365,11 +356,11 @@ public sealed class SyncRedisClient : ISyncRedisClient
             return 0;
         }
 
-        return _client.ExecuteResultSync(["UNLINK", .. keys], keys[0], true).AsValue().ToInt64();
+        return ExecuteResultSync(["UNLINK", .. keys], keys[0], true).AsValue().ToInt64();
     }
 
     public bool Exists(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["EXISTS", key], key, cancellationToken: cancellationToken).AsValue().ToBoolean();
+        ExecuteResultSync(["EXISTS", key], key, cancellationToken: cancellationToken).AsValue().ToBoolean();
 
     public long ExistsMany(IEnumerable<string> keys, CancellationToken cancellationToken = default)
     {
@@ -379,11 +370,11 @@ public sealed class SyncRedisClient : ISyncRedisClient
             return 0;
         }
 
-        return _client.ExecuteResultSync(["EXISTS", .. keyArray], keyArray[0], cancellationToken: cancellationToken).AsValue().ToInt64();
+        return ExecuteResultSync(["EXISTS", .. keyArray], keyArray[0], cancellationToken: cancellationToken).AsValue().ToInt64();
     }
 
     public bool Expire(string key, TimeSpan expiry, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(
+        ExecuteResultSync(
             ["PEXPIRE", key, ((long)expiry.TotalMilliseconds).ToString(CultureInfo.InvariantCulture)],
             key,
             true,
@@ -391,7 +382,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
         ).AsValue().ToBoolean();
 
     public bool ExpireAt(string key, DateTimeOffset when, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(
+        ExecuteResultSync(
             ["PEXPIREAT", key, when.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture)],
             key,
             true,
@@ -399,38 +390,38 @@ public sealed class SyncRedisClient : ISyncRedisClient
         ).AsValue().ToBoolean();
 
     public long ExpireTime(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["EXPIRETIME", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["EXPIRETIME", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
     public long PExpireTime(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["PEXPIRETIME", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["PEXPIRETIME", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
     public bool Persist(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["PERSIST", key], key, true, cancellationToken).AsValue().ToBoolean();
+        ExecuteResultSync(["PERSIST", key], key, true, cancellationToken).AsValue().ToBoolean();
 
     public long Ttl(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["PTTL", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["PTTL", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
     public RedisValue Type(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["TYPE", key], key, cancellationToken: cancellationToken).AsValue();
+        ExecuteResultSync(["TYPE", key], key, cancellationToken: cancellationToken).AsValue();
 
     public bool Rename(string key, string newKey, CancellationToken cancellationToken = default)
     {
-        RedisValue result = _client.ExecuteResultSync(["RENAME", key, newKey], key, true, cancellationToken).AsValue();
+        RedisValue result = ExecuteResultSync(["RENAME", key, newKey], key, true, cancellationToken).AsValue();
         return result.ToString().Equals("OK", StringComparison.OrdinalIgnoreCase);
     }
 
     public bool RenameNx(string key, string newKey, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["RENAMENX", key, newKey], key, true, cancellationToken).AsValue().ToBoolean();
+        ExecuteResultSync(["RENAMENX", key, newKey], key, true, cancellationToken).AsValue().ToBoolean();
 
     public RedisValue[] Keys(string pattern, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(["KEYS", pattern], string.Empty, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(["KEYS", pattern], string.Empty, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
     public (long Cursor, RedisValue[] Items) Scan(long cursor = 0, string? match = null, long? count = null, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(
+        RedisResult result = ExecuteResultSync(
             QuickRedisClient.BuildScanArgs("SCAN", string.Empty, cursor, match, count),
             string.Empty,
             cancellationToken: cancellationToken
@@ -439,7 +430,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
     }
 
     public RedisValue RandomKey(CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["RANDOMKEY"], string.Empty, cancellationToken: cancellationToken).AsValue();
+        ExecuteResultSync(["RANDOMKEY"], string.Empty, cancellationToken: cancellationToken).AsValue();
 
     public long Touch(params string[] keys)
     {
@@ -448,7 +439,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
             return 0;
         }
 
-        return _client.ExecuteResultSync(["TOUCH", .. keys], keys[0], true).AsValue().ToInt64();
+        return ExecuteResultSync(["TOUCH", .. keys], keys[0], true).AsValue().ToInt64();
     }
 
     public bool Copy(string source, string destination, bool replace = false, CancellationToken cancellationToken = default)
@@ -459,11 +450,11 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add("REPLACE");
         }
 
-        return _client.ExecuteResultSync([.. args], source, true, cancellationToken).AsValue().ToBoolean();
+        return ExecuteResultSync([.. args], source, true, cancellationToken).AsValue().ToBoolean();
     }
 
     public RedisValue Dump(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["DUMP", key], key, cancellationToken: cancellationToken).AsValue();
+        ExecuteResultSync(["DUMP", key], key, cancellationToken: cancellationToken).AsValue();
 
     public bool Restore(string key, long ttlMilliseconds, RedisValueInput payload, bool replace = false, CancellationToken cancellationToken = default)
     {
@@ -479,28 +470,28 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add("REPLACE");
         }
 
-        return _client.ExecuteInputsSync(key, true, cancellationToken, [.. args]).AsValue().ToBoolean();
+        return ExecuteInputsSync(key, true, cancellationToken, [.. args]).AsValue().ToBoolean();
     }
 
     // ---- List --------------------------------------------------------------------------
 
     public long LPush(string key, params string[] values) =>
-        _client.ExecuteResultSync(["LPUSH", key, .. values], key, true).AsValue().ToInt64();
+        ExecuteResultSync(["LPUSH", key, .. values], key, true).AsValue().ToInt64();
 
     public long RPush(string key, params string[] values) =>
-        _client.ExecuteResultSync(["RPUSH", key, .. values], key, true).AsValue().ToInt64();
+        ExecuteResultSync(["RPUSH", key, .. values], key, true).AsValue().ToInt64();
 
     public long LPushX(string key, params string[] values) =>
-        _client.ExecuteResultSync(["LPUSHX", key, .. values], key, true).AsValue().ToInt64();
+        ExecuteResultSync(["LPUSHX", key, .. values], key, true).AsValue().ToInt64();
 
     public long RPushX(string key, params string[] values) =>
-        _client.ExecuteResultSync(["RPUSHX", key, .. values], key, true).AsValue().ToInt64();
+        ExecuteResultSync(["RPUSHX", key, .. values], key, true).AsValue().ToInt64();
 
     public RedisValue LPop(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["LPOP", key], key, true, cancellationToken).AsValue();
+        ExecuteResultSync(["LPOP", key], key, true, cancellationToken).AsValue();
 
     public RedisValue RPop(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["RPOP", key], key, true, cancellationToken).AsValue();
+        ExecuteResultSync(["RPOP", key], key, true, cancellationToken).AsValue();
 
     public (string Key, RedisValue Value)? BLPop(IEnumerable<string> keys, double timeoutSeconds, CancellationToken cancellationToken = default) =>
         BlockingPop("BLPOP", keys, timeoutSeconds, cancellationToken);
@@ -516,7 +507,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
             throw new ArgumentException("至少需要一个 key", nameof(keys));
         }
 
-        RedisResult result = _client.ExecuteResultSync(
+        RedisResult result = ExecuteResultSync(
             [command, .. keyArray, timeoutSeconds.ToString("R", CultureInfo.InvariantCulture)],
             keyArray[0],
             true,
@@ -532,11 +523,11 @@ public sealed class SyncRedisClient : ISyncRedisClient
     }
 
     public long LLen(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["LLEN", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["LLEN", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
     public RedisValue[] LRange(string key, long start, long stop, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(
+        RedisResult result = ExecuteResultSync(
             ["LRANGE", key, start.ToString(CultureInfo.InvariantCulture), stop.ToString(CultureInfo.InvariantCulture)],
             key,
             cancellationToken: cancellationToken
@@ -545,14 +536,14 @@ public sealed class SyncRedisClient : ISyncRedisClient
     }
 
     public RedisValue LIndex(string key, long index, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["LINDEX", key, index.ToString(CultureInfo.InvariantCulture)], key, cancellationToken: cancellationToken).AsValue();
+        ExecuteResultSync(["LINDEX", key, index.ToString(CultureInfo.InvariantCulture)], key, cancellationToken: cancellationToken).AsValue();
 
     public long LRem(string key, long count, string value, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["LREM", key, count.ToString(CultureInfo.InvariantCulture), value], key, true, cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["LREM", key, count.ToString(CultureInfo.InvariantCulture), value], key, true, cancellationToken).AsValue().ToInt64();
 
     public bool LSet(string key, long index, string value, CancellationToken cancellationToken = default)
     {
-        RedisValue result = _client.ExecuteResultSync(
+        RedisValue result = ExecuteResultSync(
             ["LSET", key, index.ToString(CultureInfo.InvariantCulture), value],
             key,
             true,
@@ -562,7 +553,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
     }
 
     public bool LTrim(string key, long start, long stop, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(
+        ExecuteResultSync(
             ["LTRIM", key, start.ToString(CultureInfo.InvariantCulture), stop.ToString(CultureInfo.InvariantCulture)],
             key,
             true,
@@ -570,10 +561,10 @@ public sealed class SyncRedisClient : ISyncRedisClient
         ).AsValue().ToBoolean();
 
     public long LInsert(string key, bool before, string pivot, string value, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["LINSERT", key, before ? "BEFORE" : "AFTER", pivot, value], key, true, cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["LINSERT", key, before ? "BEFORE" : "AFTER", pivot, value], key, true, cancellationToken).AsValue().ToInt64();
 
     public RedisValue LMove(string source, string destination, RedisListSide from, RedisListSide to, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(
+        ExecuteResultSync(
             ["LMOVE", source, destination, from == RedisListSide.Left ? "LEFT" : "RIGHT", to == RedisListSide.Left ? "LEFT" : "RIGHT"],
             source,
             true,
@@ -581,7 +572,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
         ).AsValue();
 
     public RedisValue RPopLPush(string source, string destination, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["RPOPLPUSH", source, destination], source, true, cancellationToken).AsValue();
+        ExecuteResultSync(["RPOPLPUSH", source, destination], source, true, cancellationToken).AsValue();
 
     public long? LPos(string key, string element, long? rank = null, long? maxLen = null, CancellationToken cancellationToken = default)
     {
@@ -598,42 +589,42 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add(maxLen.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        RedisValue result = _client.ExecuteResultSync([.. args], key, cancellationToken: cancellationToken).AsValue();
+        RedisValue result = ExecuteResultSync([.. args], key, cancellationToken: cancellationToken).AsValue();
         return result.IsNull ? null : result.ToInt64();
     }
 
     // ---- Set ---------------------------------------------------------------------------
 
     public long SAdd(string key, params string[] members) =>
-        _client.ExecuteResultSync(["SADD", key, .. members], key, true).AsValue().ToInt64();
+        ExecuteResultSync(["SADD", key, .. members], key, true).AsValue().ToInt64();
 
     public long SRem(string key, params string[] members) =>
-        _client.ExecuteResultSync(["SREM", key, .. members], key, true).AsValue().ToInt64();
+        ExecuteResultSync(["SREM", key, .. members], key, true).AsValue().ToInt64();
 
     public RedisValue[] SMembers(string key, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(["SMEMBERS", key], key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(["SMEMBERS", key], key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
     public bool SIsMember(string key, string member, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["SISMEMBER", key, member], key, cancellationToken: cancellationToken).AsValue().ToBoolean();
+        ExecuteResultSync(["SISMEMBER", key, member], key, cancellationToken: cancellationToken).AsValue().ToBoolean();
 
     public bool[] SMIsMember(string key, IEnumerable<string> members, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(["SMISMEMBER", key, .. members], key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(["SMISMEMBER", key, .. members], key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue().ToBoolean()).ToArray() : [];
     }
 
     public long SCard(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["SCARD", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["SCARD", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
     public RedisValue SPop(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["SPOP", key], key, true, cancellationToken).AsValue();
+        ExecuteResultSync(["SPOP", key], key, true, cancellationToken).AsValue();
 
     public RedisValue[] SRandMember(string key, int count, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(
+        RedisResult result = ExecuteResultSync(
             ["SRANDMEMBER", key, count.ToString(CultureInfo.InvariantCulture)],
             key,
             cancellationToken: cancellationToken
@@ -643,33 +634,33 @@ public sealed class SyncRedisClient : ISyncRedisClient
 
     public RedisValue[] SUnion(params string[] keys)
     {
-        RedisResult result = _client.ExecuteResultSync(["SUNION", .. keys], keys[0]);
+        RedisResult result = ExecuteResultSync(["SUNION", .. keys], keys[0]);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
     public RedisValue[] SInter(params string[] keys)
     {
-        RedisResult result = _client.ExecuteResultSync(["SINTER", .. keys], keys[0]);
+        RedisResult result = ExecuteResultSync(["SINTER", .. keys], keys[0]);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
     public RedisValue[] SDiff(params string[] keys)
     {
-        RedisResult result = _client.ExecuteResultSync(["SDIFF", .. keys], keys[0]);
+        RedisResult result = ExecuteResultSync(["SDIFF", .. keys], keys[0]);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
     public bool SMove(string source, string destination, string member, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["SMOVE", source, destination, member], source, true, cancellationToken).AsValue().ToBoolean();
+        ExecuteResultSync(["SMOVE", source, destination, member], source, true, cancellationToken).AsValue().ToBoolean();
 
     public long SUnionStore(string destination, params string[] keys) =>
-        _client.ExecuteResultSync(["SUNIONSTORE", destination, .. keys], destination, true).AsValue().ToInt64();
+        ExecuteResultSync(["SUNIONSTORE", destination, .. keys], destination, true).AsValue().ToInt64();
 
     public long SInterStore(string destination, params string[] keys) =>
-        _client.ExecuteResultSync(["SINTERSTORE", destination, .. keys], destination, true).AsValue().ToInt64();
+        ExecuteResultSync(["SINTERSTORE", destination, .. keys], destination, true).AsValue().ToInt64();
 
     public long SDiffStore(string destination, params string[] keys) =>
-        _client.ExecuteResultSync(["SDIFFSTORE", destination, .. keys], destination, true).AsValue().ToInt64();
+        ExecuteResultSync(["SDIFFSTORE", destination, .. keys], destination, true).AsValue().ToInt64();
 
     public long SInterCard(IEnumerable<string> keys, long? limit = null, CancellationToken cancellationToken = default)
     {
@@ -686,12 +677,12 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add(limit.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        return _client.ExecuteResultSync([.. args], keyArray[0], cancellationToken: cancellationToken).AsValue().ToInt64();
+        return ExecuteResultSync([.. args], keyArray[0], cancellationToken: cancellationToken).AsValue().ToInt64();
     }
 
     public (long Cursor, RedisValue[] Items) SScan(string key, long cursor = 0, string? match = null, long? count = null, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(
+        RedisResult result = ExecuteResultSync(
             QuickRedisClient.BuildScanArgs("SSCAN", key, cursor, match, count),
             key,
             cancellationToken: cancellationToken
@@ -710,33 +701,33 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add(member.Value);
         }
 
-        return args.Count == 2 ? 0 : _client.ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToInt64();
+        return args.Count == 2 ? 0 : ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToInt64();
     }
 
     public long ZRem(string key, params string[] members) =>
-        _client.ExecuteResultSync(["ZREM", key, .. members], key, true).AsValue().ToInt64();
+        ExecuteResultSync(["ZREM", key, .. members], key, true).AsValue().ToInt64();
 
     public RedisValue ZScore(string key, string member, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["ZSCORE", key, member], key, cancellationToken: cancellationToken).AsValue();
+        ExecuteResultSync(["ZSCORE", key, member], key, cancellationToken: cancellationToken).AsValue();
 
     public RedisValue[] ZMScore(string key, IEnumerable<string> members, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(["ZMSCORE", key, .. members], key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(["ZMSCORE", key, .. members], key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
     public long ZCard(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["ZCARD", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["ZCARD", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
     public long ZCount(string key, string min, string max, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["ZCOUNT", key, min, max], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["ZCOUNT", key, min, max], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
     public RedisValue[] ZRange(string key, long start, long stop, bool withScores = false, CancellationToken cancellationToken = default)
     {
         string[] args = withScores
             ? ["ZRANGE", key, start.ToString(CultureInfo.InvariantCulture), stop.ToString(CultureInfo.InvariantCulture), "WITHSCORES"]
             : ["ZRANGE", key, start.ToString(CultureInfo.InvariantCulture), stop.ToString(CultureInfo.InvariantCulture)];
-        RedisResult result = _client.ExecuteResultSync(args, key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(args, key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
@@ -745,7 +736,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
         string[] args = withScores
             ? ["ZREVRANGE", key, start.ToString(CultureInfo.InvariantCulture), stop.ToString(CultureInfo.InvariantCulture), "WITHSCORES"]
             : ["ZREVRANGE", key, start.ToString(CultureInfo.InvariantCulture), stop.ToString(CultureInfo.InvariantCulture)];
-        RedisResult result = _client.ExecuteResultSync(args, key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(args, key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
@@ -775,21 +766,21 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add(count!.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        RedisResult result = _client.ExecuteResultSync([.. args], key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync([.. args], key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
     public long ZRank(string key, string member, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["ZRANK", key, member], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["ZRANK", key, member], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
     public long? ZRevRank(string key, string member, CancellationToken cancellationToken = default)
     {
-        RedisValue result = _client.ExecuteResultSync(["ZREVRANK", key, member], key, cancellationToken: cancellationToken).AsValue();
+        RedisValue result = ExecuteResultSync(["ZREVRANK", key, member], key, cancellationToken: cancellationToken).AsValue();
         return result.IsNull ? null : result.ToInt64();
     }
 
     public RedisValue ZIncrBy(string key, double increment, string member, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(
+        ExecuteResultSync(
             ["ZINCRBY", key, increment.ToString("R", CultureInfo.InvariantCulture), member],
             key,
             true,
@@ -804,7 +795,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
 
     private RedisValue[] ZPopCore(string command, string key, int count, CancellationToken cancellationToken)
     {
-        RedisResult result = _client.ExecuteResultSync(
+        RedisResult result = ExecuteResultSync(
             [command, key, count.ToString(CultureInfo.InvariantCulture)],
             key,
             true,
@@ -821,15 +812,15 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add("WITHSCORES");
         }
 
-        RedisResult result = _client.ExecuteResultSync([.. args], key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync([.. args], key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
     public long ZRemRangeByScore(string key, string min, string max, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["ZREMRANGEBYSCORE", key, min, max], key, true, cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["ZREMRANGEBYSCORE", key, min, max], key, true, cancellationToken).AsValue().ToInt64();
 
     public long ZRemRangeByRank(string key, long start, long stop, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(
+        ExecuteResultSync(
             ["ZREMRANGEBYRANK", key, start.ToString(CultureInfo.InvariantCulture), stop.ToString(CultureInfo.InvariantCulture)],
             key,
             true,
@@ -870,12 +861,12 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add(aggregate);
         }
 
-        return _client.ExecuteResultSync([.. args], destination, true, cancellationToken).AsValue().ToInt64();
+        return ExecuteResultSync([.. args], destination, true, cancellationToken).AsValue().ToInt64();
     }
 
     public (long Cursor, RedisValue[] Items) ZScan(string key, long cursor = 0, string? match = null, long? count = null, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(
+        RedisResult result = ExecuteResultSync(
             QuickRedisClient.BuildScanArgs("ZSCAN", key, cursor, match, count),
             key,
             cancellationToken: cancellationToken
@@ -886,16 +877,16 @@ public sealed class SyncRedisClient : ISyncRedisClient
     // ---- Bitmap / HyperLogLog / Geo -------------------------------------------------------
 
     public bool SetBit(string key, long offset, bool value, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["SETBIT", key, offset.ToString(CultureInfo.InvariantCulture), value ? "1" : "0"], key, true, cancellationToken).AsValue().ToBoolean();
+        ExecuteResultSync(["SETBIT", key, offset.ToString(CultureInfo.InvariantCulture), value ? "1" : "0"], key, true, cancellationToken).AsValue().ToBoolean();
 
     public bool GetBit(string key, long offset, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["GETBIT", key, offset.ToString(CultureInfo.InvariantCulture)], key, cancellationToken: cancellationToken).AsValue().ToBoolean();
+        ExecuteResultSync(["GETBIT", key, offset.ToString(CultureInfo.InvariantCulture)], key, cancellationToken: cancellationToken).AsValue().ToBoolean();
 
     public long BitCount(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["BITCOUNT", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["BITCOUNT", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
     public long BitCount(string key, long start, long end, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(
+        ExecuteResultSync(
             ["BITCOUNT", key, start.ToString(CultureInfo.InvariantCulture), end.ToString(CultureInfo.InvariantCulture)],
             key,
             cancellationToken: cancellationToken
@@ -915,20 +906,20 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add(end!.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        return _client.ExecuteResultSync([.. args], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        return ExecuteResultSync([.. args], key, cancellationToken: cancellationToken).AsValue().ToInt64();
     }
 
     public long BitOp(string operation, string destination, params string[] keys) =>
-        _client.ExecuteResultSync(["BITOP", operation, destination, .. keys], destination, true).AsValue().ToInt64();
+        ExecuteResultSync(["BITOP", operation, destination, .. keys], destination, true).AsValue().ToInt64();
 
     public long PfAdd(string key, params string[] elements) =>
-        _client.ExecuteResultSync(["PFADD", key, .. elements], key, true).AsValue().ToInt64();
+        ExecuteResultSync(["PFADD", key, .. elements], key, true).AsValue().ToInt64();
 
     public long PfCount(params string[] keys) =>
-        _client.ExecuteResultSync(["PFCOUNT", .. keys], keys[0]).AsValue().ToInt64();
+        ExecuteResultSync(["PFCOUNT", .. keys], keys[0]).AsValue().ToInt64();
 
     public bool PfMerge(string destination, params string[] sources) =>
-        _client.ExecuteResultSync(["PFMERGE", destination, .. sources], destination, true).AsValue().ToBoolean();
+        ExecuteResultSync(["PFMERGE", destination, .. sources], destination, true).AsValue().ToBoolean();
 
     public long GeoAdd(string key, IEnumerable<(double Longitude, double Latitude, string Member)> positions, CancellationToken cancellationToken = default)
     {
@@ -940,15 +931,15 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add(member);
         }
 
-        return args.Count == 2 ? 0 : _client.ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToInt64();
+        return args.Count == 2 ? 0 : ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToInt64();
     }
 
     public RedisValue GeoDistance(string key, string member1, string member2, string unit = "km", CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["GEODIST", key, member1, member2, unit], key, cancellationToken: cancellationToken).AsValue();
+        ExecuteResultSync(["GEODIST", key, member1, member2, unit], key, cancellationToken: cancellationToken).AsValue();
 
     public (double Longitude, double Latitude)?[] GeoPos(string key, IEnumerable<string> members, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(["GEOPOS", key, .. members], key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(["GEOPOS", key, .. members], key, cancellationToken: cancellationToken);
         if (!result.IsArray)
         {
             return [];
@@ -970,7 +961,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
 
     public RedisValue[] GeoHash(string key, IEnumerable<string> members, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(["GEOHASH", key, .. members], key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(["GEOHASH", key, .. members], key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
@@ -995,14 +986,14 @@ public sealed class SyncRedisClient : ISyncRedisClient
             throw new ArgumentException("XADD 至少需要一个 field/value 对", nameof(entries));
         }
 
-        return _client.ExecuteInputsSync(key, true, cancellationToken, [.. args]).AsValue();
+        return ExecuteInputsSync(key, true, cancellationToken, [.. args]).AsValue();
     }
 
     public RedisValue XAdd(string key, string field, string value, CancellationToken cancellationToken = default) =>
         XAdd(key, [new KeyValuePair<string, RedisValueInput>(field, value)], null, cancellationToken);
 
     public long XLen(string key, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["XLEN", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["XLEN", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
     public RedisResult[] XRange(string key, string start = "-", string end = "+", long? count = null, CancellationToken cancellationToken = default) =>
         XRangeCore("XRANGE", key, start, end, count, cancellationToken);
@@ -1019,7 +1010,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add(count.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        RedisResult result = _client.ExecuteResultSync([.. args], key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync([.. args], key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray() : [];
     }
 
@@ -1073,7 +1064,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add(stream.Value);
         }
 
-        RedisResult result = _client.ExecuteResultSync([.. args], streamArray[0].Key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync([.. args], streamArray[0].Key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray() : [];
     }
 
@@ -1085,14 +1076,14 @@ public sealed class SyncRedisClient : ISyncRedisClient
             args.Add("MKSTREAM");
         }
 
-        return _client.ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToBoolean();
+        return ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToBoolean();
     }
 
     public long XAck(string key, string group, params string[] ids) =>
-        _client.ExecuteResultSync(["XACK", key, group, .. ids], key, true).AsValue().ToInt64();
+        ExecuteResultSync(["XACK", key, group, .. ids], key, true).AsValue().ToInt64();
 
     public long XDel(string key, params string[] ids) =>
-        _client.ExecuteResultSync(["XDEL", key, .. ids], key, true).AsValue().ToInt64();
+        ExecuteResultSync(["XDEL", key, .. ids], key, true).AsValue().ToInt64();
 
     public long XTrim(string key, long maxLen, bool approximate = true, CancellationToken cancellationToken = default)
     {
@@ -1103,7 +1094,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
         }
 
         args.Add(maxLen.ToString(CultureInfo.InvariantCulture));
-        return _client.ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToInt64();
+        return ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToInt64();
     }
 
     // ---- Script ---------------------------------------------------------------------------
@@ -1113,60 +1104,60 @@ public sealed class SyncRedisClient : ISyncRedisClient
         var cmd = new List<string> { "EVAL", script, keys.Count.ToString(CultureInfo.InvariantCulture) };
         cmd.AddRange(keys);
         cmd.AddRange(arguments);
-        return _client.ExecuteResultSync([.. cmd], keys.Count > 0 ? keys[0] : string.Empty, true, cancellationToken).AsValue();
+        return ExecuteResultSync([.. cmd], keys.Count > 0 ? keys[0] : string.Empty, true, cancellationToken).AsValue();
     }
 
     public RedisValue Eval(string script, CancellationToken cancellationToken = default) =>
         Eval(script, [], [], cancellationToken);
 
     public RedisResult EvalScript(byte[] script, string key, IReadOnlyList<RedisValueInput>? arguments = null, CancellationToken cancellationToken = default) =>
-        _client.Eval(script, key, arguments, cancellationToken);
+        Eval(script, key, arguments, cancellationToken);
 
     public RedisValue EvalSha(string sha1, IReadOnlyList<string> keys, IReadOnlyList<string> arguments, CancellationToken cancellationToken = default)
     {
         var cmd = new List<string> { "EVALSHA", sha1, keys.Count.ToString(CultureInfo.InvariantCulture) };
         cmd.AddRange(keys);
         cmd.AddRange(arguments);
-        return _client.ExecuteResultSync([.. cmd], keys.Count > 0 ? keys[0] : string.Empty, true, cancellationToken).AsValue();
+        return ExecuteResultSync([.. cmd], keys.Count > 0 ? keys[0] : string.Empty, true, cancellationToken).AsValue();
     }
 
     public RedisValue ScriptLoad(string script, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["SCRIPT", "LOAD", script], string.Empty, true, cancellationToken).AsValue();
+        ExecuteResultSync(["SCRIPT", "LOAD", script], string.Empty, true, cancellationToken).AsValue();
 
     public bool[] ScriptExists(params string[] sha1s)
     {
-        RedisResult result = _client.ExecuteResultSync(["SCRIPT", "EXISTS", .. sha1s], string.Empty);
+        RedisResult result = ExecuteResultSync(["SCRIPT", "EXISTS", .. sha1s], string.Empty);
         return result.IsArray ? result.AsArray().Select(x => x.AsValue().ToBoolean()).ToArray() : [];
     }
 
     public bool ScriptFlush(CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["SCRIPT", "FLUSH"], string.Empty, true, cancellationToken).AsValue().ToBoolean();
+        ExecuteResultSync(["SCRIPT", "FLUSH"], string.Empty, true, cancellationToken).AsValue().ToBoolean();
 
     // ---- Server ---------------------------------------------------------------------------
 
     public bool Ping(CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["PING"], string.Empty, cancellationToken: cancellationToken).AsValue().ToString()
+        ExecuteResultSync(["PING"], string.Empty, cancellationToken: cancellationToken).AsValue().ToString()
             .Equals("PONG", StringComparison.OrdinalIgnoreCase);
 
     public RedisValue Info(string section = "server", CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["INFO", section], string.Empty, cancellationToken: cancellationToken).AsValue();
+        ExecuteResultSync(["INFO", section], string.Empty, cancellationToken: cancellationToken).AsValue();
 
     public long DbSize(CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["DBSIZE"], string.Empty, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["DBSIZE"], string.Empty, cancellationToken: cancellationToken).AsValue().ToInt64();
 
     public void FlushDb(CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["FLUSHDB"], string.Empty, true, cancellationToken);
+        ExecuteResultSync(["FLUSHDB"], string.Empty, true, cancellationToken);
 
     public (long Seconds, long Microseconds) Time(CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(["TIME"], string.Empty, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(["TIME"], string.Empty, cancellationToken: cancellationToken);
         RedisResult[] parts = result.IsArray ? result.AsArray() : [];
         return parts.Length >= 2 ? (parts[0].AsValue().ToInt64(), parts[1].AsValue().ToInt64()) : (0, 0);
     }
 
     public Dictionary<string, string> ConfigGet(string parameter, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(["CONFIG", "GET", parameter], string.Empty, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(["CONFIG", "GET", parameter], string.Empty, cancellationToken: cancellationToken);
         RedisResult[] fields = result.IsArray ? result.AsArray() : [];
         var dict = new Dictionary<string, string>(fields.Length / 2, StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i + 1 < fields.Length; i += 2)
@@ -1178,35 +1169,35 @@ public sealed class SyncRedisClient : ISyncRedisClient
     }
 
     public bool ConfigSet(string parameter, string value, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["CONFIG", "SET", parameter, value], string.Empty, true, cancellationToken).AsValue().ToBoolean();
+        ExecuteResultSync(["CONFIG", "SET", parameter, value], string.Empty, true, cancellationToken).AsValue().ToBoolean();
 
     public bool ClientSetName(string name, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["CLIENT", "SETNAME", name], string.Empty, true, cancellationToken).AsValue().ToBoolean();
+        ExecuteResultSync(["CLIENT", "SETNAME", name], string.Empty, true, cancellationToken).AsValue().ToBoolean();
 
     public RedisValue ClientGetName(CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["CLIENT", "GETNAME"], string.Empty, cancellationToken: cancellationToken).AsValue();
+        ExecuteResultSync(["CLIENT", "GETNAME"], string.Empty, cancellationToken: cancellationToken).AsValue();
 
     public RedisValue ClusterInfo(CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["CLUSTER", "INFO"], string.Empty, cancellationToken: cancellationToken).AsValue();
+        ExecuteResultSync(["CLUSTER", "INFO"], string.Empty, cancellationToken: cancellationToken).AsValue();
 
     public RedisValue ClusterNodes(CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["CLUSTER", "NODES"], string.Empty, cancellationToken: cancellationToken).AsValue();
+        ExecuteResultSync(["CLUSTER", "NODES"], string.Empty, cancellationToken: cancellationToken).AsValue();
 
     // ---- Pub/Sub ---------------------------------------------------------------------------
 
     public long Publish(string channel, string message, CancellationToken cancellationToken = default) =>
-        _client.ExecuteResultSync(["PUBLISH", channel, message], channel, true, cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["PUBLISH", channel, message], channel, true, cancellationToken).AsValue().ToInt64();
 
     public RedisValue[] PubSubChannels(string? pattern = null, CancellationToken cancellationToken = default)
     {
         string[] args = pattern is null ? ["PUBSUB", "CHANNELS"] : ["PUBSUB", "CHANNELS", pattern];
-        RedisResult result = _client.ExecuteResultSync(args, string.Empty, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(args, string.Empty, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
     public RedisValue[] PubSubNumSub(IEnumerable<string> channels, CancellationToken cancellationToken = default)
     {
-        RedisResult result = _client.ExecuteResultSync(["PUBSUB", "NUMSUB", .. channels], string.Empty, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync(["PUBSUB", "NUMSUB", .. channels], string.Empty, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
@@ -1219,7 +1210,7 @@ public sealed class SyncRedisClient : ISyncRedisClient
     {
         string[] keys = watchKeys.ToArray();
         int slot = keys.Length > 0 ? SlotOf(keys[0]) : 0;
-        RedisConnectionPool pool = _client.ResolvePoolSync(true, slot, cancellationToken);
+        RedisConnectionPool pool = ResolvePoolSync(true, slot, cancellationToken);
         RedisConnection connection = pool.RentSync(cancellationToken);
         try
         {
@@ -1244,13 +1235,13 @@ public sealed class SyncRedisClient : ISyncRedisClient
     }
 
     public RedisResult[] Pipeline(IReadOnlyList<string[]> commands, CancellationToken cancellationToken = default) =>
-        _client.PipelineSync(commands, cancellationToken);
+        PipelineSync(commands, cancellationToken);
 
     public RedisResult Execute(string key, bool write, params string[] arguments) =>
-        _client.ExecuteResultSync(arguments, key, write);
+        ExecuteResultSync(arguments, key, write);
 
     public RedisResult ExecuteInputs(string key, bool write, params RedisValueInput[] arguments) =>
-        _client.ExecuteInputsSync(key, write, CancellationToken.None, arguments);
+        ExecuteInputsSync(key, write, CancellationToken.None, arguments);
 
     private static int SlotOf(string key)
     {
