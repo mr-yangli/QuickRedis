@@ -44,12 +44,25 @@ var masterReplica= QuickRedisClient.MasterReplica("master:6379", "replica1:6379"
 - **完整命令**：String / Hash / List / Set / SortedSet / Key / Script / Bitmap / HyperLogLog / Geo / Stream / Server / PubSub（频道+模式）/ Transaction（WATCH）/ Pipeline / SCAN 家族。
 - **分布式锁**：`Acquire` / `AcquireAsync` 返回 `QuickRedisLock`，内置 2ms 起步带抖动指数退避（上限 50ms）、属主校验释放、看门狗续期、`HandleLostToken` 与 `IsLost`。
 - **二进制友好**：`RedisValueInput` 联合类型（string / byte[] / Memory / Span 隐式转换），二进制值无需中间字符串。
+- **可配置序列化**：核心零反射、默认只处理基本类型；复杂对象用 `RedisOptions.Serialize` / `Deserialize` 字节级委托接入任意序列化库，配 `GetAsync<T>` / `SetAsync<T>` / `HGetAsync<T>` / `HSetAsync<T>`（同步面同名）即可泛型存取，不把序列化依赖塞进核心。
 - **多路复用连接**：普通命令共享连接——空闲时调用方直写（单发零额外调度），并发时写循环合并成一次 write、单读循环按序分发；在途命令用 `IValueTaskSource` 承载完成（零 Task 分配）。事务/订阅/阻塞命令走独占连接；失败连接直接丢弃，TLS（`ssl=true`）与连接超时生效。
 - **接口抽象**：`IRedisClient` 覆盖全部命令面，依赖注入与测试替身直接依赖接口（`AddSingleton<IRedisClient>(sp => QuickRedisClient.Standalone(cs))`）。
 - **异步优先**：全链路 `ValueTask` + `CancellationToken`，同步场景可直接使用同一 API。
 - **同步安全入口**：`Acquire`、`Dispose`、`HGetAll`、`HSet` 在单机/主从（缓存就绪）走独占连接真同步 I/O，零 `Task.Run`；哨兵/集群需要发现或重定向时安全回退异步路径，不会阻塞当前多路复用读循环造成自等待。
 
 ## 常用场景
+
+```csharp
+using System.Text.Json;
+
+// 对象序列化：一行配置委托，调用侧全泛型（核心零反射、零依赖）
+var options = RedisOptions.Standalone("127.0.0.1:6379");
+options.Serialize = (value, type) => JsonSerializer.SerializeToUtf8Bytes(value, type, jsonOptions);
+options.Deserialize = (bytes, type) => JsonSerializer.Deserialize(bytes.Span, type, jsonOptions)!;
+await using var redis = QuickRedisClient.Create(options);
+await redis.SetAsync("user:1", new User(1, "alice"));
+User? user = await redis.GetAsync<User>("user:1");
+```
 
 ```csharp
 // 分布式锁：SET NX PX 获取，Lua 属主校验释放；refreshInterval 启用看门狗续期

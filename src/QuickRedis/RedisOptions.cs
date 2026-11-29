@@ -108,6 +108,18 @@ public sealed class RedisOptions
 
     public RedisTopology Topology { get; set; } = RedisTopology.Standalone;
 
+    /// <summary>
+    /// 对象 → 字节的序列化委托。默认只支持无反射的基本类型；复杂对象请显式配置
+    /// （如 <c>Serialize = (value, type) => JsonSerializer.SerializeToUtf8Bytes(value, type, options)</c>）。
+    /// </summary>
+    public RedisSerializeDelegate Serialize { get; set; } = DefaultRedisSerializer.Serialize;
+
+    /// <summary>
+    /// 字节 → 对象的反序列化委托。默认只支持无反射的基本类型；复杂对象请显式配置
+    /// （如 <c>Deserialize = (bytes, type) => JsonSerializer.Deserialize(bytes.Span, type, options)</c>）。
+    /// </summary>
+    public RedisDeserializeDelegate Deserialize { get; set; } = DefaultRedisSerializer.Deserialize;
+
     public static RedisOptions Standalone(string connectionString) =>
         new() { Primary = RedisEndPoint.Parse(connectionString), Topology = RedisTopology.Standalone };
 

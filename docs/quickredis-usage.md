@@ -65,6 +65,27 @@ await redis.SetAsync("bin", payload);
 byte[]? back = (await redis.GetAsync("bin")).ToArray();
 ```
 
+## 对象序列化（可选配置）
+
+核心保持字节为本、零反射、零依赖：默认只处理 `string` / `byte[]` / 数值 / `bool` / `Guid` / 时间等基本类型。复杂对象由调用方在 `RedisOptions` 上配置一对字节级委托（FreeRedis 风格），再用泛型便利方法读写：
+
+```csharp
+using System.Text.Json;
+
+var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+var options = RedisOptions.Standalone("127.0.0.1:6379");
+options.Serialize = (value, type) => JsonSerializer.SerializeToUtf8Bytes(value, type, jsonOptions);
+options.Deserialize = (bytes, type) => JsonSerializer.Deserialize(bytes.Span, type, jsonOptions)!;
+
+await using var redis = QuickRedisClient.Create(options);
+await redis.SetAsync("user:1", new User(1, "alice"));       // 序列化 + SET
+User? user = await redis.GetAsync<User>("user:1");          // GET + 反序列化
+await redis.HSetAsync("users", "1", new User(2, "bob"));    // 同样支持 HSET/HGET
+User? bob = await redis.HGetAsync<User>("users", "1");
+```
+
+同步面同样可用：`redis.Sync.Set("k", obj)` / `redis.Sync.Get<T>("k")` / `redis.Sync.HSet(...)` / `redis.Sync.HGet<T>(...)`。键或字段不存在时返回 `default(T)`。未配置自定义委托而传入复杂对象时抛 `NotSupportedException`，提示设置 `Serialize` / `Deserialize`。序列化实现（如 `System.Text.Json`）由调用方自行选择，AOT/trim 的代价也由调用方承担；核心包不引入任何序列化库。
+
 ## 事务
 
 独占一条连接：`MULTI` → 入队 → `EXEC`。未 Exec/Discard 就 Dispose 会自动 `DISCARD`，不会把 MULTI 状态泄漏回连接池。

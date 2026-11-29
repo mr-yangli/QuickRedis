@@ -7,7 +7,7 @@ namespace QuickRedis;
 /// <summary>
 /// QuickRedis 客户端：支持单机、哨兵、集群、主从四种拓扑，完整命令集，AOT 友好。
 /// </summary>
-public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient
+public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, IRedisSerializationProvider
 {
     private readonly ITopologyRouter _router;
     private readonly bool _ownsRouter;
@@ -20,6 +20,10 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient
     }
 
     public RedisTopology Topology { get; private init; }
+
+    public RedisSerializeDelegate Serialize { get; private init; } = DefaultRedisSerializer.Serialize;
+
+    public RedisDeserializeDelegate Deserialize { get; private init; } = DefaultRedisSerializer.Deserialize;
 
     /// <summary>诊断：拓扑路由器（内部测试观测连接池状态用）。</summary>
     internal ITopologyRouter RouterForDiagnostics => _router;
@@ -94,6 +98,11 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient
     {
         ArgumentNullException.ThrowIfNull(options);
 
+        RedisSerializeDelegate serialize =
+            options.Serialize ?? throw new ArgumentException("Serialize 委托不能为 null", nameof(options));
+        RedisDeserializeDelegate deserialize =
+            options.Deserialize ?? throw new ArgumentException("Deserialize 委托不能为 null", nameof(options));
+
         ITopologyRouter router = options.Topology switch
         {
             RedisTopology.Standalone => new StandaloneRouter(new RedisConnectionPool(options.Primary)),
@@ -109,7 +118,12 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient
             _ => throw new ArgumentOutOfRangeException(nameof(options))
         };
 
-        return new QuickRedisClient(router) { Topology = options.Topology };
+        return new QuickRedisClient(router)
+        {
+            Topology = options.Topology,
+            Serialize = serialize,
+            Deserialize = deserialize
+        };
     }
 
     public static QuickRedisClient Standalone(string connectionString) =>

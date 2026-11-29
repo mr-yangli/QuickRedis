@@ -23,6 +23,9 @@ public readonly struct RedisValue
 
     public ReadOnlySpan<byte> AsSpan => _bytes ?? NullBytes;
 
+    /// <summary>零副本的字节内存视图，供自定义反序列化器使用。</summary>
+    public ReadOnlyMemory<byte> AsMemory => _bytes ?? NullBytes;
+
     // 返回副本：内部可能持有共享的静态字节（OK/PONG/QUEUED），不能让外部改写。
     public byte[]? ToArray() => _bytes is null ? null : (byte[])_bytes.Clone();
 

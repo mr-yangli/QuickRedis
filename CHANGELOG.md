@@ -1,5 +1,11 @@
 # 变更记录
 
+## 10.3.0
+
+- **可配置序列化（扩展点，不内置序列化库）**：`RedisOptions` 新增 `Serialize` / `Deserialize` 字节级委托（FreeRedis 风格，带 `Type`），`QuickRedisClient` 实现 `IRedisSerializationProvider` 并暴露同名只读属性。默认序列化器只覆盖无反射基本类型（string / byte[] / 数值 / bool / Guid / 时间），复杂对象未配置时抛带提示的 `NotSupportedException`；核心包仍零反射、零序列化依赖。
+- 新增泛型便利扩展方法：异步 `GetAsync<T>` / `SetAsync<T>` / `HGetAsync<T>` / `HSetAsync<T>`（挂在 `IRedisClient`），同步 `Get<T>` / `Set<T>` / `HGet<T>` / `HSet<T>`（挂在 `ISyncRedisClient`）；键/字段不存在返回 `default(T)`，调用方不接触 `byte[]`。自定义客户端实现 `IRedisSerializationProvider` 后同样可用。
+- `RedisValue` 新增零副本 `AsMemory`，供自定义反序列化器直接使用；`Create` 对 null 委托给出明确参数异常。新增 SerializationTests 五例（默认基本类型、未配置报错、异步/自定义对象与 Hash、同步面与缺失键）；双 TFM 全绿，Native AOT 冒烟通过。
+
 ## 10.2.4
 
 - 审查遗留 P3 处理：`Execute` / `ExecuteInputs` 逃逸舱新增带取消令牌的重载（params 必须为尾参，ct 位于其前）；`PendingCommand` 池化加软上限 1024（峰值驻留有界，越界走 GC）；删除无调用方的 `RespWriter.EncodeBytes` 死代码。
