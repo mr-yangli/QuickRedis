@@ -26,7 +26,8 @@ public sealed record RedisEndPoint(
     int ConnectTimeoutMs = 5000,
     int ReceiveTimeoutMs = 5000,
     int MinPoolSize = 1,
-    int MaxPoolSize = 32)
+    int MaxPoolSize = 32,
+    int IdleSeconds = 300)
 {
     public string HostAndPort => $"{Host}:{Port}";
 
@@ -40,7 +41,7 @@ public sealed record RedisEndPoint(
         int port = hostPort.Length == 2 ? int.Parse(hostPort[1], CultureInfo.InvariantCulture) : 6379;
 
         string? password = null, user = null;
-        int database = 0, connectTimeout = 5000, receiveTimeout = 5000, minPool = 1, maxPool = 32;
+        int database = 0, connectTimeout = 5000, receiveTimeout = 5000, minPool = 1, maxPool = 32, idleSeconds = 300;
         bool ssl = false;
 
         foreach (string segment in segments.Skip(1))
@@ -78,13 +79,17 @@ public sealed record RedisEndPoint(
                 case "maxpoolsize":
                     maxPool = int.Parse(value, CultureInfo.InvariantCulture);
                     break;
+                case "idleseconds":
+                case "idle":
+                    idleSeconds = int.Parse(value, CultureInfo.InvariantCulture);
+                    break;
                 case "ssl":
                     ssl = bool.Parse(value);
                     break;
             }
         }
 
-        return new RedisEndPoint(host, port, password, database, user, ssl, connectTimeout, receiveTimeout, minPool, maxPool);
+        return new RedisEndPoint(host, port, password, database, user, ssl, connectTimeout, receiveTimeout, minPool, maxPool, idleSeconds);
     }
 }
 

@@ -27,6 +27,9 @@ internal interface ITopologyRouter : IAsyncDisposable
 
 internal sealed class StandaloneRouter(RedisConnectionPool pool) : ITopologyRouter
 {
+    /// <summary>诊断：主节点连接池（测试观测逐出用）。</summary>
+    internal RedisConnectionPool Pool => pool;
+
     public ValueTask<RedisConnectionPool> ResolveAsync(bool write, int slot, CancellationToken cancellationToken = default) =>
         ValueTask.FromResult(pool);
 

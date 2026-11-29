@@ -21,6 +21,9 @@ public sealed partial class QuickRedisClient : IRedisClient
 
     public RedisTopology Topology { get; private init; }
 
+    /// <summary>诊断：拓扑路由器（内部测试观测连接池状态用）。</summary>
+    internal ITopologyRouter RouterForDiagnostics => _router;
+
     public static QuickRedisClient Create(RedisOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);

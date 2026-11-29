@@ -5,7 +5,7 @@
 兼容 FreeRedis / StackExchange.Redis 的常见写法：
 
 ```
-host:port,password=...,user=...,defaultDatabase=9,minPoolSize=1,maxPoolSize=32,connectTimeout=5000,receiveTimeout=5000,ssl=false
+host:port,password=...,user=...,defaultDatabase=9,minPoolSize=1,maxPoolSize=32,connectTimeout=5000,receiveTimeout=5000,ssl=false,idleseconds=300
 ```
 
 `RedisEndPoint.Parse` 解析，`RedisOptions` 提供四种拓扑的快捷工厂。
@@ -13,6 +13,7 @@ host:port,password=...,user=...,defaultDatabase=9,minPoolSize=1,maxPoolSize=32,c
 - `ssl=true` 走 `SslStream`（TLS 客户端握手，目标主机名取连接串 host）。
 - `connectTimeout` 生效于 TCP 连接与 TLS 握手；`receiveTimeout` 作用于同步 socket 超时（异步命令路径不受其限制，阻塞命令可正常长等待）。
 - `minPoolSize` 在首次使用时后台补齐多路复用连接；`maxPoolSize` 是多路复用连接与独占连接各自的上限。
+- `idleseconds`（默认 300，0 关闭）：空闲连接逐出。突发期撑起的连接超过该时长无使用后由后台清扫逐出（共享逐出到 `minPoolSize` 下限，独占空闲全逐出——突发资源重连成本低），回收 socket 与每连接缓冲（读 4KB + 写缓冲 ≤16KB）；在用与刚被选中的连接不会误逐（Pick 预留即 Touch）。突发型应用保持默认，常驻高吞吐应用可设 0 关闭以免重连抖动。
 
 ## 连接模型
 

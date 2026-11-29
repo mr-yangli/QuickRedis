@@ -39,6 +39,7 @@ internal sealed class RedisConnection : IAsyncDisposable
     private int _burstScore;
     private Exception? _fault;
     private int _disposed;
+    private long _lastUsedTicks = Environment.TickCount64;
 
     public RedisConnection(RedisEndPoint endPoint, bool multiplexed = false)
     {
@@ -56,6 +57,12 @@ internal sealed class RedisConnection : IAsyncDisposable
     /// 在途命令数（多路复用调度用）。
     /// </summary>
     public int PendingCount => _pending.Count;
+
+    /// <summary>最近一次使用时刻（TickCount64），空闲连接逐出用。</summary>
+    internal long LastUsedTicks => Volatile.Read(ref _lastUsedTicks);
+
+    /// <summary>标记最近使用（Pick 预留/实际收发时调用，封堵"刚被选中即被清扫"的竞态）。</summary>
+    internal void Touch() => Volatile.Write(ref _lastUsedTicks, Environment.TickCount64);
 
     public async ValueTask ConnectAsync(CancellationToken cancellationToken = default)
     {
@@ -244,6 +251,7 @@ internal sealed class RedisConnection : IAsyncDisposable
             return [];
         }
 
+        Touch();
         var pendings = new PendingCommand[commands.Count];
         bool inline;
         lock (_enqueueLock)
@@ -286,6 +294,7 @@ internal sealed class RedisConnection : IAsyncDisposable
         lock (_enqueueLock)
         {
             ThrowIfFaulted();
+            Touch();
             bool idle = _pending.Count == 0;
             UpdateBurstScore(idle);
             // 空闲且近期无积压：调用方直写（单发延迟关键路径，无写循环唤醒）；
@@ -309,6 +318,7 @@ internal sealed class RedisConnection : IAsyncDisposable
         lock (_enqueueLock)
         {
             ThrowIfFaulted();
+            Touch();
             bool idle = _pending.Count == 0;
             UpdateBurstScore(idle);
             inline = idle && _burstScore == 0;
@@ -341,6 +351,7 @@ internal sealed class RedisConnection : IAsyncDisposable
         lock (_enqueueLock)
         {
             ThrowIfFaulted();
+            Touch();
             bool idle = _pending.Count == 0;
             UpdateBurstScore(idle);
             inline = idle && _burstScore == 0;
@@ -636,6 +647,7 @@ internal sealed class RedisConnection : IAsyncDisposable
 
     public RedisResult SendResultSync(byte[] command, CancellationToken cancellationToken = default)
     {
+        Touch();
         _gate.Wait(cancellationToken);
         try
         {
@@ -651,6 +663,7 @@ internal sealed class RedisConnection : IAsyncDisposable
 
     public async ValueTask<RedisResult> SendResultAsync(byte[] command, CancellationToken cancellationToken = default)
     {
+        Touch();
         await AcquireGateAsync(cancellationToken);
         try
         {
@@ -669,6 +682,7 @@ internal sealed class RedisConnection : IAsyncDisposable
         CancellationToken cancellationToken = default
     )
     {
+        Touch();
         await AcquireGateAsync(cancellationToken);
         try
         {
@@ -706,6 +720,7 @@ internal sealed class RedisConnection : IAsyncDisposable
         CancellationToken cancellationToken = default
     )
     {
+        Touch();
         await AcquireGateAsync(cancellationToken);
         try
         {
@@ -738,6 +753,7 @@ internal sealed class RedisConnection : IAsyncDisposable
     /// </summary>
     public async ValueTask WriteCommandAsync(byte[] command, CancellationToken cancellationToken = default)
     {
+        Touch();
         await AcquireGateAsync(cancellationToken);
         try
         {
@@ -1019,19 +1035,47 @@ internal sealed class PendingCommand : IValueTaskSource<RedisResult>
 /// 单个节点的连接池：普通命令走多路复用共享连接（合并写按需扩容），
 /// 事务/订阅/阻塞命令走独占连接（信号量串行化）。
 /// </summary>
-internal sealed class RedisConnectionPool(RedisEndPoint endPoint) : IAsyncDisposable
+internal sealed class RedisConnectionPool : IAsyncDisposable
 {
     private const int SharedBatchThreshold = 16;
 
     private readonly ConcurrentBag<RedisConnection> _idleExclusive = [];
-    private readonly SemaphoreSlim _limiter = new(endPoint.MaxPoolSize, endPoint.MaxPoolSize);
+    private readonly SemaphoreSlim _limiter;
     private readonly object _sharedLock = new();
     private readonly List<RedisConnection> _shared = [];
     private readonly SemaphoreSlim _createGate = new(1, 1);
+    // 空闲清扫：IdleSeconds=0 关闭；扫描周期 = 阈值的 1/5（下限 1s，上限 60s）。
+    private readonly Timer? _sweepTimer;
     private int _warmed;
     private int _disposed;
 
-    public RedisEndPoint EndPoint { get; } = endPoint;
+    public RedisEndPoint EndPoint { get; }
+
+    public RedisConnectionPool(RedisEndPoint endPoint)
+    {
+        EndPoint = endPoint;
+        _limiter = new SemaphoreSlim(endPoint.MaxPoolSize, endPoint.MaxPoolSize);
+        if (endPoint.IdleSeconds > 0)
+        {
+            int sweepPeriodMs = Math.Clamp(endPoint.IdleSeconds * 200, 1000, 60000);
+            _sweepTimer = new Timer(SweepIdle, null, sweepPeriodMs, sweepPeriodMs);
+        }
+    }
+
+    /// <summary>诊断：当前共享连接数（测试/运维观测用）。</summary>
+    internal int SharedConnectionCount
+    {
+        get
+        {
+            lock (_sharedLock)
+            {
+                return _shared.Count;
+            }
+        }
+    }
+
+    /// <summary>诊断：当前空闲独占连接数。</summary>
+    internal int IdleExclusiveCount => _idleExclusive.Count;
 
     // ---- 多路复用路径 ----------------------------------------------------------------
 
@@ -1100,6 +1144,9 @@ internal sealed class RedisConnectionPool(RedisEndPoint endPoint) : IAsyncDispos
             {
                 chosen = leastBusy;
             }
+
+            // Pick 预留即 Touch：封堵"刚被选中、尚未发命令就被清扫判空逐出"的竞态。
+            chosen?.Touch();
         }
 
         if (dead is not null)
@@ -1317,12 +1364,82 @@ internal sealed class RedisConnectionPool(RedisEndPoint endPoint) : IAsyncDispos
         }
     }
 
+    /// <summary>
+    /// 空闲清扫：突发期撑起的连接在 IdleSeconds 内无使用即逐出，总量收敛到 MinPoolSize。
+    /// 共享连接要求 PendingCount==0 且空闲超阈值；Pick 预留时已 Touch，刚被选中的连接不会被误逐。
+    /// 独占连接是突发资源（管道/阻塞命令），空闲即全逐出——共享连接已承担 MinPoolSize 的预热。
+    /// 死连接无条件清理。
+    /// </summary>
+    private void SweepIdle(object? state)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            long now = Environment.TickCount64;
+            long idleMs = EndPoint.IdleSeconds * 1000L;
+            var dead = new List<RedisConnection>();
+
+            lock (_sharedLock)
+            {
+                for (int i = _shared.Count - 1; i >= 0 && _shared.Count > EndPoint.MinPoolSize; i--)
+                {
+                    RedisConnection candidate = _shared[i];
+                    if (!candidate.IsConnected
+                        || (candidate.PendingCount == 0 && now - candidate.LastUsedTicks >= idleMs))
+                    {
+                        dead.Add(candidate);
+                        _shared.RemoveAt(i);
+                    }
+                }
+            }
+
+            while (_idleExclusive.TryTake(out RedisConnection? idle))
+            {
+                long age = now - idle.LastUsedTicks;
+                bool connected = idle.IsConnected;
+                Console.Error.WriteLine($"[sweep] excl keep={connected && age < idleMs} age={age} conn={connected}");
+                if (connected && age < idleMs)
+                {
+                    _idleExclusive.Add(idle);
+                    continue;
+                }
+
+                dead.Add(idle);
+            }
+
+            foreach (RedisConnection connection in dead)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await connection.DisposeAsync();
+                    }
+                    catch
+                    {
+                        // 逐出清理失败仅影响单个连接，下轮不会再被租到
+                    }
+                });
+            }
+        }
+        catch
+        {
+            // 清扫异常下轮再试
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
+
+        _sweepTimer?.Dispose();
 
         RedisConnection[] shared;
         lock (_sharedLock)

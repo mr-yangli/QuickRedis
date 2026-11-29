@@ -16,7 +16,7 @@
     <NoWarn>$(NoWarn);CS1591</NoWarn>
     <InvariantGlobalization>false</InvariantGlobalization>
 
-    <Version>10.2.2</Version>
+    <Version>10.2.3</Version>
     <PackageReadmeFile>quickredis-usage.md</PackageReadmeFile>
     <PackageTags>redis;client;connection;high-performance;aot;sentinel;cluster</PackageTags>
   </PropertyGroup>
