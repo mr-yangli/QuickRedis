@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <PackageId>QuickRedis</PackageId>
+    <PackageId>Quick.Redis</PackageId>
     <Description>High-performance, AOT-friendly Redis connection client with standalone, sentinel, cluster and master/replica topology support. Zero reflection, span-based RESP codec.</Description>
     <RootNamespace>QuickRedis</RootNamespace>
   </PropertyGroup>

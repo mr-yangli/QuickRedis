@@ -7,7 +7,7 @@ MIT 协议。
 ## 安装
 
 ```bash
-dotnet add package QuickRedis
+dotnet add package Quick.Redis
 ```
 
 ## 快速上手
