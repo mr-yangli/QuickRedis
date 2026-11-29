@@ -1027,123 +1027,123 @@ internal sealed class RedisConnection : IAsyncDisposable
         private const int MaxPooled = 1024;
         private static int _pooled;
 
-    private ManualResetValueTaskSourceCore<RedisResult> _core;
-    private int _completed;
-    private bool _canceled;
-    private int _generation;
+        private ManualResetValueTaskSourceCore<RedisResult> _core;
+        private int _completed;
+        private bool _canceled;
+        private int _generation;
 
-    public ValueTask<RedisResult> WaitAsync(CancellationToken cancellationToken)
-    {
-        int generation = _generation;
-        ValueTask<RedisResult> task = new(this, _core.Version);
-        return cancellationToken.CanBeCanceled
-            ? WaitWithCancellationAsync(task, cancellationToken, generation)
-            : task;
-    }
-
-    private async ValueTask<RedisResult> WaitWithCancellationAsync(
-        ValueTask<RedisResult> task,
-        CancellationToken cancellationToken,
-        int generation
-    )
-    {
-        // 状态携带租约代际：迟到的取消（对象已归还并被新命令租走）直接失效。
-        using (cancellationToken.Register(static state =>
+        public ValueTask<RedisResult> WaitAsync(CancellationToken cancellationToken)
         {
-            var (pending, generation) = ((PendingCommand, int))state!;
-            pending.TrySetCanceled(generation);
-        }, (this, generation)))
-        {
-            return await task;
-        }
-    }
-
-    public void TrySetResult(RedisResult result)
-    {
-        if (Interlocked.Exchange(ref _completed, 1) == 0)
-        {
-            _core.SetResult(result);
-        }
-    }
-
-    public void TrySetException(Exception exception)
-    {
-        if (Interlocked.Exchange(ref _completed, 1) == 0)
-        {
-            _core.SetException(exception);
-        }
-    }
-
-    public void TrySetCanceled(int generation)
-    {
-        if (generation != Volatile.Read(ref _generation))
-        {
-            return;
+            int generation = _generation;
+            ValueTask<RedisResult> task = new(this, _core.Version);
+            return cancellationToken.CanBeCanceled
+                ? WaitWithCancellationAsync(task, cancellationToken, generation)
+                : task;
         }
 
-        if (Interlocked.Exchange(ref _completed, 1) == 0)
+        private async ValueTask<RedisResult> WaitWithCancellationAsync(
+            ValueTask<RedisResult> task,
+            CancellationToken cancellationToken,
+            int generation
+        )
         {
-            // ManualResetValueTaskSourceCore 没有 SetCanceled：用 OCE 表达取消，await 侧语义一致。
-            // 取消完成的对象不入池（否则迟到取消与新租约竞态），交由 GC 回收。
-            _canceled = true;
-            _core.SetException(new OperationCanceledException());
-        }
-    }
-
-    /// <summary>从池中租取（或新建）一条在途命令并完成复位。</summary>
-    public static PendingCommand Lease(bool runContinuationsAsynchronously)
-    {
-        PendingCommand command;
-        if (Pool.TryTake(out PendingCommand? pooled))
-        {
-            Interlocked.Decrement(ref _pooled);
-            command = pooled;
-        }
-        else
-        {
-            command = new PendingCommand();
-        }
-
-        command.ResetForLease(runContinuationsAsynchronously);
-        return command;
-    }
-
-    private void ResetForLease(bool runContinuationsAsynchronously)
-    {
-        _generation++;
-        _completed = 0;
-        _canceled = false;
-        _core.Reset();
-        _core.RunContinuationsAsynchronously = runContinuationsAsynchronously;
-    }
-
-    RedisResult IValueTaskSource<RedisResult>.GetResult(short token)
-    {
-        try
-        {
-            return _core.GetResult(token);
-        }
-        finally
-        {
-            // 正常完成（含服务端错误回复）可复用；取消完成的交由 GC。finally 保证异常路径同样归还。
-            // 软上限：Add 与计数非原子，峰值时可能轻微越界——无害（下一轮不再入池）。
-            if (!_canceled && Volatile.Read(ref _pooled) < MaxPooled)
+            // 状态携带租约代际：迟到的取消（对象已归还并被新命令租走）直接失效。
+            using (cancellationToken.Register(static state =>
             {
-                Pool.Add(this);
-                Interlocked.Increment(ref _pooled);
+                var (pending, generation) = ((PendingCommand, int))state!;
+                pending.TrySetCanceled(generation);
+            }, (this, generation)))
+            {
+                return await task;
             }
         }
+
+        public void TrySetResult(RedisResult result)
+        {
+            if (Interlocked.Exchange(ref _completed, 1) == 0)
+            {
+                _core.SetResult(result);
+            }
+        }
+
+        public void TrySetException(Exception exception)
+        {
+            if (Interlocked.Exchange(ref _completed, 1) == 0)
+            {
+                _core.SetException(exception);
+            }
+        }
+
+        public void TrySetCanceled(int generation)
+        {
+            if (generation != Volatile.Read(ref _generation))
+            {
+                return;
+            }
+
+            if (Interlocked.Exchange(ref _completed, 1) == 0)
+            {
+                // ManualResetValueTaskSourceCore 没有 SetCanceled：用 OCE 表达取消，await 侧语义一致。
+                // 取消完成的对象不入池（否则迟到取消与新租约竞态），交由 GC 回收。
+                _canceled = true;
+                _core.SetException(new OperationCanceledException());
+            }
+        }
+
+        /// <summary>从池中租取（或新建）一条在途命令并完成复位。</summary>
+        public static PendingCommand Lease(bool runContinuationsAsynchronously)
+        {
+            PendingCommand command;
+            if (Pool.TryTake(out PendingCommand? pooled))
+            {
+                Interlocked.Decrement(ref _pooled);
+                command = pooled;
+            }
+            else
+            {
+                command = new PendingCommand();
+            }
+
+            command.ResetForLease(runContinuationsAsynchronously);
+            return command;
+        }
+
+        private void ResetForLease(bool runContinuationsAsynchronously)
+        {
+            _generation++;
+            _completed = 0;
+            _canceled = false;
+            _core.Reset();
+            _core.RunContinuationsAsynchronously = runContinuationsAsynchronously;
+        }
+
+        RedisResult IValueTaskSource<RedisResult>.GetResult(short token)
+        {
+            try
+            {
+                return _core.GetResult(token);
+            }
+            finally
+            {
+                // 正常完成（含服务端错误回复）可复用；取消完成的交由 GC。finally 保证异常路径同样归还。
+                // 软上限：Add 与计数非原子，峰值时可能轻微越界——无害（下一轮不再入池）。
+                if (!_canceled && Volatile.Read(ref _pooled) < MaxPooled)
+                {
+                    Pool.Add(this);
+                    Interlocked.Increment(ref _pooled);
+                }
+            }
+        }
+
+        ValueTaskSourceStatus IValueTaskSource<RedisResult>.GetStatus(short token) => _core.GetStatus(token);
+
+        void IValueTaskSource<RedisResult>.OnCompleted(
+            Action<object?> continuation,
+            object? state,
+            short token,
+            ValueTaskSourceOnCompletedFlags flags
+        ) => _core.OnCompleted(continuation, state, token, flags);
     }
-
-    ValueTaskSourceStatus IValueTaskSource<RedisResult>.GetStatus(short token) => _core.GetStatus(token);
-
-    void IValueTaskSource<RedisResult>.OnCompleted(
-        Action<object?> continuation,
-        object? state,
-        short token,
-        ValueTaskSourceOnCompletedFlags flags
-    ) => _core.OnCompleted(continuation, state, token, flags);
-}
 
 /// <summary>
 /// 单个节点的连接池：普通命令走多路复用共享连接（合并写按需扩容），
