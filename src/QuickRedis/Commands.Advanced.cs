@@ -19,7 +19,7 @@ public sealed partial class QuickRedisClient
         cmd.AddRange(keys);
         cmd.AddRange(arguments);
         string key = keys.Count > 0 ? keys[0] : string.Empty;
-        RedisResult result = await ExecuteResultAsync([.. cmd], key, true, cancellationToken);
+        RedisResult result = await ExecuteResultAsync([.. cmd], key, true,false, cancellationToken);
         return result.AsValue();
     }
 

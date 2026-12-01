@@ -26,12 +26,12 @@ public sealed partial class QuickRedisClient
         string[] cmd = BuildEvalSha(sha1, keys, arguments);
         try
         {
-            return (await ExecuteResultAsync(cmd, routeKey, true, cancellationToken)).AsValue();
+            return (await ExecuteResultAsync(cmd, routeKey, true, false, cancellationToken)).AsValue();
         }
         catch (RedisServerException ex) when (IsNoScript(ex.RedisMessage))
         {
-            await ExecuteResultAsync(["SCRIPT", "LOAD", script], string.Empty, true, cancellationToken);
-            return (await ExecuteResultAsync(cmd, routeKey, true, cancellationToken)).AsValue();
+            await ExecuteResultAsync(["SCRIPT", "LOAD", script], string.Empty, true, false, cancellationToken);
+            return (await ExecuteResultAsync(cmd, routeKey, true, false, cancellationToken)).AsValue();
         }
     }
 
@@ -41,7 +41,7 @@ public sealed partial class QuickRedisClient
         IReadOnlyList<string> keys,
         IReadOnlyList<string> arguments,
         CancellationToken cancellationToken = default
-    ) => ExecuteResultAsync(BuildFcall("FCALL", function, keys, arguments), RouteKey(keys), true, cancellationToken);
+    ) => ExecuteResultAsync(BuildFcall("FCALL", function, keys, arguments), RouteKey(keys), true, false, cancellationToken);
 
     /// <summary>FCALL_RO：只读函数副本，集群下可路由到副本。</summary>
     public ValueTask<RedisResult> FcallRoAsync(
@@ -49,18 +49,18 @@ public sealed partial class QuickRedisClient
         IReadOnlyList<string> keys,
         IReadOnlyList<string> arguments,
         CancellationToken cancellationToken = default
-    ) => ExecuteResultAsync(BuildFcall("FCALL_RO", function, keys, arguments), RouteKey(keys), false, cancellationToken);
+    ) => ExecuteResultAsync(BuildFcall("FCALL_RO", function, keys, arguments), RouteKey(keys), false, false, cancellationToken);
 
     /// <summary>FUNCTION LOAD：载入函数库，返回库名；replace=true 覆盖同名库。</summary>
     public async ValueTask<RedisValue> FunctionLoadAsync(string libraryCode, bool replace = false, CancellationToken cancellationToken = default)
     {
         string[] cmd = replace ? ["FUNCTION", "LOAD", "REPLACE", libraryCode] : ["FUNCTION", "LOAD", libraryCode];
-        return (await ExecuteResultAsync(cmd, string.Empty, true, cancellationToken)).AsValue();
+        return (await ExecuteResultAsync(cmd, string.Empty, true, false, cancellationToken)).AsValue();
     }
 
     /// <summary>FUNCTION DELETE：删除函数库。</summary>
     public async ValueTask<bool> FunctionDeleteAsync(string libraryName, CancellationToken cancellationToken = default) =>
-        (await ExecuteResultAsync(["FUNCTION", "DELETE", libraryName], string.Empty, true, cancellationToken)).AsValue().ToBoolean();
+        (await ExecuteResultAsync(["FUNCTION", "DELETE", libraryName], string.Empty, true, false, cancellationToken)).AsValue().ToBoolean();
 
     /// <summary>FUNCTION LIST：列出函数库（嵌套数组，用 AsArray 逐层取）；withCode=true 附带源码。</summary>
     public ValueTask<RedisResult> FunctionListAsync(string? libraryName = null, bool withCode = false, CancellationToken cancellationToken = default)
@@ -77,12 +77,12 @@ public sealed partial class QuickRedisClient
             cmd.Add("WITHCODE");
         }
 
-        return ExecuteResultAsync([.. cmd], string.Empty, false, cancellationToken);
+        return ExecuteResultAsync([.. cmd], string.Empty, false, false, cancellationToken);
     }
 
     /// <summary>FUNCTION DUMP：导出全部函数库的二进制载荷（用于 RESTORE）。</summary>
     public async ValueTask<RedisValue> FunctionDumpAsync(CancellationToken cancellationToken = default) =>
-        (await ExecuteResultAsync(["FUNCTION", "DUMP"], string.Empty, false, cancellationToken)).AsValue();
+        (await ExecuteResultAsync(["FUNCTION", "DUMP"], string.Empty, false, false, cancellationToken)).AsValue();
 
     /// <summary>FUNCTION RESTORE：从 DUMP 载荷恢复；policy 取 FLUSH / APPEND / REPLACE。</summary>
     public async ValueTask<bool> FunctionRestoreAsync(RedisValueInput payload, string? policy = null, CancellationToken cancellationToken = default)
@@ -100,21 +100,21 @@ public sealed partial class QuickRedisClient
     public async ValueTask<bool> FunctionFlushAsync(bool async = false, CancellationToken cancellationToken = default)
     {
         string[] cmd = async ? ["FUNCTION", "FLUSH", "ASYNC"] : ["FUNCTION", "FLUSH"];
-        return (await ExecuteResultAsync(cmd, string.Empty, true, cancellationToken)).AsValue().ToBoolean();
+        return (await ExecuteResultAsync(cmd, string.Empty, true, false, cancellationToken)).AsValue().ToBoolean();
     }
 
     /// <summary>FUNCTION STATS：运行中函数与引擎统计（嵌套数组）。</summary>
     public ValueTask<RedisResult> FunctionStatsAsync(CancellationToken cancellationToken = default) =>
-        ExecuteResultAsync(["FUNCTION", "STATS"], string.Empty, false, cancellationToken);
+        ExecuteResultAsync(["FUNCTION", "STATS"], string.Empty, false, false, cancellationToken);
 
     /// <summary>SCRIPT KILL：终止当前正在执行的只读脚本（写脚本已开始写入后不可杀）。</summary>
     public async ValueTask<bool> ScriptKillAsync(CancellationToken cancellationToken = default) =>
-        (await ExecuteResultAsync(["SCRIPT", "KILL"], string.Empty, true, cancellationToken)).AsValue().ToBoolean();
+        (await ExecuteResultAsync(["SCRIPT", "KILL"], string.Empty, true, false, cancellationToken)).AsValue().ToBoolean();
 
     /// <summary>带取消令牌的 SCRIPT EXISTS（params 必须是尾参，故 ct 位于其前）。</summary>
     public async ValueTask<bool[]> ScriptExistsAsync(CancellationToken cancellationToken, params string[] sha1s)
     {
-        RedisResult result = await ExecuteResultAsync(["SCRIPT", "EXISTS", .. sha1s], string.Empty, false, cancellationToken);
+        RedisResult result = await ExecuteResultAsync(["SCRIPT", "EXISTS", .. sha1s], string.Empty, false, false, cancellationToken);
         return result.IsArray ? result.AsArray().Select(x => x.AsValue().ToBoolean()).ToArray() : [];
     }
 

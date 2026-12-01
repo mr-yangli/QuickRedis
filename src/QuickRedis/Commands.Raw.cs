@@ -13,7 +13,7 @@ public sealed partial class QuickRedisClient
 
     /// <summary>带取消令牌的重载（params 必须是尾参，故 ct 位于其前）。</summary>
     public ValueTask<RedisResult> ExecuteAsync(string key, bool write, CancellationToken cancellationToken, params string[] arguments) =>
-        ExecuteResultAsync(arguments, key, write, cancellationToken);
+        ExecuteResultAsync(arguments, key, write,false, cancellationToken);
 
     /// <summary>二进制安全的原始命令直通：参数走 <see cref="RedisValueInput"/> 联合类型，不经字符串中转。</summary>
     public ValueTask<RedisResult> ExecuteInputsAsync(string key, bool write, params RedisValueInput[] arguments) =>

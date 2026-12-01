@@ -226,8 +226,8 @@ public sealed partial class QuickRedisClient
             [command, .. keyArray, timeoutSeconds.ToString("R", CultureInfo.InvariantCulture)],
             keyArray[0],
             true,
-            cancellationToken,
-            blocking: true
+            true,
+            cancellationToken
         );
         if (!result.IsArray)
         {
@@ -346,6 +346,7 @@ public sealed partial class QuickRedisClient
             [command, key, count.ToString(CultureInfo.InvariantCulture)],
             key,
             true,
+            false,
             cancellationToken
         );
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
