@@ -54,9 +54,61 @@ public class IdleEvictionTests
 
         // 独占连接是突发资源：空闲后全逐出（共享连接已承担 MinPoolSize 预热）。
         // 固定等待 > idle(2s) + 多轮清扫周期(1s)，避免轮询撞上清扫器抽干-回填的瞬时 0
-        //（晚创建的连接未到阈值会被保留，需等其也超过阈值）。
+        //（清扫回调里存活连接是先取出、抽干结束后再回填，轮询可能正好落在中间窗口）。
         await Task.Delay(6000);
         Assert.Equal(0, pool.IdleExclusiveCount);
+        Assert.True(await client.PingAsync());
+    }
+
+    /// <summary>
+    /// 回归：清扫回调遇到「比阈值更年轻」的独占连接时必须原样放回并返回。
+    /// 早先的实现边 TryTake 边往同一个 ConcurrentBag 里 Add，且 now 取在循环外的固定值，
+    /// 条件永不翻转 → 该回调自旋到这条连接超过阈值为止（默认 idleseconds=300，期间每个 tick 再来一个
+    /// 自旋线程），表现为单核 100%；旧用例只在连接已超阈值时触发清扫，正好漏掉这一支。
+    /// 判据用「回调完整跑完的轮次」而不是连接数：自旋期间连接在取出/放回之间抖动，单次采样不可信。
+    /// </summary>
+    [Fact]
+    public async Task sweep_returns_after_keeping_young_exclusive_connection()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(ConnectionString("idleseconds=3"));
+        var pool = SharedPool(client);
+
+        int passesAtStart = pool.SweepPassCount;
+        await client.PipelineAsync([["PING"], ["PING"]]);
+        Assert.True(pool.IdleExclusiveCount >= 1, $"管道后应有空闲独占连接，实际 {pool.IdleExclusiveCount}");
+
+        // 扫描周期 = clamp(3*200,1000,60000) = 1s。第一轮（≈t1.0）触发时该连接只空闲 ≈0.9s，属"年轻"分支：
+        // 回调必须放回并返回，所以 t1.5 时至少完成 1 轮、t2.5 时至少 2 轮，且它还没到该被逐出的时候。
+        // 自旋版在这里是 0 轮（第一轮不返回，第二轮还没到点），判别余量是一整轮而不是边界值。
+        await Task.Delay(1500);
+        Assert.True(
+            pool.SweepPassCount >= passesAtStart + 1,
+            $"第一轮清扫（连接尚年轻）应完成并返回，实际 {passesAtStart} → {pool.SweepPassCount}（为 0 即回调自旋未返回）"
+        );
+        Assert.True(
+            pool.IdleExclusiveCount >= 1,
+            $"未到阈值的独占连接应被清扫放回，实际 {pool.IdleExclusiveCount}"
+        );
+
+        await Task.Delay(1000);
+        Assert.True(
+            pool.SweepPassCount >= passesAtStart + 2,
+            $"两轮清扫周期内应各完成一次回调，实际 {passesAtStart} → {pool.SweepPassCount}"
+        );
+
+        // 超过阈值后照常逐出，且清扫器仍在继续跑轮次。
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        while (DateTime.UtcNow < deadline && (pool.IdleExclusiveCount > 0 || pool.SweepPassCount < passesAtStart + 5))
+        {
+            await Task.Delay(200);
+        }
+
+        Assert.Equal(0, pool.IdleExclusiveCount);
+        Assert.True(
+            pool.SweepPassCount >= passesAtStart + 5,
+            $"清扫器应持续工作（至少再跑 3 轮），实际 {passesAtStart} → {pool.SweepPassCount}"
+        );
         Assert.True(await client.PingAsync());
     }
 

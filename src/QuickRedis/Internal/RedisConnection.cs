@@ -1161,6 +1161,7 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
     // 空闲清扫：IdleSeconds=0 关闭；扫描周期 = 阈值的 1/5（下限 1s，上限 60s）。
     private readonly Timer? _sweepTimer;
     private int _warmed;
+    private int _sweepPasses;
     private int _disposed;
 
     public RedisEndPoint EndPoint { get; }
@@ -1190,6 +1191,12 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
 
     /// <summary>诊断：当前空闲独占连接数。</summary>
     internal int IdleExclusiveCount => _idleExclusive.Count;
+
+    /// <summary>
+    /// 诊断：清扫回调完整跑完的轮次（测试/运维观测用）。回调卡在池内即不再增长，
+    /// 因此可用来判定清扫器是否还在正常工作，而不必靠连接计数的瞬时值推断。
+    /// </summary>
+    internal int SweepPassCount => Volatile.Read(ref _sweepPasses);
 
     // ---- 多路复用路径 ----------------------------------------------------------------
 
@@ -1511,17 +1518,27 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
                 }
             }
 
+            // 未到阈值的存活连接必须在抽干结束后再回填：
+            // 边 TryTake 边 Add 同一个 ConcurrentBag 会立刻再取到它，且 now 是循环前的固定值，
+            // 条件永不翻转——回调会自旋到某轮 tick 把该连接判为超龄为止（默认 idleseconds=300 ≈ 5 分钟单核空转）。
+            List<RedisConnection>? keep = null;
             while (_idleExclusive.TryTake(out RedisConnection? idle))
             {
-                long age = now - idle.LastUsedTicks;
-                bool connected = idle.IsConnected;
-                if (connected && age < idleMs)
+                if (idle.IsConnected && now - idle.LastUsedTicks < idleMs)
                 {
-                    _idleExclusive.Add(idle);
+                    (keep ??= []).Add(idle);
                     continue;
                 }
 
                 dead.Add(idle);
+            }
+
+            if (keep is not null)
+            {
+                foreach (RedisConnection alive in keep)
+                {
+                    _idleExclusive.Add(alive);
+                }
             }
 
             foreach (RedisConnection connection in dead)
@@ -1538,6 +1555,8 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
                     }
                 });
             }
+
+            Interlocked.Increment(ref _sweepPasses);
         }
         catch
         {

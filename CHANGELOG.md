@@ -2,6 +2,7 @@
 
 ## 10.4.0
 
+- **修复空闲清扫自旋（P0，10.2.3 起带入已发布版本）**：`SweepIdle` 逐出空闲独占连接时在 `while (_idleExclusive.TryTake(...))` 循环体内对**同一个** `ConcurrentBag` 执行 `Add` 回填未到阈值的连接，而判定用的 `now` 取在循环外是固定值，条件永不翻转 → 回调自旋。实测：`idleseconds=20` 时管道之后第一轮清扫起进程恒定烧满 1 个核；默认 `idleseconds=300` 下每轮 tick 还会再叠一个自旋线程（`Timer` 允许回调并发），直到某轮 `now` 跨过阈值把该连接逐出才集体退出，即每次突发后约 5–6 分钟的单核（或多核）空转。改为先把存活连接收集到临时列表、抽干结束后统一回填，`dead` 的释放仍在循环外。新增 `sweep_returns_after_keeping_young_exclusive_connection` 覆盖此前漏掉的「清扫时连接尚年轻」一侧，判据用新增的池诊断计数 `SweepPassCount`（回调完整跑完的轮次）而不是会在 0/1 之间抖动的连接数。
 - **`QuickRedisClient` 实现 `IDisposable`**（与既有 `DisposeAsync` 幂等互斥，先调哪个就按哪条路径释放）。动机在容器侧：只调同步 `ServiceProvider.Dispose()` 的框架（Furion 的 `App.DisposeUnmanagedObjects`）遇到仅实现 `IAsyncDisposable` 的单例直接抛 `'QuickRedis.QuickRedisClient' type only implements IAsyncDisposable. Use DisposeAsync to dispose the container.`，并且连接池不会关闭。`IRedisClient` 的**释放契约**不变（接口本身不新增 `IDisposable`），只实现 `IAsyncDisposable` 的自定义替身照常工作，同步释放是实现类的可选项；接口因序列化另有变更，见下条。
 - 内部释放链补同步通道：`ITopologyRouter` 与四种路由器、`RedisConnectionPool` 新增 `DisposeSync()`，复用既有 `RedisConnection.DisposeSync()`——socket 关闭是同步的，读写循环随流断开自行退出并 FailAll，不阻塞等待。
 - 新增 `DisposalTests` 六例（双契约、同步/异步释放均关闭共享与独占连接、两个方向重复释放幂等、释放后命令报 `ObjectDisposedException`）。DI 实测口径：工厂 / keyed / 按具体类型注册在同步 `Dispose()` 下不再抛异常且连接池真被关闭；`AddSingleton<IRedisClient>(实例)` 仍不由容器负责释放，要继续用工厂注册。
