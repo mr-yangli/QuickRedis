@@ -8,12 +8,20 @@
 host:port,password=...,user=...,defaultDatabase=12,minPoolSize=1,maxPoolSize=32,connectTimeout=5000,receiveTimeout=5000,ssl=false,idleseconds=300
 ```
 
-`RedisEndPoint.Parse` 解析，`RedisOptions` 提供四种拓扑的快捷工厂。
+IPv6 用方括号：`[::1]:6379`（`HostAndPort` 也会带方括号回显，便于直接对比与回连）。
+
+`RedisEndPoint.Parse` 解析，`RedisOptions` 提供四种拓扑的快捷工厂。**取值非法一律在解析或 `Create` 时报错，不留到建连时才炸**：
+
+- 主机段为空、含空格/逗号/`=` 直接拒绝——`"password=secret"` 这种漏写主机的串以前会被当成主机名解析成 `host="password=secret"` 连出去。
+- 端口必须 1-65535；`defaultDatabase` 不能为负；`minPoolSize ≥ 1` 且 `maxPoolSize ≥ minPoolSize`（此前 `maxPoolSize=0` 会拖到 `SemaphoreSlim` 构造才抛无上下文的 `ArgumentOutOfRangeException`）；三个超时与 `idleseconds` 不能为负（0 表示不限/关闭）。
+- 数值项非整数、`ssl` 非 true/false、出现未知选项（如把 `receiveTimeout` 拼成 `recivetimeout`）都抛 `FormatException` 并指名该项——未知选项过去被静默跳过，拼错等于配置没生效。
+- 报错信息只标注来源（"来自连接串"），不回显整串，避免把口令写进日志。
 
 - `ssl=true` 走 `SslStream`（TLS 客户端握手，目标主机名取连接串 host）。
-- `connectTimeout` 生效于 TCP 连接与 TLS 握手；`receiveTimeout` 作用于同步 socket 超时（异步命令路径不受其限制，阻塞命令可正常长等待）。
+- `connectTimeout` 生效于 TCP 连接与 TLS 握手；`receiveTimeout` 是**同步读**的 socket 超时。异步路径不受它限制；同步面的阻塞命令（`BLPop`/`BZPopMin`/`BLMove`/`XRead BLOCK` 等）在独占连接上等待期间会临时放开该超时、读完恢复，因此合法的长阻塞不会被 5 秒掐断（此前 `Sync.BLPop(keys, 30)` 会在 5.0s 抛 `IOException`）。
 - `minPoolSize` 在首次使用时后台补齐多路复用连接；`maxPoolSize` 是多路复用连接与独占连接各自的上限。
 - `idleseconds`（默认 300，0 关闭）：空闲连接逐出。突发期撑起的连接超过该时长无使用后由后台清扫逐出（共享逐出到 `minPoolSize` 下限，独占空闲全逐出——突发资源重连成本低），回收 socket 与每连接缓冲（读 4KB + 写缓冲 ≤16KB）；在用与刚被选中的连接不会误逐（Pick 预留即 Touch）。突发型应用保持默认，常驻高吞吐应用可设 0 关闭以免重连抖动。
+- `RetryWritesOnDisconnect`（默认 true）：断连时是否重发**写**命令，见"错误语义"。
 
 ## 连接模型
 
@@ -313,20 +321,20 @@ builder.Services.AddSingleton<IRedisClient>(sp =>
 
 - Redis 服务端错误 → `RedisServerException`，保留原始消息（如 `WRONGTYPE`），以命令为单位抛回；多路复用下同一连接上的其他并发命令不受影响。
 - 集群重定向 → 内部 `RedisRedirectException`，客户端自动处理 MOVED/ASK（ASK 的 `ASKING` 与命令同批原子写出），最多重试 4 次后抛 `RedisException`。
-- 连接断开 → 读循环把故障归到所有在途命令，命令侧换连接重试；取消不会破坏多路复用连接（独占连接上的取消仍丢弃连接）。
+- 连接断开 → 读循环把故障归到所有在途命令，命令侧换连接重试（写命令的重试可由 `RetryWritesOnDisconnect` 关掉）；取消不会破坏多路复用连接（独占连接上的取消仍丢弃连接）。
 - 客户端参数冲突（如 SET 的 KEEPTTL+NX、GETEX 的过期+PERSIST、LIMIT 缺半）→ `ArgumentException`，不发网络请求。
 
 ## 已知限制
 
 发版前如实列出，避免踩到时才发现：
 
-- **写命令是"至少一次"，不是恰好一次**。连接在收到响应前断开（`EndOfStreamException`）时，客户端会换连接重发，且当前不区分命令是否幂等——`INCR` / `LPUSH` / 整批管道在丢响应的情况下可能被服务器执行两次。需要严格一次请配合幂等键或分布式锁。
+- **写命令默认是"至少一次"**。连接在收到响应前断开时，客户端会换连接重发——命令可能已在服务器生效而响应没读到，`INCR` / `LPUSH` / 整批管道因此可能被执行两次。要改成"宁可不重发"，设 `RedisOptions.RetryWritesOnDisconnect = false`：写命令遇断连直接抛 `RedisException` 交回调用方决定（读命令始终重试，重发无副作用）。两种行为都用进程内假服务器做过故障注入验证（默认策略下服务器收到两次同一写；关掉后只收到一次并抛错）。
 - **协议为 RESP2**。握手只发 `AUTH` / `SELECT`，不发 `HELLO`；服务器若以 RESP3 推送（`%` `~` `>` `=` `#` `,` 标记）会抛 `InvalidDataException`。因此不支持客户端侧缓存与 `CLIENT TRACKING` 失效推送。
 - **集群下多命令是节点本地语义**：`ScanAsync` / `KeysAsync` / `DbSizeAsync` / `InfoAsync` / `RandomKeyAsync` / `ConfigGetAsync` 只反映路由到的那一个节点。全键空间请用 `ScanKeysAsync`；`CLUSTER COUNTKEYSINSLOT` / `GETKEYSINSLOT` 已按槽路由到持有节点。
 - **集群只支持 db0**：Redis 集群节点直接拒绝 `SELECT`，因此 `Cluster(...)` / `Create(options)` 在拓扑为集群且任一节点 `defaultDatabase != 0` 时入口即抛 `ArgumentException`。
 - **`FUNCTION` / `SCRIPT LOAD` 是节点本地状态**：集群下需自行对每个主节点执行（可用 `ScanKeys` 之外的 `Execute` 逐节点下发），客户端不自动广播。
 - **分片 Pub/Sub 只到发布侧**：`SPublish` / `PUBSUB SHARDCHANNELS|SHARDNUMSUB` 已提供，`SSUBSCRIBE` 需要按槽分布的常驻订阅连接，尚未实现。
-- **哨兵故障切换期间的连接池复用**：每轮刷新会为副本重建连接池，端点未变的旧池不会被复用（存在池与连接泄漏），刷新窗口内的失败也只做静默重试。
+- **哨兵刷新期间的连接池复用**：副本池按端点复用，端点没变时沿用同一个池（此前每轮刷新都会 new 新池、把旧池连同连接与清扫定时器整体泄漏）；主节点池同样复用。真实故障切换（主被踢、副本提升）已在本机靶上跑通过一次非计划演练：客户端跟随哨兵的新主继续读写。
 - **同步面在需要拓扑发现/重定向时会回退异步**：哨兵/集群的首次发现与 MOVED/ASK 处理走 `Task.Run` + 异步路径，此时不是纯同步 I/O（这是为了避免阻塞多路复用读循环造成自等待的有意取舍）。
 - **`maxPoolSize` 对共享连接与独占连接分别生效**：一条同步/阻塞/事务/订阅命令会占住一个独占额度，`BLPOP key 0` 这类无限阻塞会长期占用（默认 32，请按并发形状显式设置）。
 - **TLS 与哨兵/集群故障切换演练未在真机验证**：`ssl=true` 走 SslStream 但没有活 TLS 服务端的回归覆盖；故障切换只覆盖到"读不到时换节点重试"，未做真实 promote 演练。

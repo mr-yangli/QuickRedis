@@ -2,6 +2,11 @@
 
 ## 10.4.0
 
+- **连接串与端点校验（破坏性：非法配置从此报错而非静默接受）**：`RedisEndPoint.Parse` 此前把 `"password=secret"` 解析成主机名 `password=secret`、`port=99999`/`defaultDatabase=-1`/`maxPoolSize=0` 全部照收（后者拖到 `SemaphoreSlim` 构造才抛无上下文异常）、`int.Parse`/`bool.Parse` 抛裸 `FormatException`、未知选项静默跳过（拼错 `receiveTimeout` 等于没配）。现在：主机段为空/含空格逗号`=` 拒绝，端口 1-65535，数据库非负，`minPoolSize ≥ 1` 且 `maxPoolSize ≥ minPoolSize`，超时与 `idleseconds` 非负，数值/布尔解析失败与未知选项抛 `FormatException` 并指名该项；错误只标注来源不回显整串（避免口令进日志）。新增 IPv6 支持：`[::1]:6379`，`HostAndPort` 对方括号形式回显一致。校验由 `Parse` 与 `QuickRedisClient.Create` 两个入口调用（记录类的 `with` 复制不经过构造函数，故不能放进构造体）。
+- **写命令断连重发可控**：新增 `RedisOptions.RetryWritesOnDisconnect`（默认 `true`，保持既有韧性）。默认行为是"至少一次"——响应丢失时写命令会被重发，`INCR`/`LPUSH`/整批管道可能二次生效；设为 `false` 后写命令不再自动重发，改抛 `RedisException` 说明该命令可能已生效、由调用方按幂等性决定重试（读命令始终重试）。管道按写处理。三种行为都用新增的**进程内假 Redis 服务器故障注入**验证（对指定序号的命令"收下不回包并断连"）：默认策略下服务器确实收到两次同一写、关掉后只有一次并抛错、关掉策略时读仍然重试。
+- **哨兵刷新不再泄漏连接池**：`SENTINEL slaves` 每轮刷新都为副本 `new RedisConnectionPool`，而释放条件又只覆盖"端点变了"的旧池，于是端点未变时旧池（连接 + 清扫定时器）整体无人释放。改为按端点复用（对齐 `ClusterRouter.GetPool` 的做法），释放判定改成按引用比较"本轮没再被用到"，避免把并发刷新刚复用的池关掉。回归用例连做三轮刷新，断言池数量不增长且引用不变。
+- **`ZRank` / `ZRankAsync` 改为返回 `long?`（破坏性签名变更）**：成员不存在时此前返回 0（等价于"排第一"），而姊妹方法 `ZRevRank` 早已返回 `null`。现异步同步、两个方向一致：存在给排名，缺失给 `null`（含键不存在）。
+
 - **修复 RESP 长行求值顺序（连接会被整条打死）**：`RespReader` 的 `-`/`*`/`$` 分支写成 `_line.AsSpan(0, await ReadLineAsync(...))`，接收者 `_line` 在实参求值前就绑定了旧数组，而 `ReadLine` 超过 256B 会 `Array.Resize` 换数组 → 按旧数组切新长度抛 `ArgumentOutOfRangeException`，读循环故障、该连接上所有在途命令一起失败。异步与同步共 6 处改为先取长度再切片。真实触发源已复现：RDB 落盘失败后服务器返回的长 `-MISCONF` 文本（本机 Windows 版 5.0.14 伪 fork 失败），当时全量 216 例里 75 例连锁失败。新增 `long_error_reply_keeps_stream_aligned_and_connection_healthy`（400 字符 Lua `error_reply`，异步/同步 + 多路复用交错正常命令）。
 - **修复空 hashtag 取槽**：`RedisSlot.GetSlot` 原判据 `close >= 0` 把 `{}` 当成有效标签，`foo{}bar` 按空串取槽（slot 0）；Redis 规则是空标签按整键取槽。改为 `close > 0`，并以服务器 `CLUSTER KEYSLOT` 真值逐键对齐（`foo{}bar` → 14292、`{}` → 15257、`a{b}c{d}` → 3300）。
 - **集群模式入口校验 db0**：Redis 集群节点直接拒绝 `SELECT`（实测 `ERR SELECT is not allowed in cluster mode`），带 `defaultDatabase>0` 原来会在握手阶段才失败；现在 `Create` 入口即抛 `ArgumentException` 并说明原因。

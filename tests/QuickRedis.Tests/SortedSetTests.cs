@@ -285,4 +285,40 @@ public class SortedSetTests
             await client.DelAsync(full);
         }
     }
+
+    /// <summary>
+    /// 回归：ZRank 此前对不存在的成员返回 0（等于"第一名"），而姊妹方法 ZRevRank 返回 null。
+    /// 现异步/同步、两个方向一致：存在给排名，缺失给 null。
+    /// </summary>
+    [Fact]
+    public async Task zrank_reports_missing_member_as_null_not_zero()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string key = K("rank");
+        try
+        {
+            await client.ZAddAsync(key, new[]
+            {
+                new KeyValuePair<double, string>(1, "a"),
+                new KeyValuePair<double, string>(2, "b"),
+            });
+
+            Assert.Equal(0, await client.ZRankAsync(key, "a"));
+            Assert.Equal(1, await client.ZRankAsync(key, "b"));
+            Assert.Null(await client.ZRankAsync(key, "ghost"));
+            Assert.Null(await client.ZRevRankAsync(key, "ghost"));
+            Assert.Equal(1, client.Sync.ZRank(key, "b"));
+            Assert.Null(client.Sync.ZRank(key, "ghost"));
+            Assert.Null(client.Sync.ZRevRank(key, "ghost"));
+
+            // 键不存在同样是 null，而不是 0
+            Assert.Null(await client.ZRankAsync(K("rank-absent"), "a"));
+            Assert.Null(client.Sync.ZRank(K("rank-absent"), "a"));
+        }
+        finally
+        {
+            await client.DelAsync(key);
+        }
+    }
 }

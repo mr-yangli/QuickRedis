@@ -58,7 +58,9 @@ if (-not (Test-Port $SentinelPort)) {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $posix = $dir -replace '\\', '/'
     $conf = Join-Path $dir 'sentinel.conf'
-    $text = "port $SentinelPort`ndir $posix`nlogfile $posix/sentinel.log`nsentinel monitor mymaster 127.0.0.1 $MasterPort 1`nsentinel down-after-milliseconds mymaster 5000`nsentinel failover-timeout mymaster 30000`nsentinel parallel-syncs mymaster 1`n"
+    # down-after is deliberately large (60 s): a transient master restart during a long test session
+    # must not trigger a real failover and silently change which node is master.
+    $text = "port $SentinelPort`ndir $posix`nlogfile $posix/sentinel.log`nsentinel monitor mymaster 127.0.0.1 $MasterPort 1`nsentinel down-after-milliseconds mymaster 60000`nsentinel failover-timeout mymaster 180000`nsentinel parallel-syncs mymaster 1`n"
     [IO.File]::WriteAllText($conf, $text, $utf8)
     Start-Process -FilePath $server -ArgumentList @('sentinel.conf', '--sentinel') -WorkingDirectory $dir -WindowStyle Hidden
     Write-Host "started sentinel on $SentinelPort (monitor mymaster 127.0.0.1:$MasterPort)"

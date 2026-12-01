@@ -150,8 +150,12 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
-    public async ValueTask<long> ZRankAsync(string key, string member, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["ZRANK", key, member], key, cancellationToken: cancellationToken)).ToInt64();
+    /// <summary>ZRANK：成员排名（0 起）；成员不存在返回 null，与 <see cref="ZRevRankAsync"/> 对称。</summary>
+    public async ValueTask<long?> ZRankAsync(string key, string member, CancellationToken cancellationToken = default)
+    {
+        RedisValue result = await ExecuteAsync(["ZRANK", key, member], key, cancellationToken: cancellationToken);
+        return result.IsNull ? null : result.ToInt64();
+    }
 
     public async ValueTask<RedisValue> ZIncrByAsync(string key, double increment, string member, CancellationToken cancellationToken = default) =>
         await ExecuteAsync(

@@ -25,6 +25,20 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
 
     public RedisDeserializeDelegate Deserialize { get; private init; } = DefaultRedisSerializer.Deserialize;
 
+    /// <summary>断连时是否重发写命令（来自 <see cref="RedisOptions.RetryWritesOnDisconnect"/>）。</summary>
+    public bool RetryWritesOnDisconnect { get; private init; } = true;
+
+    /// <summary>
+    /// 断连重发判定：读命令总是重发；写命令只在策略允许时重发，否则把"可能已生效"的处境交回调用方。
+    /// </summary>
+    private bool MayResendOnDisconnect(bool write) => !write || RetryWritesOnDisconnect;
+
+    private static RedisException WriteRetrySuppressed(Exception cause) =>
+        new(
+            "连接断开且写命令未自动重发（RedisRetryWritesOnDisconnect=false，避免二次生效）：" +
+            "该命令可能已在服务器生效，请由调用方按幂等性决定是否重试。" +
+            $"原始错误：{cause.GetType().Name}");
+
     /// <summary>诊断：拓扑路由器（内部测试观测连接池状态用）。</summary>
     internal ITopologyRouter RouterForDiagnostics => _router;
 
@@ -77,6 +91,13 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
             catch (EndOfStreamException)
             {
                 connection.DisposeSync();
+
+                // 整批管道按写处理：批内可能含 INCR/LPUSH，重发即可能二次生效。
+                if (!MayResendOnDisconnect(true))
+                {
+                    throw WriteRetrySuppressed(new EndOfStreamException());
+                }
+
                 continue;
             }
             catch
@@ -113,6 +134,12 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                 nameof(options));
         }
 
+        options.Primary.Validate("Primary");
+        foreach (RedisEndPoint replica in options.Replicas)
+        {
+            replica.Validate("Replicas");
+        }
+
         ITopologyRouter router = options.Topology switch
         {
             RedisTopology.Standalone => new StandaloneRouter(new RedisConnectionPool(options.Primary)),
@@ -132,7 +159,8 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         {
             Topology = options.Topology,
             Serialize = serialize,
-            Deserialize = deserialize
+            Deserialize = deserialize,
+            RetryWritesOnDisconnect = options.RetryWritesOnDisconnect
         };
     }
 
@@ -231,6 +259,11 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
             catch (EndOfStreamException)
             {
                 connection.DisposeSync();
+                if (!MayResendOnDisconnect(write))
+                {
+                    throw WriteRetrySuppressed(new EndOfStreamException());
+                }
+
                 continue;
             }
             catch
@@ -317,6 +350,11 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
             catch (EndOfStreamException)
             {
                 // 连接失效（异常由读循环标记故障），换一条连接重试。
+                if (!MayResendOnDisconnect(write))
+                {
+                    throw WriteRetrySuppressed(new EndOfStreamException());
+                }
+
                 continue;
             }
         }
@@ -369,6 +407,11 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                 catch (EndOfStreamException)
                 {
                     await connection.DisposeAsync();
+                    if (!MayResendOnDisconnect(write))
+                    {
+                        throw WriteRetrySuppressed(new EndOfStreamException());
+                    }
+
                     continue;
                 }
                 catch (Exception)
@@ -408,6 +451,11 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
             catch (EndOfStreamException)
             {
                 // 连接失效（异常由读循环标记故障），换一条连接重试。
+                if (!MayResendOnDisconnect(write))
+                {
+                    throw WriteRetrySuppressed(new EndOfStreamException());
+                }
+
                 continue;
             }
         }

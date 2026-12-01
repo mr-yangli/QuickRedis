@@ -422,6 +422,13 @@ public sealed partial class QuickRedisClient
             catch (EndOfStreamException)
             {
                 await connection.DisposeAsync();
+
+                // 整批管道按写处理：批内可能含 INCR/LPUSH，重发即可能二次生效。
+                if (!MayResendOnDisconnect(true))
+                {
+                    throw WriteRetrySuppressed(new EndOfStreamException());
+                }
+
                 continue;
             }
             catch

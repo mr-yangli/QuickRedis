@@ -349,7 +349,8 @@ public interface ISyncRedisClient : IRedisSerializationProvider
 
     RedisValue[] ZRevRangeByScore(string key, string max, string min, bool withScores = false, long? offset = null, long? count = null, CancellationToken cancellationToken = default);
 
-    long ZRank(string key, string member, CancellationToken cancellationToken = default);
+    /// <summary>ZRANK：成员排名（0 起）；成员不存在返回 null。</summary>
+    long? ZRank(string key, string member, CancellationToken cancellationToken = default);
 
     long? ZRevRank(string key, string member, CancellationToken cancellationToken = default);
 

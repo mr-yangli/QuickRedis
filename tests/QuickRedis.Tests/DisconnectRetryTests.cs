@@ -1,0 +1,191 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using QuickRedis;
+
+namespace QuickRedis.Tests;
+
+/// <summary>
+/// 断连重发口径的真机验证：用进程内假 Redis 服务器做故障注入——
+/// 对指定序号的命令"收下但不回包、直接断开"，从而确定性地制造"写已生效而响应丢失"。
+/// 这样两条契约都可证：默认策略会重发（服务器收到第二次），关掉策略则不重发并抛 RedisException。
+/// </summary>
+public class DisconnectRetryTests
+{
+    /// <summary>只讲够用的 RESP 子集：读数组命令，回 +OK，或在指定序号处静默断连。</summary>
+    private sealed class FakeRedis : IDisposable
+    {
+        private static readonly byte[] OkReply = "+OK\r\n"u8.ToArray();
+        private readonly TcpListener _listener;
+        private readonly int _dropAtCommandIndex;
+        private readonly CancellationTokenSource _stop = new();
+        private int _received;
+
+        public FakeRedis(int dropAtCommandIndex)
+        {
+            _dropAtCommandIndex = dropAtCommandIndex;
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _ = Task.Run(AcceptLoop);
+        }
+
+        public int Port { get; }
+
+        public string ConnectionString => $"127.0.0.1:{Port},defaultDatabase=0,connectTimeout=2000,receiveTimeout=2000,idleseconds=0,maxPoolSize=4";
+
+        /// <summary>服务器实际收到的命令条数（含被重发的那条）。</summary>
+        public int Received => Volatile.Read(ref _received);
+
+        private async Task AcceptLoop()
+        {
+            while (!_stop.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync();
+                }
+                catch
+                {
+                    return;
+                }
+
+                _ = Task.Run(() => ServeAsync(client));
+            }
+        }
+
+        private async Task ServeAsync(TcpClient client)
+        {
+            using (client)
+            await using (NetworkStream stream = client.GetStream())
+            {
+                while (!_stop.IsCancellationRequested)
+                {
+                    string[]? command = await ReadCommandAsync(stream);
+                    if (command is null)
+                    {
+                        return;
+                    }
+
+                    int index = Interlocked.Increment(ref _received);
+                    if (index == _dropAtCommandIndex)
+                    {
+                        // 关键：命令已被"执行"，但回复永远不到——客户端只能靠策略决定是否重发。
+                        client.Close();
+                        return;
+                    }
+
+                    await stream.WriteAsync(OkReply, 0, OkReply.Length);
+                }
+            }
+        }
+
+        private static async Task<string[]?> ReadCommandAsync(NetworkStream stream)
+        {
+            string? header = await ReadLineAsync(stream);
+            if (header is null || !header.StartsWith('*') || !int.TryParse(header[1..], out int count))
+            {
+                return null;
+            }
+
+            var args = new string[count];
+            for (int i = 0; i < count; i++)
+            {
+                string? lengthLine = await ReadLineAsync(stream);
+                if (lengthLine is null || !lengthLine.StartsWith('$') || !int.TryParse(lengthLine[1..], out int length))
+                {
+                    return null;
+                }
+
+                byte[] payload = new byte[length + 2];
+                int read = 0;
+                while (read < payload.Length)
+                {
+                    int got = await stream.ReadAsync(payload.AsMemory(read, payload.Length - read));
+                    if (got == 0)
+                    {
+                        return null;
+                    }
+
+                    read += got;
+                }
+
+                args[i] = Encoding.UTF8.GetString(payload, 0, length);
+            }
+
+            return args;
+        }
+
+        private static async Task<string?> ReadLineAsync(NetworkStream stream)
+        {
+            var buffer = new MemoryStream();
+            int previous = -1;
+            while (true)
+            {
+                int current = stream.ReadByte();
+                if (current < 0)
+                {
+                    return null;
+                }
+
+                if (current == '\n')
+                {
+                    int length = previous == '\r' ? Math.Max(0, (int)buffer.Length - 1) : (int)buffer.Length;
+                    return Encoding.UTF8.GetString(buffer.ToArray(), 0, length);
+                }
+
+                buffer.WriteByte((byte)current);
+                previous = current;
+            }
+        }
+
+        public void Dispose()
+        {
+            _stop.Cancel();
+            _listener.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task default_policy_resends_write_so_server_sees_it_twice()
+    {
+        using FakeRedis fake = new(dropAtCommandIndex: 1);
+        await using var client = QuickRedisClient.Standalone(fake.ConnectionString);
+        Assert.True(client.RetryWritesOnDisconnect);
+
+        // 第一条命令的回复被吞掉 → 客户端换连接重发 → 服务器收到两次，写因此二次生效。
+        Assert.True(await client.SetAsync("k", "v"));
+        Assert.Equal(2, fake.Received);
+    }
+
+    [Fact]
+    public async Task disabled_write_retry_throws_and_never_resends()
+    {
+        using FakeRedis fake = new(dropAtCommandIndex: 1);
+        RedisOptions options = RedisOptions.Standalone(fake.ConnectionString);
+        options.RetryWritesOnDisconnect = false;
+        await using var client = QuickRedisClient.Create(options);
+        Assert.False(client.RetryWritesOnDisconnect);
+
+        RedisException error = await Assert.ThrowsAsync<RedisException>(async () => await client.SetAsync("k", "v"));
+        Assert.Contains("未自动重发", error.Message, StringComparison.Ordinal);
+
+        // 没有第二次到达：至少一次的重复生效被策略挡掉了
+        Assert.Equal(1, fake.Received);
+    }
+
+    [Fact]
+    public async Task reads_still_retry_even_when_write_retry_is_disabled()
+    {
+        using FakeRedis fake = new(dropAtCommandIndex: 1);
+        RedisOptions options = RedisOptions.Standalone(fake.ConnectionString);
+        options.RetryWritesOnDisconnect = false;
+        await using var client = QuickRedisClient.Create(options);
+
+        // 读命令重发无副作用，策略关掉也照旧重试
+        RedisValue value = await client.GetAsync("k");
+        Assert.Equal("OK", value.ToString());
+        Assert.Equal(2, fake.Received);
+    }
+}

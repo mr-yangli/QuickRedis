@@ -290,6 +290,14 @@ internal sealed class SentinelRouter : ITopologyRouter
                     await oldPrimary.DisposeAsync();
                 }
 
+                // 副本池按端点复用：此前每轮刷新都 new 一个新池，而下面的释放只针对"端点已消失"的旧池，
+                // 于是端点没变的旧池（连接 + 清扫定时器）被直接丢弃泄漏。
+                IReadOnlyList<RedisConnectionPool> previousReplicas;
+                lock (_stateLock)
+                {
+                    previousReplicas = _replicas;
+                }
+
                 var pools = new List<RedisConnectionPool>();
                 RedisResult slaves = await connection.SendResultAsync(
                     RespWriter.Encode("SENTINEL", "slaves", _masterName),
@@ -308,7 +316,13 @@ internal sealed class SentinelRouter : ITopologyRouter
                         continue;
                     }
 
-                    pools.Add(new RedisConnectionPool(_template with { Host = ip, Port = slavePort }));
+                    RedisEndPoint replicaEndPoint = _template with { Host = ip, Port = slavePort };
+                    RedisConnectionPool? reused = previousReplicas.FirstOrDefault(p => p.EndPoint == replicaEndPoint);
+                    RedisConnectionPool candidate = reused ?? new RedisConnectionPool(replicaEndPoint);
+                    if (!pools.Contains(candidate))
+                    {
+                        pools.Add(candidate);
+                    }
                 }
 
                 IReadOnlyList<RedisConnectionPool> oldReplicas;
@@ -319,9 +333,10 @@ internal sealed class SentinelRouter : ITopologyRouter
                     _lastRefresh = DateTimeOffset.UtcNow;
                 }
 
+                // 按引用判定"本轮没再被用到"才释放，避免把并发刷新刚复用的池关掉。
                 foreach (RedisConnectionPool old in oldReplicas)
                 {
-                    if (!pools.Any(p => p.EndPoint == old.EndPoint))
+                    if (!pools.Contains(old))
                     {
                         await old.DisposeAsync();
                     }

@@ -29,16 +29,77 @@ public sealed record RedisEndPoint(
     int MaxPoolSize = 32,
     int IdleSeconds = 300)
 {
-    public string HostAndPort => $"{Host}:{Port}";
+    /// <summary>
+    /// 取值校验：连接串解析与 <see cref="QuickRedisClient.Create"/> 两个真实入口都会调用，
+    /// 避免非法值拖到建连或 SemaphoreSlim 构造时才炸出看不懂的异常。
+    /// 记录类的 `with` 复制不经过构造函数，所以只能显式调用而不能放进构造函数体。
+    /// </summary>
+    internal void Validate(string? source = null)
+    {
+        string at = source is null ? string.Empty : $"（{source}）";
+        if (string.IsNullOrWhiteSpace(Host))
+        {
+            throw new ArgumentException($"主机名不能为空{at}", nameof(Host));
+        }
+
+        if (Host.Contains('=', StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                $"主机段 \"{Host}\" 含 '='，看起来是漏写主机名的配置项：连接串形如 host:port,password=...,defaultDatabase=0{at}",
+                nameof(Host));
+        }
+
+        if (Host.Contains(' ', StringComparison.Ordinal) || Host.Contains(',', StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"主机名 \"{Host}\" 含空格或逗号，不合法{at}", nameof(Host));
+        }
+
+        if (Port is < 1 or > 65535)
+        {
+            throw new ArgumentOutOfRangeException(nameof(Port), Port, $"端口需在 1-65535{at}");
+        }
+
+        if (Database < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(Database), Database, $"数据库序号不能为负（集群模式必须为 0）{at}");
+        }
+
+        if (MinPoolSize < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(MinPoolSize), MinPoolSize, $"minPoolSize 至少为 1{at}");
+        }
+
+        if (MaxPoolSize < MinPoolSize)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MaxPoolSize), MaxPoolSize, $"maxPoolSize 不能小于 minPoolSize（当前 minPoolSize={MinPoolSize}）{at}");
+        }
+
+        if (ConnectTimeoutMs < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(ConnectTimeoutMs), ConnectTimeoutMs, $"connectTimeout 不能为负（0 表示不限）{at}");
+        }
+
+        if (ReceiveTimeoutMs < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(ReceiveTimeoutMs), ReceiveTimeoutMs, $"receiveTimeout 不能为负（0 表示不限）{at}");
+        }
+
+        if (IdleSeconds < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(IdleSeconds), IdleSeconds, $"idleSeconds 不能为负（0 表示关闭逐出）{at}");
+        }
+    }
+
+    /// <summary>IPv6 主机自动加方括号，保证 HostAndPort 可直接对比与回连。</summary>
+    public string HostAndPort => Host.Contains(':') ? $"[{Host}]:{Port}" : $"{Host}:{Port}";
 
     public static RedisEndPoint Parse(string connectionString)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
 
         string[] segments = connectionString.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        string[] hostPort = segments[0].Split(':', 2);
-        string host = hostPort[0];
-        int port = hostPort.Length == 2 ? int.Parse(hostPort[1], CultureInfo.InvariantCulture) : 6379;
+        (string host, int port) = ParseHostPort(segments[0]);
 
         string? password = null, user = null;
         int database = 0, connectTimeout = 5000, receiveTimeout = 5000, minPool = 1, maxPool = 32, idleSeconds = 300;
@@ -49,7 +110,7 @@ public sealed record RedisEndPoint(
             int eq = segment.IndexOf('=');
             if (eq <= 0)
             {
-                continue;
+                throw new FormatException($"连接串片段 \"{segment}\" 不是 key=value 形式");
             }
 
             string key = segment[..eq].Trim();
@@ -64,32 +125,77 @@ public sealed record RedisEndPoint(
                     break;
                 case "defaultdatabase":
                 case "database":
-                    database = int.Parse(value, CultureInfo.InvariantCulture);
+                    database = ParseInt(key, value);
                     break;
                 case "connecttimeout":
-                    connectTimeout = int.Parse(value, CultureInfo.InvariantCulture);
+                    connectTimeout = ParseInt(key, value);
                     break;
                 case "receivetimeout":
                 case "synctimeout":
-                    receiveTimeout = int.Parse(value, CultureInfo.InvariantCulture);
+                    receiveTimeout = ParseInt(key, value);
                     break;
                 case "minpoolsize":
-                    minPool = int.Parse(value, CultureInfo.InvariantCulture);
+                    minPool = ParseInt(key, value);
                     break;
                 case "maxpoolsize":
-                    maxPool = int.Parse(value, CultureInfo.InvariantCulture);
+                    maxPool = ParseInt(key, value);
                     break;
                 case "idleseconds":
                 case "idle":
-                    idleSeconds = int.Parse(value, CultureInfo.InvariantCulture);
+                    idleSeconds = ParseInt(key, value);
                     break;
                 case "ssl":
-                    ssl = bool.Parse(value);
+                    if (!bool.TryParse(value, out ssl))
+                    {
+                        throw new FormatException($"ssl 只接受 true/false，实际为 \"{value}\"");
+                    }
+
                     break;
+                default:
+                    // 静默跳过会让 recivetimeout=3000 这类拼写错误无声失效
+                    throw new FormatException($"未知的连接串选项 \"{key}\"");
             }
         }
 
-        return new RedisEndPoint(host, port, password, database, user, ssl, connectTimeout, receiveTimeout, minPool, maxPool, idleSeconds);
+        RedisEndPoint endpoint = new(host, port, password, database, user, ssl, connectTimeout, receiveTimeout, minPool, maxPool, idleSeconds);
+        // 只标注来源、不回显整串：连接串里可能带口令
+        endpoint.Validate("来自连接串");
+        return endpoint;
+    }
+
+    private static int ParseInt(string key, string value) =>
+        int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
+            ? parsed
+            : throw new FormatException($"{key} 需要整数，实际为 \"{value}\"");
+
+    /// <summary>支持 <c>host</c>、<c>host:port</c>、<c>[::1]:port</c>；缺省端口 6379。</summary>
+    private static (string Host, int Port) ParseHostPort(string segment)
+    {
+        if (segment.StartsWith('['))
+        {
+            int close = segment.IndexOf(']');
+            if (close < 0)
+            {
+                throw new FormatException($"IPv6 主机需要方括号，实际为 \"{segment}\"");
+            }
+
+            string host = segment[1..close];
+            if (close == segment.Length - 1)
+            {
+                return (host, 6379);
+            }
+
+            if (segment[close + 1] != ':')
+            {
+                throw new FormatException($"方括号后应接 \":端口\"，实际为 \"{segment}\"");
+            }
+
+            return (host, ParseInt("端口", segment[(close + 2)..]));
+        }
+
+        string[] hostPort = segment.Split(':', 2);
+        int port = hostPort.Length == 2 ? ParseInt("端口", hostPort[1]) : 6379;
+        return (hostPort[0].Trim(), port);
     }
 }
 
@@ -119,6 +225,14 @@ public sealed class RedisOptions
     /// （如 <c>Deserialize = (bytes, type) => JsonSerializer.Deserialize(bytes.Span, type, options)</c>）。
     /// </summary>
     public RedisDeserializeDelegate Deserialize { get; set; } = DefaultRedisSerializer.Deserialize;
+
+    /// <summary>
+    /// 连接断开（响应丢失）时是否重发**写**命令。默认 <c>true</c>：韧性优先，代价是写变成"至少一次"——
+    /// 命令可能已在服务器生效而响应没读到，重发会二次生效（<c>INCR</c>/<c>LPUSH</c>/整批管道尤其明显）。
+    /// 设为 <c>false</c> 时写命令不再自动重发，改为抛 <see cref="RedisException"/> 由调用方决定是否重试；
+    /// 读命令始终重试（重发无副作用）。
+    /// </summary>
+    public bool RetryWritesOnDisconnect { get; set; } = true;
 
     public static RedisOptions Standalone(string connectionString) =>
         new() { Primary = RedisEndPoint.Parse(connectionString), Topology = RedisTopology.Standalone };

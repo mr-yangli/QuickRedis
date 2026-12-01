@@ -774,8 +774,12 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
-    public long ZRank(string key, string member, CancellationToken cancellationToken = default) =>
-        ExecuteResultSync(["ZRANK", key, member], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+    /// <summary>ZRANK：成员排名（0 起）；成员不存在返回 null。</summary>
+    public long? ZRank(string key, string member, CancellationToken cancellationToken = default)
+    {
+        RedisValue result = ExecuteResultSync(["ZRANK", key, member], key, cancellationToken: cancellationToken).AsValue();
+        return result.IsNull ? null : result.ToInt64();
+    }
 
     public long? ZRevRank(string key, string member, CancellationToken cancellationToken = default)
     {

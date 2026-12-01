@@ -359,7 +359,8 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
 
     ValueTask<RedisValue[]> ZRevRangeByScoreAsync(string key, string max, string min, bool withScores = false, long? offset = null, long? count = null, CancellationToken cancellationToken = default);
 
-    ValueTask<long> ZRankAsync(string key, string member, CancellationToken cancellationToken = default);
+    /// <summary>ZRANK：成员排名（0 起）；成员不存在返回 null。</summary>
+    ValueTask<long?> ZRankAsync(string key, string member, CancellationToken cancellationToken = default);
 
     ValueTask<long?> ZRevRankAsync(string key, string member, CancellationToken cancellationToken = default);
 

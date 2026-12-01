@@ -52,6 +52,48 @@ public class CoreTests
     }
 
     [Fact]
+    public void connection_string_rejects_misplaced_options_and_bad_values()
+    {
+        // 此前 "password=secret" 会被当成主机名连出去，越界值也照收
+        ArgumentException hostIsAnOption = Assert.Throws<ArgumentException>(() => RedisEndPoint.Parse("password=secret"));
+        Assert.Contains("主机段", hostIsAnOption.Message, StringComparison.Ordinal);
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => RedisEndPoint.Parse("127.0.0.1:99999"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => RedisEndPoint.Parse("127.0.0.1:0"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => RedisEndPoint.Parse("127.0.0.1,defaultDatabase=-1"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => RedisEndPoint.Parse("127.0.0.1:6379,maxPoolSize=0"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => RedisEndPoint.Parse("127.0.0.1:6379,minPoolSize=8,maxPoolSize=4"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => RedisEndPoint.Parse("127.0.0.1:6379,idleseconds=-5"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => RedisEndPoint.Parse("127.0.0.1:6379,connectTimeout=-1"));
+
+        // 裸 FormatException/OverflowException 换成指名道姓的错误
+        FormatException notAnInt = Assert.Throws<FormatException>(() => RedisEndPoint.Parse("127.0.0.1:6379,maxPoolSize=lots"));
+        Assert.Contains("maxPoolSize", notAnInt.Message, StringComparison.Ordinal);
+        Assert.Throws<FormatException>(() => RedisEndPoint.Parse("127.0.0.1:6379,ssl=maybe"));
+        Assert.Throws<FormatException>(() => RedisEndPoint.Parse("127.0.0.1:notaport"));
+        Assert.Throws<FormatException>(() => RedisEndPoint.Parse("127.0.0.1:6379,recivetimeout=3000"));
+        Assert.Throws<FormatException>(() => RedisEndPoint.Parse("127.0.0.1:6379,nonsense"));
+    }
+
+    [Fact]
+    public void connection_string_accepts_ipv6_and_normalises_host_and_port()
+    {
+        RedisEndPoint bracketed = RedisEndPoint.Parse("[::1]:6380");
+        Assert.Equal("::1", bracketed.Host);
+        Assert.Equal(6380, bracketed.Port);
+        Assert.Equal("[::1]:6380", bracketed.HostAndPort);
+
+        RedisEndPoint defaultPort = RedisEndPoint.Parse("[::1]");
+        Assert.Equal("::1", defaultPort.Host);
+        Assert.Equal(6379, defaultPort.Port);
+
+        Assert.Throws<FormatException>(() => RedisEndPoint.Parse("[::1"));
+        Assert.Throws<FormatException>(() => RedisEndPoint.Parse("[::1]6379"));
+
+        Assert.Equal("127.0.0.1:6379", new RedisEndPoint("127.0.0.1").HostAndPort);
+    }
+
+    [Fact]
     public void resp_command_encoding_is_valid()
     {
         byte[] encoded = RespWriter.Encode("SET", "key", "value");

@@ -73,4 +73,33 @@ public class SentinelTests
         };
         Assert.Throws<ArgumentException>(() => QuickRedisClient.Create(noSentinels));
     }
+
+    /// <summary>
+    /// 回归：哨兵每 10s 刷新一次，此前每轮都为副本 new 一个新池、又只释放"端点变了"的旧池，
+    /// 于是端点没变的池（连接 + 清扫定时器）整批泄漏。现在按端点复用，刷新必须返回同一批池对象。
+    /// </summary>
+    [Fact]
+    public async Task sentinel_refresh_reuses_pools_instead_of_leaking_them()
+    {
+        await RedisSentinelServer.SkipUnlessAvailableAsync();
+        await using var client = CreateSentinelClient();
+        Assert.True(await client.PingAsync());
+
+        var router = (SentinelRouter)client.RouterForDiagnostics;
+        RedisConnectionPool? primaryBefore = router.PrimaryPool;
+        RedisConnectionPool[] replicasBefore = [.. router.ReplicaPools];
+        Assert.NotNull(primaryBefore);
+        Assert.True(replicasBefore.Length >= 1, $"应发现至少一个副本，实际 {replicasBefore.Length}");
+
+        for (int round = 0; round < 3; round++)
+        {
+            await router.RefreshAsync();
+        }
+
+        Assert.Equal(
+            replicasBefore.Length,
+            router.ReplicaPools.Count); // 池数量不随刷新增长 = 没有留下无人引用的旧池
+        Assert.Contains(router.ReplicaPools, pool => ReferenceEquals(pool, replicasBefore[0]));
+        Assert.True(ReferenceEquals(router.PrimaryPool, primaryBefore));
+    }
 }
