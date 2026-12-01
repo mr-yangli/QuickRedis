@@ -1,6 +1,6 @@
 # QuickRedis
 
-高性能、AOT 友好的 Redis 连接客户端：单机 / 哨兵 / 集群 / 主从四种拓扑一套 API，零反射、span 编解码、完整命令集。
+高性能、AOT 友好的 Redis 连接客户端：单机 / 哨兵 / 集群 / 主从四种拓扑一套 API，零反射、span 编解码、命令面覆盖到 Stream 消费者组运维、Geo 查询族、FUNCTION/FCALL 与管理命令，未封装的还能原始直通。
 
 MIT 协议。
 
@@ -41,24 +41,31 @@ var masterReplica= QuickRedisClient.MasterReplica("master:6379", "replica1:6379"
 
 - **四种拓扑**：单机、哨兵（自动发现主/从、故障切换刷新）、集群（CRC16 槽位、MOVED/ASK 重定向）、主从（写主读从、轮询）。
 - **AOT / trimming 干净**：RESP 编解码基于 `IBufferWriter<byte>` / `Span<byte>` / `Utf8Formatter`，无反射、无动态代码；库工程开启 `IsAotCompatible` 与 trim/single-file/AOT 分析器，Native AOT 冒烟真发布真运行。
-- **完整命令**：String / Hash / List / Set / SortedSet / Key / Script / Bitmap / HyperLogLog / Geo / Stream / Server / PubSub（频道+模式）/ Transaction（WATCH）/ Pipeline / SCAN 家族。
+- **命令面**：String / Hash / List / Set / SortedSet（含 ZADD 修饰符、ZDIFF/ZUNION/ZINTER、字典序、阻塞弹出、ZMPOP）/ Stream（含 XPENDING/XCLAIM/XAUTOCLAIM/XINFO 与消费者组运维）/ Key（含过期条件、OBJECT、COPY 跨库）/ Script（含 FUNCTION/FCALL 与 EVALSHA 自动重载）/ Bitmap（含 BITFIELD）/ HyperLogLog / Geo（含 GEOSEARCH 全形状）/ Server / 管理面（SLOWLOG / ACL / CLIENT / COMMAND / LATENCY）/ PubSub（频道+模式，分片发布侧）/ Transaction（WATCH）/ Pipeline / SCAN 家族 + 集群扇出键空间遍历；未封装的命令走 `Execute` / `ExecuteInputs` 原始直通（异步同步都有）。
 - **分布式锁**：`Acquire` / `AcquireAsync` 返回 `QuickRedisLock`，内置 2ms 起步带抖动指数退避（上限 50ms）、属主校验释放、看门狗续期、`HandleLostToken` 与 `IsLost`。
 - **二进制友好**：`RedisValueInput` 联合类型（string / byte[] / Memory / Span 隐式转换），二进制值无需中间字符串。
-- **可配置序列化**：核心零反射、默认只处理基本类型；复杂对象用 `RedisOptions.Serialize` / `Deserialize` 字节级委托接入任意序列化库，配 `GetAsync<T>` / `SetAsync<T>` / `HGetAsync<T>` / `HSetAsync<T>`（同步面同名）即可泛型存取，不把序列化依赖塞进核心。
+- **可配置序列化**：核心零反射、零依赖；默认序列化器覆盖基本类型 + 枚举（按底层整数）+ `Nullable<T>`，空载荷一律视作缺失。复杂对象用 `RedisOptions.Serialize` / `Deserialize` 字节级委托接入任意序列化库，泛型便利方法同步异步成对共 32 个（`Get/Set/HGet/HSet/SetNx/SetEx/GetSet/GetDel/MGet/MSet/MSetNx/GetOrSet` + Hash 侧 `HSetNx/HMGet/HGetAll/HMSet` 等），不把序列化依赖塞进核心。
 - **多路复用连接**：普通命令共享连接——空闲时调用方直写（单发零额外调度），并发时写循环合并成一次 write、单读循环按序分发；在途命令用 `IValueTaskSource` 承载完成（零 Task 分配）。事务/订阅/阻塞命令走独占连接；失败连接直接丢弃，TLS（`ssl=true`）与连接超时生效。
 - **接口抽象**：`IRedisClient` 覆盖全部命令面，依赖注入与测试替身直接依赖接口（`AddSingleton<IRedisClient>(sp => QuickRedisClient.Standalone(cs))`）。
 - **异步优先**：全链路 `ValueTask` + `CancellationToken`，同步场景可直接使用同一 API。
-- **同步安全入口**：`Acquire`、`Dispose`、`HGetAll`、`HSet` 在单机/主从（缓存就绪）走独占连接真同步 I/O，零 `Task.Run`；哨兵/集群需要发现或重定向时安全回退异步路径，不会阻塞当前多路复用读循环造成自等待。
+- **同步命令面**：`redis.Sync` 上每个命令都是真同步 I/O（独占连接直接读写 socket，零 `Task.Run`/状态机），覆盖异步面的全部命令含分布式锁 `Acquire`；哨兵/集群需要发现或重定向时安全回退异步路径，不会阻塞当前多路复用读循环造成自等待。阻塞命令（`BLPop`/`BZPopMin`/`XRead BLOCK`/`BLMove` 等）在等待期间不受 `ReceiveTimeout` 干扰，长阻塞合法。
 
 ## 常用场景
 
 ```csharp
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
+
+[JsonSerializable(typeof(User))]
+internal sealed partial class UserJson : JsonSerializerContext { }
 
 // 对象序列化：一行配置委托，调用侧全泛型（核心零反射、零依赖）
+// 走 JsonTypeInfo 重载而非 (object, Type) 反射重载 —— 后者在 Native AOT / 裁剪下会失效（IL2026/IL3050）
+var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web) { TypeInfoResolver = UserJson.Default };
 var options = RedisOptions.Standalone("127.0.0.1:6379");
-options.Serialize = (value, type) => JsonSerializer.SerializeToUtf8Bytes(value, type, jsonOptions);
-options.Deserialize = (bytes, type) => JsonSerializer.Deserialize(bytes.Span, type, jsonOptions)!;
+options.Serialize = (value, type) => JsonSerializer.SerializeToUtf8Bytes(value, jsonOptions.GetTypeInfo(type));
+options.Deserialize = (bytes, type) => JsonSerializer.Deserialize(bytes.Span, jsonOptions.GetTypeInfo(type))!;
 await using var redis = QuickRedisClient.Create(options);
 await redis.SetAsync("user:1", new User(1, "alice"));
 User? user = await redis.GetAsync<User>("user:1");
@@ -105,12 +112,16 @@ for (int i = 0; i < keys.Length; i += 100)
 ```bash
 dotnet build QuickRedis.slnx -c Release
 
-# 测试（直接运行测试 exe；152 例：140 通过 / 12 跳过，默认本机 127.0.0.1:6379 db12）
+# 测试（双 TFM；本机 314 例：250 通过 / 64 跳过版本门控，默认本机 127.0.0.1:6379 db12）
 ./tests/QuickRedis.Tests/bin/Release/net11.0/QuickRedis.Tests.exe
 
 # 指向其它服务器（高版本命令按服务器版本自动跳过，低版本不会误报）
+# 192.168.0.228 的 Redis 7.4.9 跑满 157 个用例、0 跳过
 QUICKREDIS_TEST_CONNECTION="192.168.0.228:6379,defaultDatabase=12" \
   ./tests/QuickRedis.Tests/bin/Release/net11.0/QuickRedis.Tests.exe
+
+# 集群册（一键起本机三主集群 7001-7003、组建槽位并只跑 ClusterTests；-Stop 关闭节点）
+./scripts/run-cluster-tests.ps1
 
 # 基准（需 Redis，默认 127.0.0.1:6379 db12；QuickRedis/FreeRedis 用 QUICKREDIS_BENCH_CONNECTION，SharpRedis 用 SHARPREDIS_BENCH_CONNECTION）
 dotnet run -c Release -f net11.0 --project benchmarks/QuickRedis.Benchmarks -- --filter "*"
@@ -119,7 +130,7 @@ dotnet run -c Release -f net11.0 --project benchmarks/QuickRedis.Benchmarks -- -
 ./scripts/run-aot-smoke.ps1
 ```
 
-测试覆盖核心编解码、并发正确性、全命令族、多路复用、事务/订阅与业务场景（分布式锁、CAS、批量插入、大 value）；基准内置 QuickRedis / SharpRedis 1.0.1 / FreeRedis 1.5.5 / StackExchange.Redis 3.4.35 / NewLife.Redis 7.0.2026.1024 五方对比、PING canary 与 EVAL 预编码 A/B（NewLife 显式管道读需 `FullPipeline=true`），数据以本机实测为准（见使用文档"性能实测"），未实测的性能结论不写入文档。
+测试覆盖核心编解码、并发正确性、全命令族、多路复用、事务/订阅、释放与逐出、序列化、集群路由与扇出，以及业务场景（分布式锁、CAS、批量插入、大 value）；分十二册，详见使用文档"测试覆盖"与"已知限制"。基准内置 QuickRedis / SharpRedis 1.0.1 / FreeRedis 1.5.5 / StackExchange.Redis 3.4.35 / NewLife.Redis 7.0.2026.1024 五方对比、PING canary 与 EVAL 预编码 A/B（NewLife 显式管道读需 `FullPipeline=true`），数据以本机实测为准（见使用文档"性能实测"），未实测的性能结论不写入文档。
 
 ## 文档
 

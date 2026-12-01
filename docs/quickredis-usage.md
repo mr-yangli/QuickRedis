@@ -33,25 +33,28 @@ host:port,password=...,user=...,defaultDatabase=12,minPoolSize=1,maxPoolSize=32,
 
 | 类别 | API |
 |---|---|
-| String | Get / Set / SetNx / SetEx / MGet / MSet / MSetNx / Incr / IncrBy / IncrByFloat / Decr / DecrBy / Append / StrLen / GetSet / GetDel / GetEx / GetRange / SetRange |
+| String | Get / Set / SetNx / SetEx / MGet / MSet / MSetNx / Incr / IncrBy / IncrByFloat / Decr / DecrBy / Append / StrLen / GetSet / GetDel / GetEx（含 EXAT/PXAT）/ GetRange / SetRange / SetGet / `SetOptions`（XX/EXAT/PXAT/KEEPTTL） |
 | Hash | HGet / HSet / HSetNx / HMSet / HMGet / HGetAll / HDel / HExists / HLen / HKeys / HVals / HIncrBy / HIncrByFloat / HStrLen / HRandField / HScan |
-| List | LPush / RPush / LPushX / RPushX / LPop / RPop / BLPop / BRPop / LLen / LRange / LIndex / LRem / LSet / LTrim / LInsert / LMove / RPopLPush / LPos |
-| Set | SAdd / SRem / SMembers / SIsMember / SMIsMember / SCard / SPop / SRandMember / SMove / SUnion / SInter / SDiff / SUnionStore / SInterStore / SDiffStore / SInterCard / SScan |
-| SortedSet | ZAdd / ZRem / ZScore / ZMScore / ZCard / ZCount / ZRange / ZRevRange / ZRangeByScore / ZRevRangeByScore / ZRank / ZRevRank / ZIncrBy / ZPopMin / ZPopMax / ZRandMember / ZRemRangeByScore / ZRemRangeByRank / ZUnionStore / ZInterStore / ZScan |
-| Key | Del / Unlink / Exists / ExistsMany / Expire / ExpireAt / ExpireTime / PExpireTime / Persist / Ttl / Type / Rename / RenameNx / Touch / Copy / Keys / Scan / RandomKey / Dump / Restore |
-| Script | Eval / EvalSha / ScriptLoad / ScriptExists / ScriptFlush |
-| Server | Ping / Info / DbSize / FlushDb / Time / ConfigGet / ConfigSet / ClientSetName / ClientGetName / ClusterInfo / ClusterNodes |
-| Bitmap | SetBit / GetBit / BitCount（含区间）/ BitPos / BitOp |
+| List | LPush / RPush / LPushX / RPushX / LPop / RPop（含 count）/ BLPop / BRPop / BLMove / LMPop / BLMPop / LLen / LRange / LIndex / LRem / LSet / LTrim / LInsert / LMove / RPopLPush / LPos / LPosCount |
+| Set | SAdd / SRem / SMembers / SIsMember / SMIsMember / SCard / SPop（含 count）/ SRandMember / SMove / SUnion / SInter / SDiff / SUnionStore / SInterStore / SDiffStore / SInterCard / SScan |
+| SortedSet | ZAdd（`ZAddFlags`：NX/XX/GT/LT/CH）/ ZAddIncr / ZRem / ZScore / ZMScore / ZCard / ZCount / ZRange / ZRevRange / ZRangeByScore / ZRevRangeByScore / ZRangeStore / ZRank / ZRevRank / ZIncrBy / ZPopMin / ZPopMax / BZPopMin / BZPopMax / ZMPop / BZMPOP / ZRandMember / ZRemRangeByScore / ZRemRangeByRank / ZRemRangeByLex / ZRangeByLex / ZRevRangeByLex / ZLexCount / ZDiff / ZUnion / ZInter / ZDiffStore / ZUnionStore / ZInterStore / ZScan |
+| Key | Del / Unlink / Exists / ExistsMany / Expire / ExpireAt / PExpire / PExpireAt（均支持 `ExpireCondition` NX/XX/GT/LT）/ ExpireTime / PExpireTime / Persist / Ttl / PTtl / Type / Rename / RenameNx / Touch / Copy（含 DB）/ Keys / Scan / ScanKeys（集群扇出）/ RandomKey / Dump / Restore / Object Encoding/IdleTime/RefCount/Freq / Wait / FlushDb / FlushAll / SwapDb |
+| Script | Eval（含预编码字节重载）/ EvalSha（带脚本原文时在 NOSCRIPT 自动重载）/ Eval 的 FUNCTION 版 Fcall / FcallRo / Function Load/Delete/List/Dump/Restore/Flush/Stats / ScriptLoad / ScriptExists / ScriptFlush / ScriptKill |
+| Sort / LCS | Sort / SortStore / SortRo / Lcs / LcsIdx |
+| Server | Ping / Info / DbSize / Time / ConfigGet / ConfigSet / Client SetName/GetName/List/Id/Info/GetRedir/Unblock / Command Count/Info / SlowLog Get/Len/Reset / Acl WhoAmI/List/GetUser/Cat / Latency Latest/History/Reset / Memory Usage/Doctor/Stats |
+| Cluster | ClusterInfo / ClusterNodes / Cluster Slots/Shards/KeySlot/CountKeysInSlot/GetKeysInSlot/Replicas/MyId（后两个按槽路由到持有节点） |
+| Bitmap | SetBit / GetBit / BitCount（含区间与 BIT\|BYTE）/ BitPos（含区间与 BIT\|BYTE）/ BitOp / BitField / BitFieldRo |
 | HyperLogLog | PfAdd / PfCount / PfMerge |
-| Geo | GeoAdd / GeoDistance / GeoPos / GeoHash |
-| Stream | XAdd / XLen / XRange / XRevRange / XRead / XReadGroup / XGroupCreate / XAck / XDel / XTrim |
-| PubSub | Publish / Subscribe（频道 + 模式）/ PubSubChannels / PubSubNumSub |
+| Geo | GeoAdd（含 NX/XX/CH）/ GeoDistance / GeoPos / GeoHash / GeoSearch（FROMLONLAT、FROMMEMBER、BYRADIUS、BYBOX）/ GeoSearchFromMember / GeoSearchByBox / GeoSearchStore / GeoRadius / GeoRadiusByMember / GeoRadiusStore |
+| Stream | XAdd（含 MAXLEN/MINID 裁剪与 NOMKSTREAM）/ XLen / XRange / XRevRange / XRead / XReadGroup / XGroup Create/SetId/CreateConsumer/DelConsumer/Destroy / XAck / XDel / XTrim / XPending（摘要与明细）/ XClaim / XAutoClaim / XInfo Stream/Groups/Consumers / XSetId |
+| PubSub | Publish / Subscribe（频道 + 模式）/ PubSubChannels / PubSubNumSub / PubSubNumPat / SPublish / PubSubShardChannels / PubSubShardNumSub（分片订阅 SSUBSCRIBE 需按槽常驻连接，尚未提供） |
 | Transaction | BeginTransaction（可选 WATCH）/ Queue / Exec / Discard |
 | Pipeline | `PipelineAsync(IReadOnlyList<string[]>)` |
+| 原始直通 | `Execute` / `ExecuteInputs`（异步与同步都有，未封装的命令不必等版本） |
 
-版本提示：GETDEL / GETEX / LMOVE / SMISMEMBER / ZMSCORE / ZRANDMEMBER / HRANDFIELD / COPY / SET KEEPTTL 需 Redis 6.2+（LPOS 6.0.6+、KEEPTTL 6.0+）；EXPIRETIME / PEXPIRETIME / SINTERCARD 需 7.0+；阻塞命令的小数超时需 6.0+。低版本服务端会返回 `ERR unknown command`，以 `RedisServerException` 抛出。
+版本提示：GETDEL / GETEX / LMOVE / LPOS / SMISMEMBER / ZMSCORE / ZRANDMEMBER / HRANDFIELD / COPY / SET KEEPTTL / ZADD GT、LT / ZDIFF、ZUNION、ZINTER、ZDIFFSTORE / ZRANGESTORE / BLMOVE / XPENDING IDLE / XAUTOCLAIM / XADD NOMKSTREAM、MINID / GEOSEARCH、GEOSEARCHSTORE / BITFIELD_RO / SET…GET 需 Redis **6.2+**；LPOS 6.0.6+、KEEPTTL 6.0+；SINTERCARD / EXPIRETIME / PEXPIRETIME / SORT_RO / LCS / LMPOP、ZMPOP、BLMPOP / BZMPOP / CLUSTER SHARDS / BITCOUNT、BITPOS 的 BIT\|BYTE 单位 / `TYPE` 过滤 需 **7.0+**；FUNCTION / FCALL / SPUBLISH / SSUBSCRIBE 需 **7.0+**；ACL 6.0+、GEOSEARCH 之外多数 Geo 3.2+。低版本服务端返回 `ERR unknown command` 或 `ERR syntax error`，以 `RedisServerException` 抛出——测试册按服务器版本动态跳过，不在低版本上误报。
 
-值语义提示：`Ttl` 返回毫秒（PTTL），-1 永不过期、-2 不存在；`ExpireTime` / `PExpireTime` 返回过期 Unix 时间戳，语义同上；`XAdd` 返回条目 ID 字符串（如 `1638126030001-0`）。
+值语义提示：`Ttl` 返回**秒**（TTL），`PTtl` 返回毫秒（PTTL），两者 -1 表示无过期、-2 表示键不存在；`ExpireTime` / `PExpireTime` 返回过期 Unix 时间戳，语义同上；`XAdd` 返回条目 ID 字符串（如 `1638126030001-0`）；`Sort` 返回元素数组，写入目标键请用 `SortStore`（返回元素数）。
 
 ## 值与二进制
 
@@ -67,15 +70,25 @@ byte[]? back = (await redis.GetAsync("bin")).ToArray();
 
 ## 对象序列化（可选配置）
 
-核心保持字节为本、零反射、零依赖：默认只处理 `string` / `byte[]` / 数值 / `bool` / `Guid` / 时间等基本类型。复杂对象由调用方在 `RedisOptions` 上配置一对字节级委托（FreeRedis 风格），再用泛型便利方法读写：
+核心保持字节为本、零反射、零依赖：默认只处理 `string` / `byte[]` / 数值 / `bool` / `Guid` / 时间 / **枚举** / **`Nullable<T>`** 这些无反射可得的类型。枚举按其**底层整数**编解码（`[Flags]` 组合、`long` 底层、负值都覆盖）——用整数而不是名字，是为了不让枚举重排把已存数据变成无效值；需要按名存储请自配委托。复杂对象由调用方在 `RedisOptions` 上配置一对字节级委托（FreeRedis 风格），再用泛型便利方法读写：
 
 ```csharp
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
-var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+[JsonSerializable(typeof(User))]
+internal sealed partial class UserJson : JsonSerializerContext { }
+
+var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web)
+{
+    TypeInfoResolver = UserJson.Default,
+};
+
 var options = RedisOptions.Standalone("127.0.0.1:6379");
-options.Serialize = (value, type) => JsonSerializer.SerializeToUtf8Bytes(value, type, jsonOptions);
-options.Deserialize = (bytes, type) => JsonSerializer.Deserialize(bytes.Span, type, jsonOptions)!;
+// AOT / trimming 安全：走 JsonTypeInfo 重载，不碰反射式 (object, Type) 重载
+options.Serialize = (value, type) => JsonSerializer.SerializeToUtf8Bytes(value, jsonOptions.GetTypeInfo(type));
+options.Deserialize = (bytes, type) => JsonSerializer.Deserialize(bytes.Span, jsonOptions.GetTypeInfo(type))!;
 
 await using var redis = QuickRedisClient.Create(options);
 await redis.SetAsync("user:1", new User(1, "alice"));       // 序列化 + SET
@@ -83,6 +96,10 @@ User? user = await redis.GetAsync<User>("user:1");          // GET + 反序列�
 await redis.HSetAsync("users", "1", new User(2, "bob"));    // 同样支持 HSET/HGET
 User? bob = await redis.HGetAsync<User>("users", "1");
 ```
+
+> **别照抄反射式重载**：`JsonSerializer.SerializeToUtf8Bytes(value, type, options)`（`object, Type` 那个）带 `RequiresUnreferencedCode` / `RequiresDynamicCode`，在 Native AOT 与裁剪发布下会失效（编译器会给 `IL2026` / `IL3050`）。上面这种 `GetTypeInfo(type)` + `JsonTypeInfo` 重载组合无此问题，也已实测通过。核心包本身不引用 `System.Text.Json`，序列化实现的 AOT 代价由调用方承担。
+
+> **空值语义**：Redis 的 `SET` 分不清 nil 与空 bulk（`SET k ""` 存的就是空 bulk），因此默认序列化器把**空载荷一律视作缺失**——`SetAsync<string?>(k, null)` 之后 `GetAsync<string>(k)` 得到 `null` 而不是 `""`；写入的空调和读回也是 `null`。需要严格区分空串与缺失，请用非泛型的字节级 API（`Set`/`Get` + `RedisValue`）或自配委托。
 
 **泛型序列化扩展（同步/异步成对）**：异步面挂在 `IRedisClient`，同步面挂在 `ISyncRedisClient`（即 `redis.Sync`），所有方法都走同一个序列化委托，键不存在返回 `default(T)`。
 
@@ -127,14 +144,22 @@ await sub.PSubscribeAsync(["news.*"]);
 
 `ScanAsync` / `SScanAsync` / `HScanAsync` / `ZScanAsync` 返回 `(long Cursor, RedisValue[] Items)`；游标回到 0 表示遍历结束。HScan/ZScan 的 Items 为 field/value（member/score）交替的扁平数组。生产环境优先用 SCAN 家族代替 KEYS。
 
+**注意 `ScanAsync` 是节点本地命令**：集群下它只打到路由到的那一个节点，看到的是该节点持有的槽，不是全键空间。要遍历整个集群请用 `ScanKeysAsync`（`IAsyncEnumerable<string>`）/ `ScanKeysAllAsync` / 同步 `ScanKeys`——它们按主节点扇出、逐节点推进自己的游标，并支持 `MATCH` / `COUNT` / `TYPE`（`TYPE` 需 7.0+）。同理，`DbSizeAsync`、`InfoAsync`、`KeysAsync`、`ConfigGetAsync`、`RandomKeyAsync` 也都是节点本地语义。
+
 ```csharp
 long cursor = 0;
 do
 {
     (cursor, RedisValue[] keys) = await redis.ScanAsync(cursor, match: "user:*", count: 100);
-    // 处理本批 keys
+    // 处理本批 keys（集群下仅路由到的节点）
 }
 while (cursor != 0);
+
+// 集群全键空间
+await foreach (string key in redis.ScanKeysAsync(match: "user:*", count: 500))
+{
+    // ...
+}
 ```
 
 ## 常用场景
@@ -166,7 +191,6 @@ finally
 ```
 
 同步场景可使用 `redis.Acquire(...)`，返回的 `QuickRedisLock` 同时实现 `IDisposable` 与 `IAsyncDisposable`。`RefreshAsync` / `ReleaseAsync` / `Release` 可手动调用；锁被夺走或看门狗续期失败时，`HandleLostToken` 会取消，`IsLost` 变为 `true`。
-```
 
 ### 事务与 WATCH 乐观锁
 
@@ -239,19 +263,24 @@ BenchmarkDotNet 0.16 InProcess，5 预热 + 10 迭代；数字为单次操作均
 
 ## 测试覆盖
 
-共 152 例测试（xunit.v3，直接运行测试 exe；140 通过 / 12 跳过），分七册 + AOT 冒烟：
+共 157 例测试方法（xunit.v3，双 TFM 跑满 314 例），分十二册 + AOT 冒烟 + 集群一键靶：
 
 | 册 | 内容 |
 |---|---|
-| CoreTests | 连接串解析、RESP 编解码（含长 CJK/二进制）、CRC16 槽位、值转换、参数校验、`IRedisClient` 接口实现 |
+| CoreTests | 连接串解析、RESP 编解码（含长 CJK/二进制）、CRC16 槽位、值转换、参数校验、`IRedisClient` 接口实现、长错误回复不破坏流对齐 |
 | ConcurrencyTests | 并发计数/读写隔离/哈希字段并发/管道保序 |
 | CommandTests | 全命令族真机往返（String/Hash/List/Set/ZSet/Key/Bitmap/HLL/Geo/Stream/Server/PubSub/事务） |
 | MultiplexTests | 单连接并发 FIFO 配对、错误按命令隔离、管道保序与健康 |
 | ScenarioTests | 分布式锁互斥/属主/过期/续期、原子转账、WATCH CAS、5000 字段/2000 成员批量、1MB 大 value、限流 |
 | LockTests | 分布式锁互斥/等待释放/看门狗/丢锁/参数校验、同步锁与看门狗从读循环续体调用不死锁 |
-| IdleEvictionTests | 空闲连接逐出到下限、独占空闲全逐出、`idleseconds=0` 关闭开关 |
+| IdleEvictionTests | 空闲逐出到下限、独占全逐出、`idleseconds=0` 关闭、清扫回调遇到"年轻"连接必须返回（P0 回归） |
+| DisposalTests | `IDisposable`/`IAsyncDisposable` 双契约、两条路径均关闭共享与独占连接、双向幂等、释放后报 `ObjectDisposedException` |
+| SerializationTests | 委托注入、默认基本类型、enum 与 `Nullable<T>`、空载荷语义、泛型便利方法（含 24 个扩展的同步/异步往返） |
+| SyncTests | 同步命令面真同步 I/O 行为与回退路径 |
+| ClusterTests | 跨槽路由（异步+同步）、槽位与服务器 `CLUSTER KEYSLOT` 真值对齐、单种子 MOVED 跟随、空 hashtag 键跨种子可读、hashtag 同槽多键、CROSSSLOT 透传、`CLUSTER INFO/NODES/SLOTS/SHARDS`、扇出遍历覆盖全部主节点、集群只允许 db0 |
+| ScriptingTests / SortedSetTests / StreamTests / ListSetTests / GeoBitFieldTests / KeyAdminTests / AdminTests | 按命令族的补充面与版本门控用例 |
 
-6.2+/7.0 才有的命令按服务器版本动态跳过（本机 5.0.14 跳 6 个，192.168.0.228 的 7.4.9 全跑）。测试目标用 `QUICKREDIS_TEST_CONNECTION` 覆盖，默认 `127.0.0.1:6379,defaultDatabase=12`。
+6.2+/7.0 才有的命令按服务器版本动态跳过，不在低版本上误报：本机 Windows 5.0.14 跑 314 例（250 过 / 64 跳），192.168.0.228 的 Redis 7.4.9 跑满 157 例 0 跳。测试目标用 `QUICKREDIS_TEST_CONNECTION` 覆盖（默认 `127.0.0.1:6379,defaultDatabase=12`），集群靶用 `QUICKREDIS_CLUSTER_NODES` 覆盖，或直接 `./scripts/run-cluster-tests.ps1` 一键起三主集群并跑集群册（`-Stop` 关闭）。注意本机 Redis 服务需要管理员权限启动；非管理员场景可直接跑 `redis-server.exe redis.windows-service.conf --save ""`——Windows 版的伪 fork 在内存紧张时会 BGSAVE 失败，进而让服务器进入 `-MISCONF` 拒写状态。
 
 ## 依赖注入与抽象
 
@@ -284,3 +313,19 @@ builder.Services.AddSingleton<IRedisClient>(sp =>
 - 集群重定向 → 内部 `RedisRedirectException`，客户端自动处理 MOVED/ASK（ASK 的 `ASKING` 与命令同批原子写出），最多重试 4 次后抛 `RedisException`。
 - 连接断开 → 读循环把故障归到所有在途命令，命令侧换连接重试；取消不会破坏多路复用连接（独占连接上的取消仍丢弃连接）。
 - 客户端参数冲突（如 SET 的 KEEPTTL+NX、GETEX 的过期+PERSIST、LIMIT 缺半）→ `ArgumentException`，不发网络请求。
+
+## 已知限制
+
+发版前如实列出，避免踩到时才发现：
+
+- **写命令是"至少一次"，不是恰好一次**。连接在收到响应前断开（`EndOfStreamException`）时，客户端会换连接重发，且当前不区分命令是否幂等——`INCR` / `LPUSH` / 整批管道在丢响应的情况下可能被服务器执行两次。需要严格一次请配合幂等键或分布式锁。
+- **协议为 RESP2**。握手只发 `AUTH` / `SELECT`，不发 `HELLO`；服务器若以 RESP3 推送（`%` `~` `>` `=` `#` `,` 标记）会抛 `InvalidDataException`。因此不支持客户端侧缓存与 `CLIENT TRACKING` 失效推送。
+- **集群下多命令是节点本地语义**：`ScanAsync` / `KeysAsync` / `DbSizeAsync` / `InfoAsync` / `RandomKeyAsync` / `ConfigGetAsync` 只反映路由到的那一个节点。全键空间请用 `ScanKeysAsync`；`CLUSTER COUNTKEYSINSLOT` / `GETKEYSINSLOT` 已按槽路由到持有节点。
+- **集群只支持 db0**：Redis 集群节点直接拒绝 `SELECT`，因此 `Cluster(...)` / `Create(options)` 在拓扑为集群且任一节点 `defaultDatabase != 0` 时入口即抛 `ArgumentException`。
+- **`FUNCTION` / `SCRIPT LOAD` 是节点本地状态**：集群下需自行对每个主节点执行（可用 `ScanKeys` 之外的 `Execute` 逐节点下发），客户端不自动广播。
+- **分片 Pub/Sub 只到发布侧**：`SPublish` / `PUBSUB SHARDCHANNELS|SHARDNUMSUB` 已提供，`SSUBSCRIBE` 需要按槽分布的常驻订阅连接，尚未实现。
+- **哨兵故障切换期间的连接池复用**：每轮刷新会为副本重建连接池，端点未变的旧池不会被复用（存在池与连接泄漏），刷新窗口内的失败也只做静默重试。
+- **同步面在需要拓扑发现/重定向时会回退异步**：哨兵/集群的首次发现与 MOVED/ASK 处理走 `Task.Run` + 异步路径，此时不是纯同步 I/O（这是为了避免阻塞多路复用读循环造成自等待的有意取舍）。
+- **`maxPoolSize` 对共享连接与独占连接分别生效**：一条同步/阻塞/事务/订阅命令会占住一个独占额度，`BLPOP key 0` 这类无限阻塞会长期占用（默认 32，请按并发形状显式设置）。
+- **TLS 与哨兵/集群故障切换演练未在真机验证**：`ssl=true` 走 SslStream 但没有活 TLS 服务端的回归覆盖；故障切换只覆盖到"读不到时换节点重试"，未做真实 promote 演练。
+- **默认序列化器的边界**：复杂对象必须自配 `Serialize` / `Deserialize` 委托（核心零反射、零依赖）；枚举按底层整数编解码；空 bulk 一律视作缺失（Redis 无法区分 nil 与 `""`），需要严格区分请用非泛型字节级 API。
