@@ -1375,6 +1375,261 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToInt64();
     }
 
+    // ---- Stream 补充 ----------------------------------------------------------------------
+
+    /// <summary>XADD 带裁剪与 NOMKSTREAM；流不存在且 noMkStream=true 时返回 nil。</summary>
+    public RedisValue XAdd(string key, IEnumerable<KeyValuePair<string, RedisValueInput>> entries, string? id, StreamTrimOptions? trim, bool noMkStream = false, CancellationToken cancellationToken = default)
+    {
+        var args = new List<RedisValueInput> { "XADD", key };
+        if (noMkStream)
+        {
+            args.Add("NOMKSTREAM");
+        }
+
+        AppendTrimArgsSync(args, trim);
+        args.Add(id ?? "*");
+        int header = args.Count;
+        foreach (KeyValuePair<string, RedisValueInput> entry in entries)
+        {
+            args.Add(entry.Key);
+            args.Add(entry.Value);
+        }
+
+        if (args.Count == header)
+        {
+            throw new ArgumentException("XADD 至少需要一个 field/value 对", nameof(entries));
+        }
+
+        return ExecuteInputsSync(key, true, cancellationToken, [.. args]).AsValue();
+    }
+
+    /// <summary>XTRIM 按 MAXLEN/MINID 裁剪（MINID/LIMIT 需 Redis 6.2+）。</summary>
+    public long XTrim(string key, StreamTrimOptions trim, CancellationToken cancellationToken = default)
+    {
+        var args = new List<RedisValueInput> { "XTRIM", key };
+        AppendTrimArgsSync(args, trim);
+        return ExecuteInputsSync(key, true, cancellationToken, [.. args]).AsValue().ToInt64();
+    }
+
+    /// <summary>XPENDING 摘要。</summary>
+    public StreamPendingSummary XPending(string key, string group, CancellationToken cancellationToken = default)
+    {
+        RedisResult result = ExecuteResultSync(["XPENDING", key, group], key, false, cancellationToken);
+        RedisResult[] parts = result.IsArray ? result.AsArray() : [];
+        if (parts.Length < 4)
+        {
+            return new StreamPendingSummary(0, null, null, []);
+        }
+
+        var consumers = new List<(string Consumer, long Count)>();
+        if (parts[3].IsArray)
+        {
+            foreach (RedisResult pair in parts[3].AsArray())
+            {
+                RedisResult[] kv = pair.AsArray();
+                if (kv.Length >= 2)
+                {
+                    consumers.Add((kv[0].AsValue().ToString(), kv[1].AsValue().ToInt64()));
+                }
+            }
+        }
+
+        return new StreamPendingSummary(
+            parts[0].AsValue().ToInt64(),
+            parts[1].IsArray ? null : parts[1].AsValue().ToNullableString(),
+            parts[2].IsArray ? null : parts[2].AsValue().ToNullableString(),
+            [.. consumers]
+        );
+    }
+
+    /// <summary>XPENDING 明细（IDLE 需 Redis 6.2+）。</summary>
+    public StreamPendingEntry[] XPending(string key, string group, string start, string end, long count, string? consumer = null, long? idleMs = null, CancellationToken cancellationToken = default)
+    {
+        var args = new List<string> { "XPENDING", key, group };
+        if (idleMs.HasValue)
+        {
+            args.Add("IDLE");
+            args.Add(idleMs.Value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        args.Add(start);
+        args.Add(end);
+        args.Add(count.ToString(CultureInfo.InvariantCulture));
+        if (!string.IsNullOrEmpty(consumer))
+        {
+            args.Add(consumer);
+        }
+
+        RedisResult result = ExecuteResultSync([.. args], key, false, cancellationToken);
+        if (!result.IsArray)
+        {
+            return [];
+        }
+
+        var entries = new List<StreamPendingEntry>();
+        foreach (RedisResult item in result.AsArray())
+        {
+            RedisResult[] parts = item.AsArray();
+            if (parts.Length >= 4)
+            {
+                entries.Add(new StreamPendingEntry(
+                    parts[0].AsValue().ToString(),
+                    parts[1].AsValue().ToString(),
+                    parts[2].AsValue().ToInt64(),
+                    parts[3].AsValue().ToInt64()));
+            }
+        }
+
+        return [.. entries];
+    }
+
+    /// <summary>XCLAIM：转交待确认条目；justId=true 时回复元素是 ID 标量。</summary>
+    public RedisResult[] XClaim(string key, string group, string consumer, long minIdleMs, IEnumerable<string> ids, long? idleMs = null, long? timeUnixMs = null, long? retryCount = null, bool force = false, bool justId = false, CancellationToken cancellationToken = default)
+    {
+        string[] idArray = ids.ToArray();
+        if (idArray.Length == 0)
+        {
+            throw new ArgumentException("至少需要一个条目 ID", nameof(ids));
+        }
+
+        List<string> args =
+        [
+            "XCLAIM", key, group, consumer, minIdleMs.ToString(CultureInfo.InvariantCulture), .. idArray,
+        ];
+        if (idleMs.HasValue)
+        {
+            args.Add("IDLE");
+            args.Add(idleMs.Value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        if (timeUnixMs.HasValue)
+        {
+            args.Add("TIME");
+            args.Add(timeUnixMs.Value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        if (retryCount.HasValue)
+        {
+            args.Add("RETRYCOUNT");
+            args.Add(retryCount.Value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        if (force)
+        {
+            args.Add("FORCE");
+        }
+
+        if (justId)
+        {
+            args.Add("JUSTID");
+        }
+
+        RedisResult result = ExecuteResultSync([.. args], key, true, cancellationToken);
+        return result.IsArray ? result.AsArray() : [];
+    }
+
+    /// <summary>XAUTOCLAIM（Redis 6.2+）：返回下一轮游标、条目与已删除 ID（7.0+）。</summary>
+    public (string NextCursor, RedisResult[] Entries, string[] DeletedIds) XAutoClaim(string key, string group, string consumer, long minIdleMs, string start = "0-0", long? count = null, bool justId = false, CancellationToken cancellationToken = default)
+    {
+        var args = new List<string>
+        {
+            "XAUTOCLAIM", key, group, consumer, minIdleMs.ToString(CultureInfo.InvariantCulture), start,
+        };
+        if (count.HasValue)
+        {
+            args.Add("COUNT");
+            args.Add(count.Value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        if (justId)
+        {
+            args.Add("JUSTID");
+        }
+
+        RedisResult result = ExecuteResultSync([.. args], key, true, cancellationToken);
+        RedisResult[] parts = result.IsArray ? result.AsArray() : [];
+        if (parts.Length < 2)
+        {
+            return ("0-0", [], []);
+        }
+
+        string[] deleted = parts.Length >= 3 && parts[2].IsArray
+            ? parts[2].AsArray().Select(x => x.AsValue().ToString()).ToArray()
+            : [];
+        return (parts[0].AsValue().ToString(), parts[1].IsArray ? parts[1].AsArray() : [], deleted);
+    }
+
+    /// <summary>XINFO STREAM。</summary>
+    public RedisResult XInfoStream(string key, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["XINFO", "STREAM", key], key, false, cancellationToken);
+
+    /// <summary>XINFO GROUPS。</summary>
+    public RedisResult[] XInfoGroups(string key, CancellationToken cancellationToken = default)
+    {
+        RedisResult result = ExecuteResultSync(["XINFO", "GROUPS", key], key, false, cancellationToken);
+        return result.IsArray ? result.AsArray() : [];
+    }
+
+    /// <summary>XINFO CONSUMERS。</summary>
+    public RedisResult[] XInfoConsumers(string key, string group, CancellationToken cancellationToken = default)
+    {
+        RedisResult result = ExecuteResultSync(["XINFO", "CONSUMERS", key, group], key, false, cancellationToken);
+        return result.IsArray ? result.AsArray() : [];
+    }
+
+    /// <summary>XGROUP SETID。</summary>
+    public bool XGroupSetId(string key, string group, string id, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["XGROUP", "SETID", key, group, id], key, true, cancellationToken).AsValue().ToBoolean();
+
+    /// <summary>XGROUP CREATECONSUMER。</summary>
+    public bool XGroupCreateConsumer(string key, string group, string consumer, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["XGROUP", "CREATECONSUMER", key, group, consumer], key, true, cancellationToken).AsValue().ToBoolean();
+
+    /// <summary>XGROUP DELCONSUMER：返回该消费者被丢弃的待确认条目数。</summary>
+    public long XGroupDelConsumer(string key, string group, string consumer, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["XGROUP", "DELCONSUMER", key, group, consumer], key, true, cancellationToken).AsValue().ToInt64();
+
+    /// <summary>XGROUP DESTROY。</summary>
+    public long XGroupDestroy(string key, string group, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["XGROUP", "DESTROY", key, group], key, true, cancellationToken).AsValue().ToInt64();
+
+    /// <summary>XSETID：重设流的最后 ID。</summary>
+    public bool XSetId(string key, string lastId, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["XSETID", key, lastId], key, true, cancellationToken).AsValue().ToBoolean();
+
+    private static void AppendTrimArgsSync(List<RedisValueInput> args, StreamTrimOptions? trim)
+    {
+        if (trim is null)
+        {
+            return;
+        }
+
+        bool hasMaxLen = trim.MaxLen.HasValue;
+        bool hasMinId = trim.MinId is not null;
+        if (hasMaxLen == hasMinId)
+        {
+            throw new ArgumentException("MAXLEN 与 MINID 必须二选一", nameof(trim));
+        }
+
+        args.Add(hasMaxLen ? "MAXLEN" : "MINID");
+        if (trim.Approximate)
+        {
+            args.Add("~");
+        }
+
+        args.Add(hasMaxLen ? trim.MaxLen!.Value.ToString(CultureInfo.InvariantCulture) : trim.MinId!);
+        if (trim.Limit.HasValue)
+        {
+            if (!trim.Approximate)
+            {
+                throw new ArgumentException("LIMIT 只在近似裁剪（~）时有效", nameof(trim));
+            }
+
+            args.Add("LIMIT");
+            args.Add(trim.Limit.Value.ToString(CultureInfo.InvariantCulture));
+        }
+    }
+
     // ---- Script ---------------------------------------------------------------------------
 
     public RedisValue Eval(string script, IReadOnlyList<string> keys, IReadOnlyList<string> arguments, CancellationToken cancellationToken = default)

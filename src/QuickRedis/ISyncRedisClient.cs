@@ -376,6 +376,43 @@ public interface ISyncRedisClient : IRedisSerializationProvider
 
     long XTrim(string key, long maxLen, bool approximate = true, CancellationToken cancellationToken = default);
 
+    /// <summary>XADD 带裁剪与 NOMKSTREAM；流不存在且 noMkStream=true 时返回 nil。</summary>
+    RedisValue XAdd(string key, IEnumerable<KeyValuePair<string, RedisValueInput>> entries, string? id, StreamTrimOptions? trim, bool noMkStream = false, CancellationToken cancellationToken = default);
+
+    /// <summary>XTRIM 按 MAXLEN/MINID 裁剪（MINID/LIMIT 需 Redis 6.2+）。</summary>
+    long XTrim(string key, StreamTrimOptions trim, CancellationToken cancellationToken = default);
+
+    /// <summary>XPENDING 摘要。</summary>
+    StreamPendingSummary XPending(string key, string group, CancellationToken cancellationToken = default);
+
+    /// <summary>XPENDING 明细（IDLE 需 Redis 6.2+）。</summary>
+    StreamPendingEntry[] XPending(string key, string group, string start, string end, long count, string? consumer = null, long? idleMs = null, CancellationToken cancellationToken = default);
+
+    /// <summary>XCLAIM：转交待确认条目；justId=true 时回复元素是 ID 标量。</summary>
+    RedisResult[] XClaim(string key, string group, string consumer, long minIdleMs, IEnumerable<string> ids, long? idleMs = null, long? timeUnixMs = null, long? retryCount = null, bool force = false, bool justId = false, CancellationToken cancellationToken = default);
+
+    /// <summary>XAUTOCLAIM（Redis 6.2+）。</summary>
+    (string NextCursor, RedisResult[] Entries, string[] DeletedIds) XAutoClaim(string key, string group, string consumer, long minIdleMs, string start = "0-0", long? count = null, bool justId = false, CancellationToken cancellationToken = default);
+
+    /// <summary>XINFO STREAM。</summary>
+    RedisResult XInfoStream(string key, CancellationToken cancellationToken = default);
+
+    RedisResult[] XInfoGroups(string key, CancellationToken cancellationToken = default);
+
+    RedisResult[] XInfoConsumers(string key, string group, CancellationToken cancellationToken = default);
+
+    bool XGroupSetId(string key, string group, string id, CancellationToken cancellationToken = default);
+
+    bool XGroupCreateConsumer(string key, string group, string consumer, CancellationToken cancellationToken = default);
+
+    /// <summary>XGROUP DELCONSUMER：返回该消费者被丢弃的待确认条目数。</summary>
+    long XGroupDelConsumer(string key, string group, string consumer, CancellationToken cancellationToken = default);
+
+    long XGroupDestroy(string key, string group, CancellationToken cancellationToken = default);
+
+    /// <summary>XSETID：重设流的最后 ID。</summary>
+    bool XSetId(string key, string lastId, CancellationToken cancellationToken = default);
+
     // ---- Script ---------------------------------------------------------------------------
 
     RedisValue Eval(string script, IReadOnlyList<string> keys, IReadOnlyList<string> arguments, CancellationToken cancellationToken = default);

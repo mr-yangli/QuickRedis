@@ -383,6 +383,80 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
 
     ValueTask<long> XTrimAsync(string key, long maxLen, bool approximate = true, CancellationToken cancellationToken = default);
 
+    /// <summary>XADD 带裁剪（MAXLEN/MINID，可带 ~ 与 LIMIT）与 NOMKSTREAM；流不存在且 noMkStream=true 时返回 nil。</summary>
+    ValueTask<RedisValue> XAddAsync(
+        string key,
+        IEnumerable<KeyValuePair<string, RedisValueInput>> entries,
+        string? id,
+        StreamTrimOptions? trim,
+        bool noMkStream = false,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary>XTRIM 按 MAXLEN/MINID 裁剪（MINID/LIMIT 需 Redis 6.2+）。</summary>
+    ValueTask<long> XTrimAsync(string key, StreamTrimOptions trim, CancellationToken cancellationToken = default);
+
+    /// <summary>XPENDING 摘要：待确认总数、最小/最大 ID、各消费者待确认数。</summary>
+    ValueTask<StreamPendingSummary> XPendingAsync(string key, string group, CancellationToken cancellationToken = default);
+
+    /// <summary>XPENDING 明细：按 ID 区间取条目，可按消费者与最小空闲时间过滤（IDLE 需 6.2+）。</summary>
+    ValueTask<StreamPendingEntry[]> XPendingAsync(
+        string key,
+        string group,
+        string start,
+        string end,
+        long count,
+        string? consumer = null,
+        long? idleMs = null,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary>XCLAIM：转交待确认条目；justId=true 时回复元素是 ID 标量而非条目表。</summary>
+    ValueTask<RedisResult[]> XClaimAsync(
+        string key,
+        string group,
+        string consumer,
+        long minIdleMs,
+        IEnumerable<string> ids,
+        long? idleMs = null,
+        long? timeUnixMs = null,
+        long? retryCount = null,
+        bool force = false,
+        bool justId = false,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary>XAUTOCLAIM（Redis 6.2+）：返回下一轮游标、认领到的条目、已删除 ID（7.0+ 才有第三项）。</summary>
+    ValueTask<(string NextCursor, RedisResult[] Entries, string[] DeletedIds)> XAutoClaimAsync(
+        string key,
+        string group,
+        string consumer,
+        long minIdleMs,
+        string start = "0-0",
+        long? count = null,
+        bool justId = false,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary>XINFO STREAM：扁平 map 数组，用 AsArray 成对取。</summary>
+    ValueTask<RedisResult> XInfoStreamAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisResult[]> XInfoGroupsAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisResult[]> XInfoConsumersAsync(string key, string group, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> XGroupSetIdAsync(string key, string group, string id, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> XGroupCreateConsumerAsync(string key, string group, string consumer, CancellationToken cancellationToken = default);
+
+    /// <summary>XGROUP DELCONSUMER：返回该消费者被丢弃的待确认条目数。</summary>
+    ValueTask<long> XGroupDelConsumerAsync(string key, string group, string consumer, CancellationToken cancellationToken = default);
+
+    ValueTask<long> XGroupDestroyAsync(string key, string group, CancellationToken cancellationToken = default);
+
+    /// <summary>XSETID：重设流的最后 ID（不删除条目）。</summary>
+    ValueTask<bool> XSetIdAsync(string key, string lastId, CancellationToken cancellationToken = default);
+
     // ---- Script ---------------------------------------------------------------------------
 
     ValueTask<RedisValue> EvalAsync(
