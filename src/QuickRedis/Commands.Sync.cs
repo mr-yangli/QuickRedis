@@ -878,6 +878,155 @@ public sealed partial class QuickRedisClient
         return QuickRedisClient.ParseScanReply(result);
     }
 
+    // ---- List / Set 补充 ------------------------------------------------------------------
+
+    /// <summary>LPOP 带 count（Redis 6.2+）。</summary>
+    public RedisValue[] LPop(string key, int count, CancellationToken cancellationToken = default) =>
+        PopMany("LPOP", key, count, cancellationToken);
+
+    /// <summary>RPOP 带 count（Redis 6.2+）。</summary>
+    public RedisValue[] RPop(string key, int count, CancellationToken cancellationToken = default) =>
+        PopMany("RPOP", key, count, cancellationToken);
+
+    /// <summary>SPOP 带 count。</summary>
+    public RedisValue[] SPop(string key, int count, CancellationToken cancellationToken = default) =>
+        PopMany("SPOP", key, count, cancellationToken);
+
+    /// <summary>LPOS COUNT（Redis 6.0.6+）：返回最多 count 个匹配下标。</summary>
+    public long[] LPosCount(string key, string element, int count, long? rank = null, long? maxLen = null, CancellationToken cancellationToken = default)
+    {
+        var args = new List<string> { "LPOS", key, element, "COUNT", count.ToString(CultureInfo.InvariantCulture) };
+        if (rank.HasValue)
+        {
+            args.Add("RANK");
+            args.Add(rank.Value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        if (maxLen.HasValue)
+        {
+            args.Add("MAXLEN");
+            args.Add(maxLen.Value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        RedisResult result = ExecuteResultSync([.. args], key, false, cancellationToken);
+        return result.IsArray ? result.AsArray().Select(x => x.AsValue().ToInt64()).ToArray() : [];
+    }
+
+    /// <summary>BLMOVE（Redis 6.2+）：阻塞版 LMOVE，超时返回 nil。</summary>
+    public RedisValue BLMove(string source, string destination, RedisListSide from, RedisListSide to, double timeoutSeconds, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(
+            [
+                "BLMOVE", source, destination,
+                from == RedisListSide.Left ? "LEFT" : "RIGHT",
+                to == RedisListSide.Left ? "LEFT" : "RIGHT",
+                timeoutSeconds.ToString("R", CultureInfo.InvariantCulture),
+            ],
+            source,
+            true,
+            cancellationToken,
+            blocking: true).AsValue();
+
+    /// <summary>LMPOP（Redis 7.0+）：从第一个非空列表弹出 count 个元素。</summary>
+    public (string Key, RedisValue[] Values)? LMPop(IEnumerable<string> keys, RedisListSide side, int count = 1, CancellationToken cancellationToken = default) =>
+        MultiPop("LMPOP", null, keys, side == RedisListSide.Left ? "LEFT" : "RIGHT", count, cancellationToken);
+
+    /// <summary>BLMPOP（Redis 7.0+）：阻塞版 LMPOP。</summary>
+    public (string Key, RedisValue[] Values)? BLMPop(double timeoutSeconds, IEnumerable<string> keys, RedisListSide side, int count = 1, CancellationToken cancellationToken = default) =>
+        MultiPop("BLMPOP", timeoutSeconds, keys, side == RedisListSide.Left ? "LEFT" : "RIGHT", count, cancellationToken);
+
+    /// <summary>ZMPOP（Redis 7.0+）：从第一个非空排序集弹出 count 个成员。</summary>
+    public (string Key, (string Member, double Score)[] Items)? ZMPop(IEnumerable<string> keys, bool min, int count = 1, CancellationToken cancellationToken = default) =>
+        ZMultiPop("ZMPOP", null, keys, min, count, cancellationToken);
+
+    private RedisValue[] PopMany(string command, string key, int count, CancellationToken cancellationToken)
+    {
+        if (count <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count), "count 必须为正");
+        }
+
+        RedisResult result = ExecuteResultSync([command, key, count.ToString(CultureInfo.InvariantCulture)], key, true, cancellationToken);
+        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+    }
+
+    private (string Key, RedisValue[] Values)? MultiPop(string command, double? timeoutSeconds, IEnumerable<string> keys, string side, int count, CancellationToken cancellationToken)
+    {
+        string[] keyArray = keys.ToArray();
+        if (keyArray.Length == 0)
+        {
+            throw new ArgumentException("至少需要一个 key", nameof(keys));
+        }
+
+        var args = new List<string>();
+        if (timeoutSeconds.HasValue)
+        {
+            args.Add(timeoutSeconds.Value.ToString("R", CultureInfo.InvariantCulture));
+        }
+
+        args.Add(keyArray.Length.ToString(CultureInfo.InvariantCulture));
+        args.AddRange(keyArray);
+        args.Add(side);
+        args.Add("COUNT");
+        args.Add(count.ToString(CultureInfo.InvariantCulture));
+
+        RedisResult result = ExecuteResultSync([command, .. args], keyArray[0], true, cancellationToken, blocking: timeoutSeconds.HasValue);
+        if (!result.IsArray)
+        {
+            return null;
+        }
+
+        RedisResult[] parts = result.AsArray();
+        if (parts.Length < 2 || !parts[1].IsArray)
+        {
+            return null;
+        }
+
+        return (parts[0].AsValue().ToString(), parts[1].AsArray().Select(x => x.AsValue()).ToArray());
+    }
+
+    private (string Key, (string Member, double Score)[] Items)? ZMultiPop(string command, double? timeoutSeconds, IEnumerable<string> keys, bool min, int count, CancellationToken cancellationToken)
+    {
+        string[] keyArray = keys.ToArray();
+        if (keyArray.Length == 0)
+        {
+            throw new ArgumentException("至少需要一个 key", nameof(keys));
+        }
+
+        var args = new List<string>();
+        if (timeoutSeconds.HasValue)
+        {
+            args.Add(timeoutSeconds.Value.ToString("R", CultureInfo.InvariantCulture));
+        }
+
+        args.Add(keyArray.Length.ToString(CultureInfo.InvariantCulture));
+        args.AddRange(keyArray);
+        args.Add(min ? "MIN" : "MAX");
+        args.Add("COUNT");
+        args.Add(count.ToString(CultureInfo.InvariantCulture));
+
+        RedisResult result = ExecuteResultSync([command, .. args], keyArray[0], true, cancellationToken, blocking: timeoutSeconds.HasValue);
+        if (!result.IsArray)
+        {
+            return null;
+        }
+
+        RedisResult[] parts = result.AsArray();
+        if (parts.Length < 2 || !parts[1].IsArray)
+        {
+            return null;
+        }
+
+        RedisResult[] pairs = parts[1].AsArray();
+        var items = new (string Member, double Score)[pairs.Length];
+        for (int i = 0; i < pairs.Length; i++)
+        {
+            RedisResult[] pair = pairs[i].AsArray();
+            items[i] = (pair[0].AsValue().ToString(), double.Parse(pair[1].AsValue().ToString(), CultureInfo.InvariantCulture));
+        }
+
+        return (parts[0].AsValue().ToString(), items);
+    }
+
     // ---- Sorted Set 补充 ------------------------------------------------------------------
 
     /// <summary>带修饰符的 ZADD（NX/XX/GT/LT/CH）；GT/LT 需 Redis 6.2+。</summary>

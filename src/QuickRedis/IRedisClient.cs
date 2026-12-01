@@ -205,6 +205,27 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
 
     ValueTask<long?> LPosAsync(string key, string element, long? rank = null, long? maxLen = null, CancellationToken cancellationToken = default);
 
+    /// <summary>LPOP 带 count（Redis 6.2+）：一次弹出多个，键不存在时返回空数组。</summary>
+    ValueTask<RedisValue[]> LPopAsync(string key, int count, CancellationToken cancellationToken = default);
+
+    /// <summary>RPOP 带 count（Redis 6.2+）。</summary>
+    ValueTask<RedisValue[]> RPopAsync(string key, int count, CancellationToken cancellationToken = default);
+
+    /// <summary>LPOS COUNT（Redis 6.0.6+）：返回最多 count 个匹配下标；与单值 LPosAsync 分开命名以避免重载歧义。</summary>
+    ValueTask<long[]> LPosCountAsync(string key, string element, int count, long? rank = null, long? maxLen = null, CancellationToken cancellationToken = default);
+
+    /// <summary>BLMOVE（Redis 6.2+）：阻塞版 LMOVE，超时返回 nil。</summary>
+    ValueTask<RedisValue> BLMoveAsync(string source, string destination, RedisListSide from, RedisListSide to, double timeoutSeconds, CancellationToken cancellationToken = default);
+
+    /// <summary>LMPOP（Redis 7.0+）：从第一个非空列表弹出 count 个元素；全空返回 null。</summary>
+    ValueTask<(string Key, RedisValue[] Values)?> LMPopAsync(IEnumerable<string> keys, RedisListSide side, int count = 1, CancellationToken cancellationToken = default);
+
+    /// <summary>BLMPOP（Redis 7.0+）：阻塞版 LMPOP，超时返回 null。</summary>
+    ValueTask<(string Key, RedisValue[] Values)?> BLMPopAsync(double timeoutSeconds, IEnumerable<string> keys, RedisListSide side, int count = 1, CancellationToken cancellationToken = default);
+
+    /// <summary>ZMPOP（Redis 7.0+）：从第一个非空排序集弹出 count 个成员；min=true 取最小端。</summary>
+    ValueTask<(string Key, (string Member, double Score)[] Items)?> ZMPopAsync(IEnumerable<string> keys, bool min, int count = 1, CancellationToken cancellationToken = default);
+
     // ---- Set ---------------------------------------------------------------------------
 
     ValueTask<long> SAddAsync(string key, params string[] members);
@@ -220,6 +241,9 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
     ValueTask<long> SCardAsync(string key, CancellationToken cancellationToken = default);
 
     ValueTask<RedisValue> SPopAsync(string key, CancellationToken cancellationToken = default);
+
+    /// <summary>SPOP 带 count：随机弹出多个成员。</summary>
+    ValueTask<RedisValue[]> SPopAsync(string key, int count, CancellationToken cancellationToken = default);
 
     ValueTask<RedisValue[]> SRandMemberAsync(string key, int count, CancellationToken cancellationToken = default);
 

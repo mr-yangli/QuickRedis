@@ -196,6 +196,27 @@ public interface ISyncRedisClient : IRedisSerializationProvider
 
     long? LPos(string key, string element, long? rank = null, long? maxLen = null, CancellationToken cancellationToken = default);
 
+    /// <summary>LPOP 带 count（Redis 6.2+）。</summary>
+    RedisValue[] LPop(string key, int count, CancellationToken cancellationToken = default);
+
+    /// <summary>RPOP 带 count（Redis 6.2+）。</summary>
+    RedisValue[] RPop(string key, int count, CancellationToken cancellationToken = default);
+
+    /// <summary>LPOS COUNT（Redis 6.0.6+）：返回最多 count 个匹配下标。</summary>
+    long[] LPosCount(string key, string element, int count, long? rank = null, long? maxLen = null, CancellationToken cancellationToken = default);
+
+    /// <summary>BLMOVE（Redis 6.2+）：阻塞版 LMOVE，超时返回 nil。</summary>
+    RedisValue BLMove(string source, string destination, RedisListSide from, RedisListSide to, double timeoutSeconds, CancellationToken cancellationToken = default);
+
+    /// <summary>LMPOP（Redis 7.0+）。</summary>
+    (string Key, RedisValue[] Values)? LMPop(IEnumerable<string> keys, RedisListSide side, int count = 1, CancellationToken cancellationToken = default);
+
+    /// <summary>BLMPOP（Redis 7.0+）：阻塞版 LMPOP。</summary>
+    (string Key, RedisValue[] Values)? BLMPop(double timeoutSeconds, IEnumerable<string> keys, RedisListSide side, int count = 1, CancellationToken cancellationToken = default);
+
+    /// <summary>ZMPOP（Redis 7.0+）。</summary>
+    (string Key, (string Member, double Score)[] Items)? ZMPop(IEnumerable<string> keys, bool min, int count = 1, CancellationToken cancellationToken = default);
+
     // ---- Set ---------------------------------------------------------------------------
 
     long SAdd(string key, params string[] members);
@@ -211,6 +232,9 @@ public interface ISyncRedisClient : IRedisSerializationProvider
     long SCard(string key, CancellationToken cancellationToken = default);
 
     RedisValue SPop(string key, CancellationToken cancellationToken = default);
+
+    /// <summary>SPOP 带 count：随机弹出多个成员。</summary>
+    RedisValue[] SPop(string key, int count, CancellationToken cancellationToken = default);
 
     RedisValue[] SRandMember(string key, int count, CancellationToken cancellationToken = default);
 
