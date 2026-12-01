@@ -74,6 +74,11 @@ internal sealed class MasterReplicaRouter(RedisConnectionPool primary, IReadOnly
 {
     private int _next;
 
+    /// <summary>诊断：主/副本连接池（测试观测读路由落点用）。</summary>
+    internal RedisConnectionPool PrimaryPool => primary;
+
+    internal IReadOnlyList<RedisConnectionPool> ReplicaPools => replicas;
+
     public ValueTask<RedisConnectionPool> ResolveAsync(bool write, int slot, CancellationToken cancellationToken = default)
     {
         if (write || replicas.Count == 0)
@@ -136,6 +141,29 @@ internal sealed class SentinelRouter : ITopologyRouter
     private RedisConnectionPool? _primary;
     private IReadOnlyList<RedisConnectionPool> _replicas = [];
     private DateTimeOffset _lastRefresh;
+
+    /// <summary>诊断：已发现的主/副本池（测试观测哨兵发现结果用）。</summary>
+    internal RedisConnectionPool? PrimaryPool
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _primary;
+            }
+        }
+    }
+
+    internal IReadOnlyList<RedisConnectionPool> ReplicaPools
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _replicas;
+            }
+        }
+    }
 
     public SentinelRouter(string masterName, IReadOnlyList<RedisEndPoint> sentinels, RedisEndPoint template)
     {

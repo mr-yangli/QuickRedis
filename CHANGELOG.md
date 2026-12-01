@@ -26,7 +26,8 @@
   - 键/过期：`ExpireCondition`（NX/XX/GT/LT）+ 四个过期命令的条件重载、`SetOptions`（XX/EXAT/PXAT/KEEPTTL）、`SetGet`、`GetEx` 的 EXAT/PXAT、`Copy` 带 DB、`Object Encoding/IdleTime/RefCount/Freq`、`Memory Usage/Doctor/Stats`、`Sort` 与 `SortStore` 拆开（`SORT … STORE` 返回计数而非数组，混在一个返回类型里会丢结果）、`SortRo`、`Lcs`/`LcsIdx`、`Wait`、`FlushAll`、`SwapDb`。
   - 集群与分片：`ScanKeys`/`ScanKeysAsync`（IAsyncEnumerable）按主节点扇出——既有 `ScanAsync` 是节点本地命令，集群下只能看到一个节点的键；`CLUSTER SLOTS/SHARDS/KEYSLOT/COUNTKEYSINSLOT/GETKEYSINSLOT/REPLICAS/MYID`，其中 COUNT/GET 走新增的按槽路由通路（节点本地命令按空键路由会随机落点、只返回该节点份额）；`SPublish`、`PUBSUB SHARDCHANNELS/SHARDNUMSUB/NUMPAT`。`SSUBSCRIBE` 需要按槽分布的常驻订阅连接，属订阅者改造，本轮未做。
   - 管理面：`SLOWLOG GET/LEN/RESET`、`ACL WHOAMI/LIST/GETUSER/CAT`、`CLIENT LIST/ID/INFO/GETREDIR/UNBLOCK`、`COMMAND COUNT/INFO`、`LATENCY LATEST/HISTORY/RESET`。
-- **测试册新增 7 册**：ClusterTests、ScriptingTests、SortedSetTests、StreamTests、ListSetTests、GeoBitFieldTests、KeyAdminTests、AdminTests，加上既有各册共 314 例；本机 Windows 5.0.14 与 LAN 7.4.9 双靶验证，高版本命令按服务器版本动态跳过（本机 250 过 / 64 跳，7.4.9 全 157 过 0 跳）。
+- **测试册新增 9 册**：ClusterTests、ScriptingTests、SortedSetTests、StreamTests、ListSetTests、GeoBitFieldTests、KeyAdminTests、AdminTests，加上既有各册共 322 例；本机 Windows 5.0.14 与 LAN 7.4.9 双靶验证，高版本命令按服务器版本动态跳过（本机 258 过 / 64 跳，7.4.9 全 161 过 0 跳）。
+- **哨兵与主从路径补覆盖**：此前 0 测试。新增 `SentinelTests`（主节点发现、写入落到真主——用直连同库核对、副本被发现、同步面走通、缺 masterName/哨兵节点时构造期报错）与 `MasterReplicaTests`（写落主池、读轮询到副本池——副本上可见复制后的值、无副本时读回退主池、多键命令）；`MasterReplicaRouter` / `SentinelRouter` 增加只读诊断访问器 `PrimaryPool` / `ReplicaPools` 作为读路由证据，不在热路径加计数器。一键靶脚本 `scripts/run-sentinel-tests.ps1`（起副本 6380 + 哨兵 26379，`-Stop` 只关自己拉起的节点）与 `scripts/run-cluster-tests.ps1`（起三主集群 7001-7003）。真实故障切换演练需关停主节点、会影响同靶其它用例，未纳入常规册，已写进"已知限制"。
 
 ## 10.3.1
 

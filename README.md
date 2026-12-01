@@ -123,6 +123,9 @@ QUICKREDIS_TEST_CONNECTION="192.168.0.228:6379,defaultDatabase=12" \
 # 集群册（一键起本机三主集群 7001-7003、组建槽位并只跑 ClusterTests；-Stop 关闭节点）
 ./scripts/run-cluster-tests.ps1
 
+# 哨兵/主从册（需主节点已在 6379 运行；一键起副本 6380 + 哨兵 26379 并跑两册；-Stop 关闭副本与哨兵）
+./scripts/run-sentinel-tests.ps1
+
 # 基准（需 Redis，默认 127.0.0.1:6379 db12；QuickRedis/FreeRedis 用 QUICKREDIS_BENCH_CONNECTION，SharpRedis 用 SHARPREDIS_BENCH_CONNECTION）
 dotnet run -c Release -f net11.0 --project benchmarks/QuickRedis.Benchmarks -- --filter "*"
 

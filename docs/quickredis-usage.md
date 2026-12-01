@@ -263,7 +263,7 @@ BenchmarkDotNet 0.16 InProcess，5 预热 + 10 迭代；数字为单次操作均
 
 ## 测试覆盖
 
-共 157 例测试方法（xunit.v3，双 TFM 跑满 314 例），分十二册 + AOT 冒烟 + 集群一键靶：
+共 161 例测试方法（xunit.v3，双 TFM 跑满 322 例），分十四册 + AOT 冒烟 + 集群/哨兵一键靶：
 
 | 册 | 内容 |
 |---|---|
@@ -279,8 +279,10 @@ BenchmarkDotNet 0.16 InProcess，5 预热 + 10 迭代；数字为单次操作均
 | SyncTests | 同步命令面真同步 I/O 行为与回退路径 |
 | ClusterTests | 跨槽路由（异步+同步）、槽位与服务器 `CLUSTER KEYSLOT` 真值对齐、单种子 MOVED 跟随、空 hashtag 键跨种子可读、hashtag 同槽多键、CROSSSLOT 透传、`CLUSTER INFO/NODES/SLOTS/SHARDS`、扇出遍历覆盖全部主节点、集群只允许 db0 |
 | ScriptingTests / SortedSetTests / StreamTests / ListSetTests / GeoBitFieldTests / KeyAdminTests / AdminTests | 按命令族的补充面与版本门控用例 |
+| SentinelTests | 哨兵主节点发现、写入落到真主（直连同库核对）、副本被发现、同步面走通；缺 masterName 或哨兵节点时构造期报错 |
+| MasterReplicaTests | 写落主池、读轮询到副本池（副本上可见复制后的值）、无副本时读回退主池、多键命令 |
 
-6.2+/7.0 才有的命令按服务器版本动态跳过，不在低版本上误报：本机 Windows 5.0.14 跑 314 例（250 过 / 64 跳），192.168.0.228 的 Redis 7.4.9 跑满 157 例 0 跳。测试目标用 `QUICKREDIS_TEST_CONNECTION` 覆盖（默认 `127.0.0.1:6379,defaultDatabase=12`），集群靶用 `QUICKREDIS_CLUSTER_NODES` 覆盖，或直接 `./scripts/run-cluster-tests.ps1` 一键起三主集群并跑集群册（`-Stop` 关闭）。注意本机 Redis 服务需要管理员权限启动；非管理员场景可直接跑 `redis-server.exe redis.windows-service.conf --save ""`——Windows 版的伪 fork 在内存紧张时会 BGSAVE 失败，进而让服务器进入 `-MISCONF` 拒写状态。
+6.2+/7.0 才有的命令按服务器版本动态跳过，不在低版本上误报：本机 Windows 5.0.14 跑 322 例（258 过 / 64 跳），192.168.0.228 的 Redis 7.4.9 跑满 161 例 0 跳。测试目标用 `QUICKREDIS_TEST_CONNECTION` 覆盖（默认 `127.0.0.1:6379,defaultDatabase=12`），集群靶用 `QUICKREDIS_CLUSTER_NODES` 覆盖，或直接 `./scripts/run-cluster-tests.ps1` 一键起三主集群并跑集群册；哨兵/主从用 `QUICKREDIS_SENTINEL_NODES` / `QUICKREDIS_REPLICA_NODES` 覆盖，或 `./scripts/run-sentinel-tests.ps1` 一键起副本 + 哨兵并跑这两册。两个脚本都用 `-Stop` 关闭自己拉起的节点（不会动主节点），副本与哨兵的配置、数据、日志都在 `.scratch/` 下。注意本机 Redis 服务需要管理员权限启动；非管理员场景可直接跑 `redis-server.exe redis.windows-service.conf --save ""`——Windows 版的伪 fork 在内存紧张时会 BGSAVE 失败，进而让服务器进入 `-MISCONF` 拒写状态。真实故障切换演练（关停主节点看是否自动提升副本）会影响同靶其它用例，未纳入常规册。
 
 ## 依赖注入与抽象
 
