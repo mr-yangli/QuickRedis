@@ -189,6 +189,34 @@ public class CoreTests
         Assert.Equal(payload, parts[2].AsValue().ToArray());
     }
 
+    /// <summary>
+    /// 帧头必须整行是一个十进制整数：Utf8Parser 默认允许尾部脏数据（"$12x" 会被读成 12），
+    /// 那样一条已经错位的流会被继续当成对齐的读下去。现在直接判死。
+    /// </summary>
+    [Fact]
+    public async Task malformed_frame_header_is_rejected_not_silently_parsed()
+    {
+        foreach (string payload in new[] { "$12x\r\n", "*3z\r\n" })
+        {
+            using var stream = new MemoryStream(Encoding.UTF8.GetBytes(payload));
+            var reader = new RespReader(stream);
+            await Assert.ThrowsAsync<InvalidDataException>(async () => await reader.ReadAsync());
+        }
+    }
+
+    [Fact]
+    public void connection_string_rejects_unusable_client_names_and_pool_sizes()
+    {
+        // name 含空格/控制字符会被服务端拒绝，且是在握手阶段拒——每条新连接都起不来，必须解析期就拦
+        Assert.Throws<ArgumentException>(() => RedisEndPoint.Parse("127.0.0.1:6379,name=bad name"));
+        Assert.Throws<ArgumentException>(() => RedisEndPoint.Parse("127.0.0.1:6379,name=tab\tname"));
+        Assert.Equal("ok-name", RedisEndPoint.Parse("127.0.0.1:6379,name=ok-name").ClientName);
+
+        // maxPoolSize=0 以前靠 SemaphoreSlim 抛看不懂的构造异常
+        Assert.Throws<ArgumentOutOfRangeException>(() => RedisEndPoint.Parse("127.0.0.1:6379,maxPoolSize=0"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => RedisEndPoint.Parse("127.0.0.1:6379,minPoolSize=2,maxPoolSize=1"));
+    }
+
     [Fact]
     public void value_input_is_null_or_empty_semantics()
     {

@@ -157,7 +157,19 @@ internal sealed class SentinelRouter : ITopologyRouter
     private readonly Lock _stateLock = new();
     private RedisConnectionPool? _primary;
     private IReadOnlyList<RedisConnectionPool> _replicas = [];
-    private DateTimeOffset _lastRefresh;
+
+    /// <summary>单飞：切换风暴里几十上百条命令同时要求刷新时，只让一条真去问哨兵，其余等同一个任务。</summary>
+    private Task? _refreshInFlight;
+
+    /// <summary>本次刷新的序号；只有不小于已应用序号的结果才允许落地（慢回答不得把新主退回旧主）。</summary>
+    private long _refreshSeq;
+    private long _appliedSeq;
+
+    /// <summary>下一次允许刷新的时刻（TickCount64）。成功推后 10s，失败只推后 1s——旧实现失败时不推进，导致拓扑不可用时每条命令都重跑全量发现。</summary>
+    private long _nextAllowedRefreshMs;
+
+    /// <summary>运行期连接名：刷新时新建的主/副本池也要带上。</summary>
+    private string? _clientName;
 
     /// <summary>诊断：已发现的主/副本池（测试观测哨兵发现结果用）。</summary>
     internal RedisConnectionPool? PrimaryPool
@@ -198,7 +210,7 @@ internal sealed class SentinelRouter : ITopologyRouter
         {
             primary = _primary;
             replicas = _replicas;
-            stale = primary is null || DateTimeOffset.UtcNow - _lastRefresh > TimeSpan.FromSeconds(10);
+            stale = primary is null || !Fresh;
         }
 
         if (stale)
@@ -224,7 +236,7 @@ internal sealed class SentinelRouter : ITopologyRouter
         RedisConnectionPool? primary;
         lock (_stateLock)
         {
-            primary = _primary is null || DateTimeOffset.UtcNow - _lastRefresh > TimeSpan.FromSeconds(10) ? null : _primary;
+            primary = _primary is null || !Fresh ? null : _primary;
         }
 
         if (primary is null)
@@ -244,7 +256,7 @@ internal sealed class SentinelRouter : ITopologyRouter
         lock (_stateLock)
         {
             // 同 ClusterRouter：时效窗口保留，窗口过期由异步回退触发刷新自愈。
-            if (_primary is null || DateTimeOffset.UtcNow - _lastRefresh > TimeSpan.FromSeconds(10))
+            if (_primary is null || !Fresh)
             {
                 pool = null;
                 return false;
@@ -263,7 +275,47 @@ internal sealed class SentinelRouter : ITopologyRouter
     public async ValueTask HandleRedirectAsync(RedisRedirectException exception, CancellationToken cancellationToken = default) =>
         await RefreshAsync(cancellationToken);
 
-    public async ValueTask RefreshAsync(CancellationToken cancellationToken = default)
+    /// <summary>拓扑是否还在时效窗内（成功 10s，失败 1s 后重试）。</summary>
+    private bool Fresh => Environment.TickCount64 < Volatile.Read(ref _nextAllowedRefreshMs);
+
+    public ValueTask RefreshAsync(CancellationToken cancellationToken = default)
+    {
+        Task inFlight;
+        lock (_stateLock)
+        {
+            if (_refreshInFlight is Task running)
+            {
+                inFlight = running;
+            }
+            else
+            {
+                long seq = ++_refreshSeq;
+                inFlight = RefreshCoreAsync(seq, cancellationToken);
+                _refreshInFlight = inFlight;
+            }
+        }
+
+        return new ValueTask(inFlight);
+    }
+
+    private async Task RefreshCoreAsync(long seq, CancellationToken cancellationToken)
+    {
+        bool applied = false;
+        try
+        {
+            applied = await RefreshOnceAsync(seq, cancellationToken);
+        }
+        finally
+        {
+            lock (_stateLock)
+            {
+                _refreshInFlight = null;
+                _nextAllowedRefreshMs = Environment.TickCount64 + (applied ? 10_000 : 1_000);
+            }
+        }
+    }
+
+    private async Task<bool> RefreshOnceAsync(long seq, CancellationToken cancellationToken)
     {
         foreach (RedisEndPoint sentinel in _sentinels)
         {
@@ -284,22 +336,49 @@ internal sealed class SentinelRouter : ITopologyRouter
 
                 string host = masterFields[0].AsValue().ToString();
                 int port = (int)masterFields[1].AsValue().ToInt64();
-                var primaryEndPoint = _template with { Host = host, Port = port };
+                // 哨兵在切换过程中可能回 "?"/0（主节点尚未上报）：这种端点连不上，
+                // 交出去只会让调用方拿到必然失败的连接。
+                if (port <= 0 || host.Length == 0 || host == "?")
+                {
+                    continue;
+                }
+
+                RedisEndPoint primaryEndPoint = (_template with { Host = host, Port = port });
+                primaryEndPoint.Validate("sentinel");
 
                 RedisConnectionPool? oldPrimary = null;
                 RedisConnectionPool newPrimary;
+                bool superseded = false;
                 lock (_stateLock)
                 {
-                    if (_primary is not null && _primary.EndPoint == primaryEndPoint)
+                    if (seq < _appliedSeq)
+                    {
+                        // 已经有更新的刷新落地：本轮（更早发起、可能拿的是切换前的答案）直接作废，
+                        // 否则会把 _primary 退回旧主并顺手释放掉真新主的池。
+                        superseded = true;
+                    }
+                    else if (_primary is not null && _primary.EndPoint == primaryEndPoint)
                     {
                         newPrimary = _primary;
+                        _appliedSeq = seq;
                     }
                     else
                     {
                         oldPrimary = _primary;
                         newPrimary = new RedisConnectionPool(primaryEndPoint);
+                        if (_clientName is not null)
+                        {
+                            newPrimary.ClientNameOverride = _clientName;
+                        }
+
                         _primary = newPrimary;
+                        _appliedSeq = seq;
                     }
+                }
+
+                if (superseded)
+                {
+                    return false;
                 }
 
                 if (oldPrimary is not null)
@@ -328,14 +407,30 @@ internal sealed class SentinelRouter : ITopologyRouter
                         continue;
                     }
 
-                    if (!int.TryParse(portText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int slavePort))
+                    if (!int.TryParse(portText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int slavePort)
+                        || slavePort <= 0 || ip.Length == 0 || ip == "?")
+                    {
+                        continue;
+                    }
+
+                    // flags 里的 s_down / o_down / disconnected / s_failover_* 表示这台现在不该被读流量打到
+                    if (info.TryGetValue("flags", out string? flags)
+                        && (flags.Contains("down", StringComparison.OrdinalIgnoreCase)
+                            || flags.Contains("disconnected", StringComparison.OrdinalIgnoreCase)
+                            || flags.Contains("failover", StringComparison.OrdinalIgnoreCase)))
                     {
                         continue;
                     }
 
                     RedisEndPoint replicaEndPoint = _template with { Host = ip, Port = slavePort };
+                    replicaEndPoint.Validate("sentinel");
                     RedisConnectionPool? reused = previousReplicas.FirstOrDefault(p => p.EndPoint == replicaEndPoint);
                     RedisConnectionPool candidate = reused ?? new RedisConnectionPool(replicaEndPoint);
+                    if (reused is null && _clientName is not null)
+                    {
+                        candidate.ClientNameOverride = _clientName;
+                    }
+
                     if (!pools.Contains(candidate))
                     {
                         pools.Add(candidate);
@@ -347,7 +442,6 @@ internal sealed class SentinelRouter : ITopologyRouter
                 {
                     oldReplicas = _replicas;
                     _replicas = pools;
-                    _lastRefresh = DateTimeOffset.UtcNow;
                 }
 
                 // 按引用判定"本轮没再被用到"才释放，避免把并发刷新刚复用的池关掉。
@@ -359,13 +453,15 @@ internal sealed class SentinelRouter : ITopologyRouter
                     }
                 }
 
-                return;
+                return true;
             }
             catch (Exception)
             {
                 // 换下一个哨兵
             }
         }
+
+        return false;
     }
 
     public async ValueTask DisposeAsync()
@@ -418,6 +514,7 @@ internal sealed class SentinelRouter : ITopologyRouter
     {
         lock (_stateLock)
         {
+            _clientName = name;
             if (_primary is not null)
             {
                 _primary.ClientNameOverride = name;
@@ -453,7 +550,29 @@ internal sealed class ClusterRouter : ITopologyRouter
     private readonly Lock _stateLock = new();
     private Dictionary<int, RedisEndPoint> _slotMap = [];
     private readonly Dictionary<string, RedisConnectionPool> _pools = new(StringComparer.OrdinalIgnoreCase);
-    private DateTimeOffset _lastRefresh;
+
+    /// <summary>下一次允许全量刷新的时刻（TickCount64）。成功推后 60s，失败只推后 1s——旧实现失败时不推进，拓扑不可用时每条命令都重跑一遍 CLUSTER SLOTS。</summary>
+    private long _nextAllowedRefreshMs;
+
+    /// <summary>单飞：并发刷新只跑一轮，其余调用等同一个任务。</summary>
+    private Task? _refreshInFlight;
+
+    /// <summary>运行期连接名：新建的节点池也要带上，不能只覆盖当时已存在的池。</summary>
+    private string? _clientName;
+
+    /// <summary>诊断：当前持有的节点池数量（测试验证"释放之后不再重建拓扑"）。</summary>
+    internal int PoolCountForDiagnostics
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _pools.Count;
+            }
+        }
+    }
+
+    private bool RefreshExpired => Environment.TickCount64 >= Volatile.Read(ref _nextAllowedRefreshMs);
 
     public ClusterRouter(RedisEndPoint template, IReadOnlyList<RedisEndPoint> seedNodes)
     {
@@ -469,7 +588,7 @@ internal sealed class ClusterRouter : ITopologyRouter
             slotMap = _slotMap;
         }
 
-        if (slotMap.Count == 0 || DateTimeOffset.UtcNow - _lastRefresh > TimeSpan.FromMinutes(1))
+        if (slotMap.Count == 0 || RefreshExpired)
         {
             await RefreshAsync(cancellationToken);
             lock (_stateLock)
@@ -489,7 +608,7 @@ internal sealed class ClusterRouter : ITopologyRouter
             slotMap = _slotMap;
         }
 
-        if (slotMap.Count == 0 || DateTimeOffset.UtcNow - _lastRefresh > TimeSpan.FromMinutes(1))
+        if (slotMap.Count == 0 || RefreshExpired)
         {
             await RefreshAsync(cancellationToken);
             lock (_stateLock)
@@ -522,7 +641,7 @@ internal sealed class ClusterRouter : ITopologyRouter
             // 刷新时效窗口必须保留：窗口过期返回 false 让同步 API 走异步回退，
             // 回退路径的 ResolveAsync 会顺手 RefreshAsync——这是同步命令在
             // 拓扑变化（如集群故障转移）后的唯一自愈机制。
-            if (_slotMap.Count == 0 || DateTimeOffset.UtcNow - _lastRefresh > TimeSpan.FromMinutes(1))
+            if (_slotMap.Count == 0 || RefreshExpired)
             {
                 pool = null;
                 return false;
@@ -560,7 +679,43 @@ internal sealed class ClusterRouter : ITopologyRouter
         return ValueTask.CompletedTask;
     }
 
-    public async ValueTask RefreshAsync(CancellationToken cancellationToken = default)
+    public ValueTask RefreshAsync(CancellationToken cancellationToken = default)
+    {
+        Task inFlight;
+        lock (_stateLock)
+        {
+            if (_refreshInFlight is Task running)
+            {
+                inFlight = running;
+            }
+            else
+            {
+                inFlight = RefreshCoreAsync(cancellationToken);
+                _refreshInFlight = inFlight;
+            }
+        }
+
+        return new ValueTask(inFlight);
+    }
+
+    private async Task RefreshCoreAsync(CancellationToken cancellationToken)
+    {
+        bool applied = false;
+        try
+        {
+            applied = await RefreshOnceAsync(cancellationToken);
+        }
+        finally
+        {
+            lock (_stateLock)
+            {
+                _refreshInFlight = null;
+                _nextAllowedRefreshMs = Environment.TickCount64 + (applied ? 60_000 : 1_000);
+            }
+        }
+    }
+
+    private async Task<bool> RefreshOnceAsync(CancellationToken cancellationToken)
     {
         foreach (RedisEndPoint seed in _seedNodes)
         {
@@ -609,10 +764,9 @@ internal sealed class ClusterRouter : ITopologyRouter
                     lock (_stateLock)
                     {
                         _slotMap = newMap;
-                        _lastRefresh = DateTimeOffset.UtcNow;
                     }
 
-                    return;
+                    return true;
                 }
             }
             catch (Exception)
@@ -620,6 +774,8 @@ internal sealed class ClusterRouter : ITopologyRouter
                 // 换下一个种子节点
             }
         }
+
+        return false;
     }
 
     private RedisConnectionPool GetPool(RedisEndPoint endPoint)
@@ -630,6 +786,14 @@ internal sealed class ClusterRouter : ITopologyRouter
             if (!_pools.TryGetValue(key, out RedisConnectionPool? pool))
             {
                 pool = new RedisConnectionPool(endPoint);
+
+                // 运行期设置过连接名的话，之后因 MOVED/ASK 新建的节点池也要带上——
+                // 否则"此后每条新建连接都带名字"只对当时已存在的池成立。
+                if (_clientName is not null)
+                {
+                    pool.ClientNameOverride = _clientName;
+                }
+
                 _pools[key] = pool;
             }
 
@@ -684,6 +848,7 @@ internal sealed class ClusterRouter : ITopologyRouter
     {
         lock (_stateLock)
         {
+            _clientName = name;
             foreach (RedisConnectionPool pool in _pools.Values)
             {
                 pool.ClientNameOverride = name;

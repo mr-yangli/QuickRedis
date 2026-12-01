@@ -499,7 +499,7 @@ public sealed partial class QuickRedisClient
             return 0;
         }
 
-        return ExecuteResultSync(["TOUCH", .. keys], keys[0], true).AsValue().ToInt64();
+        return ExecuteResultSync(["TOUCH", .. keys], keys[0], false).AsValue().ToInt64();
     }
 
     /// <summary>COPY（6.2+）：复制键到目标名/目标库</summary>
@@ -1824,7 +1824,8 @@ public sealed partial class QuickRedisClient
         RedisResult result = ExecuteResultSync(
             QuickRedisClient.BuildSortArgs("SORT", key, by, get, offset, count, alpha, desc, null),
             key,
-            false,
+            // 与异步面一致：SORT 在服务器侧是 write 命令，标读会在主从/哨兵下打到只读副本
+            true,
             cancellationToken);
         return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
     }
@@ -1977,20 +1978,40 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
     }
 
-    /// <summary>BITCOUNT 带索引单位（7.0+）。</summary>
+    /// <summary>BITCOUNT 带索引单位：bitIndex=true 需 7.0+；false 时省略单位词，低版本同样可用。</summary>
     public long BitCount(string key, long start, long end, bool bitIndex, CancellationToken cancellationToken = default) =>
-        ExecuteResultSync(["BITCOUNT", key, GeoFmt(start), GeoFmt(end), bitIndex ? "BIT" : "BYTE"], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(
+            bitIndex
+                ? ["BITCOUNT", key, GeoFmt(start), GeoFmt(end), "BIT"]
+                : ["BITCOUNT", key, GeoFmt(start), GeoFmt(end)],
+            key,
+            cancellationToken: cancellationToken).AsValue().ToInt64();
 
-    /// <summary>BITPOS 带索引单位（7.0+）。</summary>
+    /// <summary>BITPOS 带索引单位：bitIndex=true 需 7.0+；false 时省略单位词，低版本同样可用。</summary>
     public long BitPos(string key, bool bit, long start, long end, bool bitIndex, CancellationToken cancellationToken = default) =>
-        ExecuteResultSync(["BITPOS", key, bit ? "1" : "0", GeoFmt(start), GeoFmt(end), bitIndex ? "BIT" : "BYTE"], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(
+            bitIndex
+                ? ["BITPOS", key, bit ? "1" : "0", GeoFmt(start), GeoFmt(end), "BIT"]
+                : ["BITPOS", key, bit ? "1" : "0", GeoFmt(start), GeoFmt(end)],
+            key,
+            cancellationToken: cancellationToken).AsValue().ToInt64();
+
+    /// <summary>GEORADIUS_RO：只读版，可在副本上执行（与异步面成对）。</summary>
+    public GeoSearchResult[] GeoRadiusRo(string key, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default) =>
+        GeoQuery("GEORADIUS_RO", key, [GeoFmt(longitude), GeoFmt(latitude), GeoFmt(radius), unit], options, cancellationToken);
+
+    /// <summary>GEORADIUSBYMEMBER_RO：只读版，可在副本上执行。</summary>
+    public GeoSearchResult[] GeoRadiusByMemberRo(string key, string member, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default) =>
+        GeoQuery("GEORADIUSBYMEMBER_RO", key, [member, GeoFmt(radius), unit], options, cancellationToken);
 
     private GeoSearchResult[] GeoQuery(string command, string key, string[] shape, GeoSearchOptions? options, CancellationToken cancellationToken)
     {
         RedisResult result = ExecuteResultSync(
             QuickRedisClient.BuildGeoArgs(command, [key, .. shape], options, true, null),
             key,
-            false,
+            // 与异步面一致：GEORADIUS/GEORADIUSBYMEMBER 在服务器侧带 write 标志，
+            // 只有 GEOSEARCH（以及 *_RO 变体）才是真读命令，可以落到副本。
+            command is "GEORADIUS" or "GEORADIUSBYMEMBER",
             cancellationToken);
         return QuickRedisClient.ParseGeoResults(result, options);
     }
@@ -2042,7 +2063,8 @@ public sealed partial class QuickRedisClient
         RedisResult[] parts = result.IsArray ? result.AsArray() : [];
         if (parts.Length < 4)
         {
-            return new StreamPendingSummary(0, null, null, []);
+            // 与异步面一致：结构异常必须抛，返回 Count=0 会让调用方误判"没有待确认"。
+            throw new RedisException($"XPENDING 摘要回复结构异常（期望 4 段，实际 {parts.Length} 段）");
         }
 
         var consumers = new List<(string Consumer, long Count)>();
@@ -2172,9 +2194,10 @@ public sealed partial class QuickRedisClient
 
         RedisResult result = ExecuteResultSync([.. args], key, true, cancellationToken);
         RedisResult[] parts = result.IsArray ? result.AsArray() : [];
-        if (parts.Length < 2)
+        if (parts.Length < 2 || !parts[1].IsArray)
         {
-            return ("0-0", [], []);
+            // 与异步面一致：当成"已扫完"会让消费循环静默丢消息。
+            throw new RedisException($"XAUTOCLAIM 回复结构异常（期望至少 2 段且第二段为数组，实际 {parts.Length} 段）");
         }
 
         string[] deleted = parts.Length >= 3 && parts[2].IsArray
@@ -2662,8 +2685,19 @@ public sealed partial class QuickRedisClient
     public bool ClientSetName(string name, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        _router.SetClientName(name);
-        return ExecuteResultSync(["CLIENT", "SETNAME", name], string.Empty, true, cancellationToken).AsValue().ToBoolean();
+        if (name.Length > 128 || name.Any(char.IsWhiteSpace) || name.Any(char.IsControl))
+        {
+            throw new ArgumentException("客户端名不能含空白或控制字符且长度需 ≤128（服务端会拒绝这类名字）", nameof(name));
+        }
+
+        // 与异步面同口径：服务端确认接受之后才落地池级覆盖
+        bool applied = ExecuteResultSync(["CLIENT", "SETNAME", name], string.Empty, true, cancellationToken).AsValue().ToBoolean();
+        if (applied)
+        {
+            _router.SetClientName(name);
+        }
+
+        return applied;
     }
 
     /// <summary>CLIENT GETNAME：读本连接名</summary>

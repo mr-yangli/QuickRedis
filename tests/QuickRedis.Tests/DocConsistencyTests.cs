@@ -41,32 +41,40 @@ public class DocConsistencyTests
         string usage = ReadDoc(root, "docs/quickredis-usage.md");
         string changelog = CurrentSection(ReadDoc(root, "CHANGELOG.md"));
 
-        Match usageMatch = UsageCounts.Match(usage);
-        Assert.True(usageMatch.Success, "使用文档缺少「共 N 个测试方法（xunit.v3，双 TFM 跑满 N 例）」口径句");
+        Match usageMatch = Single(UsageCounts, usage, "使用文档", "共 N 个测试方法（xunit.v3，双 TFM 跑满 N 例）");
         Assert.Equal(methods, int.Parse(usageMatch.Groups[1].Value, CultureInfo.InvariantCulture));
         Assert.Equal(executed, int.Parse(usageMatch.Groups[2].Value, CultureInfo.InvariantCulture));
 
-        Match readmeMatch = ReadmeRun.Match(readme);
-        Assert.True(readmeMatch.Success, "README 缺少「本机 N 例：N 通过 / N 跳过」口径句");
+        Match readmeMatch = Single(ReadmeRun, readme, "README", "本机 N 例：N 通过 / N 跳过");
         Assert.Equal(executed, int.Parse(readmeMatch.Groups[1].Value, CultureInfo.InvariantCulture));
         int passed = int.Parse(readmeMatch.Groups[2].Value, CultureInfo.InvariantCulture);
         int skipped = int.Parse(readmeMatch.Groups[3].Value, CultureInfo.InvariantCulture);
         Assert.Equal(executed, passed + skipped);
 
+        // 册数：README 与使用文档同口径，且等于真实测试类数
         foreach (var (name, text) in new[] { ("README", readme), ("使用文档", usage) })
         {
-            Match match = BookCount.Match(text);
-            Assert.True(match.Success, $"{name} 缺少「分 N 册」口径句");
+            Match match = Single(BookCount, text, name, "分 N 册");
             Assert.Equal(books, int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture));
         }
 
-        Match logMatch = ChangelogCounts.Match(changelog);
-        Assert.True(logMatch.Success, "本版变更说明缺少测试数量口径句");
+        Match logMatch = Single(ChangelogCounts, changelog, "本版变更说明", "测试数量口径句");
         Assert.Equal(executed, int.Parse(logMatch.Groups[1].Value, CultureInfo.InvariantCulture));
         Assert.Equal(passed, int.Parse(logMatch.Groups[2].Value, CultureInfo.InvariantCulture));
         Assert.Equal(skipped, int.Parse(logMatch.Groups[3].Value, CultureInfo.InvariantCulture));
         // 7.4.9 靶无版本门控，故"全 N 过"= 方法数减去只在 -Drill 一次性靶上运行的演练册
         Assert.Equal(methods - DrillOnlyMethods(), int.Parse(logMatch.Groups[4].Value, CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>
+    /// 取唯一匹配：出现两次以上就失败。防漂移门禁只查第一处的话，
+    /// 文档里另留一处旧数字（本轮之前的毛病）照样能过。
+    /// </summary>
+    private static Match Single(Regex regex, string text, string doc, string what)
+    {
+        MatchCollection all = regex.Matches(text);
+        Assert.True(all.Count == 1, $"{doc} 里「{what}」应恰好出现一次，实际 {all.Count} 次（多处数字必然互相矛盾）");
+        return all[0];
     }
 
     private static readonly Regex Construction = new(

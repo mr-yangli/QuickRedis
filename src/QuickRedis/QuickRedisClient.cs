@@ -55,6 +55,12 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     private long _lastFailoverRefreshMs;
 
     /// <summary>
+    /// 释放之后的命令必须当场失败：路由器被释放后 ResolveAsync 会把拓扑整份重建，
+    /// 新池再没人持有（二次释放又被幂等门挡掉），等于每发一条命令漏一批 socket 与清扫定时器。
+    /// </summary>
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+    /// <summary>
     /// 哨兵/集群把主切走之后，我们手里的拓扑还是旧的：写打到刚被降级的旧主就会得
     /// <c>-READONLY You can't write against a read only replica.</c>。这条错误一定意味着
     /// **命令没有生效**，所以刷新拓扑后重试是安全的。
@@ -88,7 +94,14 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     /// <summary>同步命令视图（独占连接真同步 I/O，共用连接池）。</summary>
     public ISyncRedisClient Sync => this;
 
-    
+    /// <summary>
+    /// 服务/管理命令的判定：路由键为空即命令是节点本地的
+    /// （INFO / CONFIG / DBSIZE / SCAN / SCRIPT / FUNCTION / PUBSUB / CLIENT / CLUSTER / MEMORY / ACL …）。
+    /// 这类命令交给副本或随机节点应答只会得到局部答案（实测主从拓扑下 InfoAsync 连续 8 次都由副本回答，
+    /// 集群下 DbSize 只反映槽 0 节点），所以一律按**主节点**解析。
+    /// 断连重发策略仍然只看 write，不受这条影响。
+    /// </summary>
+    private static bool ServiceRouted(string key) => key.Length == 0;
 
     /// <summary>
     /// 同步解析连接池：缓存就绪直接返回；需要异步发现时回退 Task.Run + 异步解析（罕见路径）。
@@ -282,14 +295,16 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         CancellationToken cancellationToken = default
     )
     {
+        ThrowIfDisposed();
         int slot = ComputeSlot(key);
         for (int attempt = 0; attempt < 4; attempt++)
         {
-            if (!_router.TryResolveSync(write, slot, cancellationToken, out RedisConnectionPool? pool))
+            if (!_router.TryResolveSync(write || ServiceRouted(key), slot, cancellationToken, out RedisConnectionPool? pool))
             {
                 return ExecuteEncodedFallback(command, key, write, cancellationToken, blocking);
             }
 
+            bool wantFallback = false;
             RedisConnection connection = pool!.RentSync(cancellationToken);
             try
             {
@@ -298,12 +313,12 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
             catch (RedisServerException ex) when (TryParseRedirect(ex.RedisMessage, out _, out _, out _))
             {
                 // 重定向涉及拓扑刷新/ASK 批量，交给异步路径统一处理。
-                return ExecuteEncodedFallback(command, key, write, cancellationToken, blocking);
+                wantFallback = true;
             }
-            catch (RedisServerException ex) when (write && IsFailoverReadOnlyError(ex.RedisMessage))
+            catch (RedisServerException ex) when (write && IsFailoverReadOnlyError(ex.RedisMessage) && _router is SentinelRouter or ClusterRouter)
             {
-                // 打到刚被降级的旧主（命令未生效）：同步路径不做异步拓扑刷新，交给回退路径按新主重试。
-                return ExecuteEncodedFallback(command, key, write, cancellationToken, blocking);
+                // 打到刚被降级的旧主（命令确定未生效）：同步路径不做异步刷新，交给回退路径按新主重试。
+                wantFallback = true;
             }
             catch (RedisServerException)
             {
@@ -320,10 +335,18 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                 if (_router is SentinelRouter)
                 {
                     // 主节点崩溃：旧池里的连接整批断开，回退路径会刷新拓扑并按新主重试。
-                    return ExecuteEncodedFallback(command, key, write, cancellationToken, blocking);
+                    wantFallback = true;
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                // 刷新把这条命令所在的池换掉了（故障切换期间很常见）：与断连同一策略处置。
+                if (!MayResendOnDisconnect(write))
+                {
+                    throw WriteRetrySuppressed(new ObjectDisposedException(nameof(RedisConnectionPool)));
                 }
 
-                continue;
+                wantFallback = true;
             }
             catch
             {
@@ -333,6 +356,13 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
             finally
             {
                 pool.ReturnSync(connection);
+            }
+
+            if (wantFallback)
+            {
+                // 必须等上面的 finally 归还独占许可之后再进回退：回退路径里的阻塞命令还要再租一条连接，
+                // 在 try 里直接 return 会同时占着两个许可，切换风暴里整池自锁。
+                return ExecuteEncodedFallback(command, key, write, cancellationToken, blocking);
             }
         }
 
@@ -380,11 +410,12 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         CancellationToken cancellationToken
     )
     {
+        ThrowIfDisposed();
         int slot = ComputeSlot(key);
         bool failoverRetried = false;
         for (int attempt = 0; attempt < 4; attempt++)
         {
-            RedisConnectionPool pool = await _router.ResolveAsync(write, slot, cancellationToken);
+            RedisConnectionPool pool = await _router.ResolveAsync(write || ServiceRouted(key), slot, cancellationToken);
             try
             {
                 return stringArguments is not null
@@ -422,12 +453,14 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                 // 普通服务端错误：读循环按命令归属抛回，连接不受影响。
                 throw;
             }
-            catch (EndOfStreamException)
+            catch (Exception ex) when (ex is EndOfStreamException or ObjectDisposedException)
             {
-                // 连接失效（异常由读循环标记故障），换一条连接重试。
+                // 连接失效（异常由读循环标记故障），换一条连接重试；
+                // ObjectDisposedException 走同一条路——刷新把旧池换掉时命令的载体就没了，
+                // 拓扑已经是新的，下一次 ResolveAsync 就能落到现役节点。
                 if (!MayResendOnDisconnect(write))
                 {
-                    throw WriteRetrySuppressed(new EndOfStreamException());
+                    throw WriteRetrySuppressed(ex);
                 }
 
                 // 主节点崩溃时旧池里的连接会整批断开：顺手刷新，下一次解析才可能落到新主。
@@ -462,12 +495,13 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         CancellationToken cancellationToken = default
     )
     {
+        ThrowIfDisposed();
         int slot = ComputeSlot(key);
         bool failoverRetried = false;
 
         for (int attempt = 0; attempt < 4; attempt++)
         {
-            RedisConnectionPool pool = await _router.ResolveAsync(write, slot, cancellationToken);
+            RedisConnectionPool pool = await _router.ResolveAsync(write || ServiceRouted(key), slot, cancellationToken);
 
             if (blocking)
             {
@@ -557,12 +591,12 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                 // 普通服务端错误：读循环按命令归属抛回，连接不受影响。
                 throw;
             }
-            catch (EndOfStreamException)
+            catch (Exception ex) when (ex is EndOfStreamException or ObjectDisposedException)
             {
-                // 连接失效（异常由读循环标记故障），换一条连接重试。
+                // 连接失效或整池被刷新替换：两种情况都换一次解析重试。
                 if (!MayResendOnDisconnect(write))
                 {
-                    throw WriteRetrySuppressed(new EndOfStreamException());
+                    throw WriteRetrySuppressed(ex);
                 }
 
                 await TryRefreshAfterFailoverAsync(cancellationToken);

@@ -149,8 +149,20 @@ public sealed partial class QuickRedisClient
     public async ValueTask<bool> ClientSetNameAsync(string name, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        _router.SetClientName(name);
-        return (await ExecuteAsync(["CLIENT", "SETNAME", name], string.Empty, true, cancellationToken)).ToBoolean();
+        if (name.Length > 128 || name.Any(char.IsWhiteSpace) || name.Any(char.IsControl))
+        {
+            throw new ArgumentException("客户端名不能含空白或控制字符且长度需 ≤128（服务端会拒绝这类名字）", nameof(name));
+        }
+
+        // 先让服务端确认接受，再落地池级覆盖：反过来（先覆盖再发命令）一旦服务端拒绝，
+        // 这条坏名字就永久留在 EffectiveEndPoint 上，此后每条新建连接都会在握手阶段失败。
+        bool applied = (await ExecuteAsync(["CLIENT", "SETNAME", name], string.Empty, true, cancellationToken)).ToBoolean();
+        if (applied)
+        {
+            _router.SetClientName(name);
+        }
+
+        return applied;
     }
 
     /// <summary>CLIENT GETNAME：读一条独占连接的名字（即池级命名是否已对新建连接生效）。</summary>

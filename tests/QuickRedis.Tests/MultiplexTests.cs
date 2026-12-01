@@ -160,6 +160,40 @@ public class MultiplexTests
         }
     }
 
+    /// <summary>
+    /// 回归（P0）：入队之后才抛的编码异常会在 _pending 里留下一条永不上网的孤儿命令，
+    /// 之后每条回复都会整体错位一格配给它——调用方拿到别人的结果，最后一条永远等。
+    /// 判据是"抛完还能在这条共享连接上正常配对"，所以每条都带超时，挂死即失败。
+    /// </summary>
+    [Fact]
+    public async Task failed_encoding_leaves_no_orphan_on_the_shared_connection()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.SingleConnection);
+        string[] keys = [.. Enumerable.Range(1, 5).Select(i => $"{Prefix}orphan{i}")];
+        try
+        {
+            foreach (string key in keys)
+            {
+                await client.SetAsync(key, key);
+            }
+
+            // null 元素让 RespWriter.Measure 抛 ArgumentNullException
+            await Assert.ThrowsAsync<ArgumentNullException>(async () =>
+                await client.MGetAsync(new[] { keys[0], null! }));
+
+            for (int i = 0; i < keys.Length; i++)
+            {
+                RedisValue value = await client.GetAsync(keys[i]).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(keys[i], value.ToString());
+            }
+        }
+        finally
+        {
+            await client.DelAsync(keys);
+        }
+    }
+
     [Fact]
     public async Task large_one_off_commands_interleaved_with_small_ones_keep_reply_order()
     {

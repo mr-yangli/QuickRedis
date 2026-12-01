@@ -215,11 +215,25 @@ internal sealed class RespReader(Stream stream)
             : result.AsValue();
     }
 
+    /// <summary>
+    /// 严格解析 RESP 的计数/长度行：只接受"整行就是一个十进制整数"。
+    /// Utf8Parser 默认允许尾部脏数据（"$12x" 会被读成 12），一旦帧头被这样吞掉，
+    /// 后面每一条命令都会拿到错位的回复——宁可当场判死这条连接。
+    /// </summary>
+    private static int ParseCount(ReadOnlySpan<byte> line, string what)
+    {
+        if (!Utf8Parser.TryParse(line, out int value, out int consumed) || consumed != line.Length)
+        {
+            throw new InvalidDataException($"RESP {what} 行不是合法整数：\"{Encoding.UTF8.GetString(line)}\"");
+        }
+
+        return value;
+    }
+
     private async ValueTask<RedisResult> ReadArrayAsync(CancellationToken cancellationToken)
     {
         int countLength = await ReadLineAsync(cancellationToken);
-        ReadOnlySpan<byte> countLine = _line.AsSpan(0, countLength);
-        Utf8Parser.TryParse(countLine, out int count, out _);
+        int count = ParseCount(_line.AsSpan(0, countLength), "数组长度");
         if (count < 0)
         {
             return new RedisResult(RedisValue.Null);
@@ -237,8 +251,7 @@ internal sealed class RespReader(Stream stream)
     private async ValueTask<RedisValue> ReadBulkAsync(CancellationToken cancellationToken)
     {
         int lengthLineLength = await ReadLineAsync(cancellationToken);
-        ReadOnlySpan<byte> lengthLine = _line.AsSpan(0, lengthLineLength);
-        Utf8Parser.TryParse(lengthLine, out int length, out _);
+        int length = ParseCount(_line.AsSpan(0, lengthLineLength), "批量长度");
         if (length < 0)
         {
             return RedisValue.Null;
@@ -391,8 +404,7 @@ internal sealed class RespReader(Stream stream)
     private RedisResult ReadArraySync(CancellationToken cancellationToken)
     {
         int countLength = ReadLineSync(cancellationToken);
-        ReadOnlySpan<byte> countLine = _line.AsSpan(0, countLength);
-        Utf8Parser.TryParse(countLine, out int count, out _);
+        int count = ParseCount(_line.AsSpan(0, countLength), "数组长度");
         if (count < 0)
         {
             return new RedisResult(RedisValue.Null);
@@ -410,8 +422,7 @@ internal sealed class RespReader(Stream stream)
     private RedisValue ReadBulkSync(CancellationToken cancellationToken)
     {
         int lengthLineLength = ReadLineSync(cancellationToken);
-        ReadOnlySpan<byte> lengthLine = _line.AsSpan(0, lengthLineLength);
-        Utf8Parser.TryParse(lengthLine, out int length, out _);
+        int length = ParseCount(_line.AsSpan(0, lengthLineLength), "批量长度");
         if (length < 0)
         {
             return RedisValue.Null;

@@ -778,7 +778,8 @@ public sealed partial class QuickRedisClient
             return 0;
         }
 
-        return (await ExecuteAsync(["TOUCH", .. keys], keys[0], true)).ToInt64();
+        // TOUCH 在服务器侧是 readonly fast，标成写会白占主节点
+        return (await ExecuteAsync(["TOUCH", .. keys], keys[0], false)).ToInt64();
     }
 
     /// <summary>

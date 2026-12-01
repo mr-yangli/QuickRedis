@@ -59,6 +59,16 @@ public sealed record RedisEndPoint(
             throw new ArgumentException($"主机名 \"{Host}\" 含空格或逗号，不合法{at}", nameof(Host));
         }
 
+        // 直接构造端点时容易把 HostAndPort 的 IPv6 形式原样塞进来（"Host = \"[::1]\""），
+        // 那样 HostAndPort 会再包一层变成 "[[::1]]:6379"，回连必然失败。Parse 会剥掉方括号，
+        // 构造函数不会，所以在这一层拦住。
+        if (Host.Contains('[', StringComparison.Ordinal) || Host.Contains(']', StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                $"主机名 \"{Host}\" 不应带 IPv6 方括号：写 \"::1\"，或用 RedisEndPoint.Parse(\"[{Host}]:port\") 让它自动剥离{at}",
+                nameof(Host));
+        }
+
         if (Port is < 1 or > 65535)
         {
             throw new ArgumentOutOfRangeException(nameof(Port), Port, $"端口需在 1-65535{at}");
@@ -75,10 +85,32 @@ public sealed record RedisEndPoint(
             throw new ArgumentOutOfRangeException(nameof(MinPoolSize), MinPoolSize, $"minPoolSize 不能为负{at}");
         }
 
+        if (MaxPoolSize < 1)
+        {
+            // 交给 SemaphoreSlim 抛 ArgumentOutOfRangeException 的话，用户看到的是看不懂的构造异常，
+            // 而不是"maxPoolSize 至少为 1"这种能直接照着改的提示。
+            throw new ArgumentOutOfRangeException(nameof(MaxPoolSize), MaxPoolSize, $"maxPoolSize 至少为 1{at}");
+        }
+
         if (MaxPoolSize < MinPoolSize)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(MaxPoolSize), MaxPoolSize, $"maxPoolSize 不能小于 minPoolSize（当前 minPoolSize={MinPoolSize}）{at}");
+        }
+
+        // 服务端会直接拒含空格/换行/超长的客户端名（ERR Client names cannot contain spaces...），
+        // 而握手失败会让**每条新建连接**都起不来——必须在解析期拦住，否则报错点离配置项极远。
+        if (ClientName is { Length: > 0 })
+        {
+            if (ClientName.Length > 128)
+            {
+                throw new ArgumentException($"name= 长度需 ≤128（当前 {ClientName.Length}）{at}", nameof(ClientName));
+            }
+
+            if (ClientName.Any(char.IsWhiteSpace) || ClientName.Any(c => c < 0x20))
+            {
+                throw new ArgumentException($"name= 不能含空格或控制字符（服务端会拒绝）：\"{ClientName}\"{at}", nameof(ClientName));
+            }
         }
 
         if (ConnectTimeoutMs < 0)

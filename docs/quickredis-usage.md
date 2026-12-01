@@ -34,6 +34,8 @@ IPv6 用方括号：`[::1]:6379`（`HostAndPort` 也会带方括号回显，便�
 
 - **Standalone**：单节点池。
 - **MasterReplica**：写命令走主；读命令在副本间轮询；无副本时读写都走主。
+- **服务/管理命令恒定由主节点应答**：判定口径是"路由键为空"——`INFO` / `DBSIZE` / `CONFIG` / `CLIENT` / `SLOWLOG` / `LATENCY` / `ACL` / `COMMAND` / `MEMORY` / `PUBSUB` / `SCRIPT` / `FUNCTION` / `SCAN` 这些都是节点本地命令，交给副本或随机节点应答只会得到局部答案（实测主从拓扑下 `InfoAsync` 连续 8 次都由副本回答，集群下 `DbSize` 只反映一个节点）。集群下"主节点"指持有槽 0 的那个主节点，需要**全节点聚合**请用 `ScanKeysAsync` 这类扇出接口，或逐节点 `Execute`。数据读照旧会轮询到副本。
+- **只读版命令用来把读打到副本**：`SORT_RO`（7.0+）、`GEOSEARCH`、`GEORADIUS_RO` / `GEORADIUSBYMEMBER_RO`（3.4+）。`SORT` 与 `GEORADIUS`/`GEORADIUSBYMEMBER` 因为有 `STORE` 变体，在服务器侧被标成 `write`（`COMMAND INFO sort` → `write denyoom movablekeys`），因此总是走主节点——不是客户端的选择。
 - **Sentinel**：向哨兵查询 `SENTINEL get-master-addr-by-name` 与 `SENTINEL slaves`，结果缓存 10 秒；缓存过期时重新发现，**切换期间不等缓存过期**——写命令打到刚降级的旧主（`-READONLY`）或已崩溃的旧主（连接失败）时立即刷新拓扑并按新主重试一次（150ms 节流）。演练实测：切换后新写落地从 7.9 s / 5.9 s 缩到 14 ms / 约 1.8 s，剩下的差距来自切换前就已发出、回复未回的在途命令（它们仍要等自己那条超时链）。
 - **Cluster**：CRC16/XMODEM 计算槽位（支持 `{hash-tag}`），`CLUSTER SLOTS` 建槽位映射并缓存 1 分钟；MOVED 更新映射并重试；ASK 仅本次请求带 `ASKING` 发往迁移目标节点（不改槽位映射）。最多重试 4 次。
 
@@ -55,9 +57,9 @@ IPv6 用方括号：`[::1]:6379`（`HostAndPort` 也会带方括号回显，便�
 | Cluster | ClusterInfo / ClusterNodes / Cluster Slots/Shards/KeySlot/CountKeysInSlot/GetKeysInSlot/Replicas/MyId（后两个按槽路由到持有节点） |
 | Bitmap | SetBit / GetBit / BitCount（含区间与 BIT\|BYTE）/ BitPos（含区间与 BIT\|BYTE）/ BitOp / BitField / BitFieldRo |
 | HyperLogLog | PfAdd / PfCount / PfMerge |
-| Geo | GeoAdd（含 NX/XX/CH）/ GeoDistance / GeoPos / GeoHash / GeoSearch（FROMLONLAT、FROMMEMBER、BYRADIUS、BYBOX）/ GeoSearchFromMember / GeoSearchByBox / GeoSearchStore / GeoRadius / GeoRadiusByMember / GeoRadiusStore |
+| Geo | GeoAdd（含 NX/XX/CH）/ GeoDistance / GeoPos / GeoHash / GeoSearch（FROMLONLAT、FROMMEMBER、BYRADIUS、BYBOX）/ GeoSearchFromMember / GeoSearchByBox / GeoSearchStore / GeoRadius / GeoRadiusByMember / GeoRadiusStore / GeoRadiusRo / GeoRadiusByMemberRo（只读版，可落副本） |
 | Stream | XAdd（含 MAXLEN/MINID 裁剪与 NOMKSTREAM）/ XLen / XRange / XRevRange / XRead / XReadGroup / XGroup Create/SetId/CreateConsumer/DelConsumer/Destroy / XAck / XDel / XTrim / XPending（摘要与明细）/ XClaim / XAutoClaim / XInfo Stream/Groups/Consumers / XSetId |
-| PubSub | Publish / Subscribe（频道 + 模式）/ PubSubChannels / PubSubNumSub / PubSubNumPat / SPublish / ShardSubscribe（SSUBSCRIBE，按频道槽建立已订阅的订阅者）/ SUnsubscribe / PubSubShardChannels / PubSubShardNumSub |
+| PubSub | Publish / Subscribe（频道 + 模式）/ SubscribeAndWait（等到服务端确认或拒绝）/ PubSubChannels / PubSubNumSub / PubSubNumPat / SPublish / ShardSubscribe（SSUBSCRIBE，按频道槽建立已订阅的订阅者）/ SUnsubscribe / PubSubShardChannels / PubSubShardNumSub；订阅者可读 `LastError` |
 | Transaction | BeginTransaction（可选 WATCH）/ Queue / Exec / Discard |
 | Pipeline | `PipelineAsync(IReadOnlyList<string[]>)` |
 | 原始直通 | `Execute` / `ExecuteInputs`（异步与同步都有，未封装的命令不必等版本） |
@@ -273,7 +275,7 @@ BenchmarkDotNet 0.16 InProcess，5 预热 + 10 迭代；数字为单次操作均
 
 ## 测试覆盖
 
-共 181 个测试方法（xunit.v3，双 TFM 跑满 362 例），分 23 册 + AOT 冒烟 + 集群/哨兵一键靶：
+共 193 个测试方法（xunit.v3，双 TFM 跑满 386 例），分 23 册 + AOT 冒烟 + 集群/哨兵一键靶：
 
 | 册 | 内容 |
 |---|---|
@@ -328,7 +330,11 @@ builder.Services.AddSingleton<IRedisClient>(sp =>
 - Redis 服务端错误 → `RedisServerException`，保留原始消息（如 `WRONGTYPE`），以命令为单位抛回；多路复用下同一连接上的其他并发命令不受影响。
 - 集群重定向 → 内部 `RedisRedirectException`，客户端自动处理 MOVED/ASK（ASK 的 `ASKING` 与命令同批原子写出），最多重试 4 次后抛 `RedisException`。
 - 连接断开 → 读循环把故障归到所有在途命令，命令侧换连接重试（写命令的重试可由 `RetryWritesOnDisconnect` 关掉）；取消不会破坏多路复用连接（独占连接上的取消仍丢弃连接）。
-- 客户端参数冲突（如 SET 的 KEEPTTL+NX、GETEX 的过期+PERSIST、LIMIT 缺半）→ `ArgumentException`，不发网络请求。
+- **协议错帧一律判死连接**：RESP 帧头必须是整行一个十进制整数（`$12x` 这种带尾部脏数据的写法以前会被 `Utf8Parser` 读成 12，把已经错位的流继续当成对齐的读下去），非法即 `InvalidDataException` 并判死该连接；独占连接上任何**非**服务端错误的读写失败同样判死——否则半条回复留在缓冲里，下一位借用者会接到错位的流。
+- **故障切换期间**：写命令打到刚降级的旧主（`-READONLY`，该错误确定意味着命令没生效）或已崩溃的旧主（连接失败）时，客户端强制刷新一次拓扑并按新主重试；被刷新替换掉的池抛出的 `ObjectDisposedException` 也按同一策略处理，不再直接抛给业务。
+- 服务端拒绝订阅（低版本无 `SSUBSCRIBE`、ACL `-NOPERM`、订阅数超限）→ 订阅者的 `LastError` 有值且 `IsAlive` 为 false；用 `SubscribeAndWaitAsync` / `ShardSubscribeAsync` 可以当场拿到异常，而不是得到一个静默空转的订阅者。
+- 客户端参数冲突（如 SET 的 KEEPTTL+NX、GETEX 的过期+PERSIST、LIMIT 缺半、`COUNT` 缺半的 ANY）→ `ArgumentException`，不发网络请求。
+- 释放之后再发命令 → `ObjectDisposedException`（客户端自己挡在命令入口，不会像以前那样把拓扑整份重建、漏掉新建的连接池与清扫定时器）。
 
 ## 已知限制
 

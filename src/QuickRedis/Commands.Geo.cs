@@ -150,6 +150,30 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     ) => GeoQueryAsync("GEORADIUSBYMEMBER", key, [member, Fmt(radius), unit], options, cancellationToken);
 
+    /// <summary>
+    /// GEORADIUS_RO：GEORADIUS 的只读版（Redis 3.4+），服务器侧标记为 readonly，
+    /// 因此可以落到副本应答；GEORADIUS 本身因为有 STORE 变体而被标成 write，主从/哨兵下只会走主节点。
+    /// </summary>
+    public ValueTask<GeoSearchResult[]> GeoRadiusRoAsync(
+        string key,
+        double longitude,
+        double latitude,
+        double radius,
+        string unit = "km",
+        GeoSearchOptions? options = null,
+        CancellationToken cancellationToken = default
+    ) => GeoQueryAsync("GEORADIUS_RO", key, [Fmt(longitude), Fmt(latitude), Fmt(radius), unit], options, cancellationToken);
+
+    /// <summary>GEORADIUSBYMEMBER_RO：GEORADIUSBYMEMBER 的只读版（Redis 3.4+），可在副本上执行。</summary>
+    public ValueTask<GeoSearchResult[]> GeoRadiusByMemberRoAsync(
+        string key,
+        string member,
+        double radius,
+        string unit = "km",
+        GeoSearchOptions? options = null,
+        CancellationToken cancellationToken = default
+    ) => GeoQueryAsync("GEORADIUSBYMEMBER_RO", key, [member, Fmt(radius), unit], options, cancellationToken);
+
     /// <summary>GEORADIUS … STORE：结果写入 destination，返回成员数。</summary>
     public async ValueTask<long> GeoRadiusStoreAsync(
         string destination,
@@ -167,7 +191,9 @@ public sealed partial class QuickRedisClient
             [key, Fmt(longitude), Fmt(latitude), Fmt(radius), unit],
             options,
             withOptions: false,
-            destination,
+            // 定槽按**源键**：GEORADIUS 的 keyspec 只声明 argv[1]，destination 不是这条命令的键。
+            // 按 destination 定槽会让命令落到不含源键的节点（集群下 CROSSSLOT 或多一次 MOVED）。
+            key,
             cancellationToken,
             storeDestination: destination
         );
@@ -187,13 +213,25 @@ public sealed partial class QuickRedisClient
     public ValueTask<RedisValue[]> BitFieldRoAsync(string key, IReadOnlyList<BitFieldOperation> operations, CancellationToken cancellationToken = default) =>
         BitFieldCoreAsync("BITFIELD_RO", key, operations, cancellationToken);
 
-    /// <summary>BITCOUNT 带索引单位（Redis 7.0+）：bitIndex=true 时 start/end 按位计，否则按字节。</summary>
-    public async ValueTask<long> BitCountAsync(string key, long start, long end, bool bitIndex, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["BITCOUNT", key, Fmt(start), Fmt(end), bitIndex ? "BIT" : "BYTE"], key, cancellationToken: cancellationToken)).ToInt64();
+    /// <summary>BITCOUNT 带索引单位：bitIndex=true 时 start/end 按位计（Redis 7.0+），false 时按字节且不写单位词，因此 5.0 也可用。</summary>
+    public async ValueTask<long> BitCountAsync(string key, long start, long end, bool bitIndex, CancellationToken cancellationToken = default)
+    {
+        // BYTE 本来就是服务端默认单位，写出来反而只有 7.0+ 认（5.0.14 直接 ERR syntax error）；
+        // 只有按位计才需要显式关键字。
+        string[] args = bitIndex
+            ? ["BITCOUNT", key, Fmt(start), Fmt(end), "BIT"]
+            : ["BITCOUNT", key, Fmt(start), Fmt(end)];
+        return (await ExecuteAsync(args, key, cancellationToken: cancellationToken)).ToInt64();
+    }
 
-    /// <summary>BITPOS 带索引单位（Redis 7.0+）。</summary>
-    public async ValueTask<long> BitPosAsync(string key, bool bit, long start, long end, bool bitIndex, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["BITPOS", key, bit ? "1" : "0", Fmt(start), Fmt(end), bitIndex ? "BIT" : "BYTE"], key, cancellationToken: cancellationToken)).ToInt64();
+    /// <summary>BITPOS 带索引单位：bitIndex=true 需 Redis 7.0+，false 时省略单位词以兼容低版本。</summary>
+    public async ValueTask<long> BitPosAsync(string key, bool bit, long start, long end, bool bitIndex, CancellationToken cancellationToken = default)
+    {
+        string[] args = bitIndex
+            ? ["BITPOS", key, bit ? "1" : "0", Fmt(start), Fmt(end), "BIT"]
+            : ["BITPOS", key, bit ? "1" : "0", Fmt(start), Fmt(end)];
+        return (await ExecuteAsync(args, key, cancellationToken: cancellationToken)).ToInt64();
+    }
 
     private async ValueTask<RedisValue[]> BitFieldCoreAsync(string command, string key, IReadOnlyList<BitFieldOperation> operations, CancellationToken cancellationToken)
     {
@@ -266,7 +304,9 @@ public sealed partial class QuickRedisClient
     )
     {
         string[] args = BuildGeoArgs(command, head, options, withOptions, storeDestination);
-        bool write = command == "GEOSEARCHSTORE" || (command == "GEORADIUS" && storeDestination is not null);
+        // GEORADIUS / GEORADIUSBYMEMBER 在服务器侧带 write 标志（因为有 STORE 变体），
+        // 标成读会在主从/哨兵拓扑下轮询到只读副本并恒报 -READONLY；只读版是 *_RO 变体。
+        bool write = command is "GEOSEARCHSTORE" or "GEORADIUS" or "GEORADIUSBYMEMBER";
         return ExecuteResultAsync(args, routeKey, write, false, cancellationToken);
     }
 
@@ -301,6 +341,12 @@ public sealed partial class QuickRedisClient
                 {
                     args.Add("ANY");
                 }
+            }
+            else if (options.Any)
+            {
+                // ANY 只能跟在 COUNT 之后；以前没有 COUNT 时它被静默丢掉，
+                // 调用方以为生效了（Redis 自己会报 syntax error，这里提前抛更好定位）。
+                throw new ArgumentException("GeoSearchOptions.Any 需要同时给出 Count", nameof(options));
             }
 
             if (withOptions)

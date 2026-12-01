@@ -69,7 +69,12 @@ public sealed partial class QuickRedisClient
             true,
             cancellationToken)).ToBoolean();
 
-    /// <summary>SET 扩展选项：XX / EXAT / PXAT / KEEPTTL / IDLE。</summary>
+    /// <summary>
+    /// SET 扩展选项：XX / EXAT / PXAT / KEEPTTL。
+    /// 没有 IDLE——SET 在各版本都没有这个关键字（7.4.9 实测 "v IDLE 5000"、"KEEPTTL IDLE 5000"、
+    /// "IDLE 5000 KEEPTTL"、"GET IDLE 5000" 四种写法一律 ERR syntax error），
+    /// 而 <c>OBJECT IDLETIME</c> 在该版本只读不写；空闲时长因此不可由客户端设定。
+    /// </summary>
     public async ValueTask<bool> SetAsync(string key, RedisValueInput value, SetOptions options, CancellationToken cancellationToken = default)
     {
         if (options.ExpireAt.HasValue && options.ExpireAtMs.HasValue)
@@ -206,10 +211,12 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
+        // SORT 在服务器侧带 write 标志（COMMAND INFO sort → write denyoom movablekeys，因为有 STORE 变体），
+        // 标成读会在主从/哨兵拓扑下轮询到只读副本并恒报 -READONLY。只读版是 SORT_RO（7.0+）。
         RedisResult result = await ExecuteResultAsync(
             BuildSortArgs("SORT", key, by, get, offset, count, alpha, desc, null),
             key,
-            false,
+            true,
             false,
             cancellationToken
         );

@@ -11,7 +11,7 @@ public sealed partial class QuickRedisClient
     // 这里按主节点扇出，逐个节点走完自己的游标，合并成一次完整遍历。
 
     /// <summary>
-    /// 遍历整个键空间（集群下自动扇出到全部主节点）。type 为 SCAN TYPE 过滤（Redis 7.0+）。
+    /// 遍历整个键空间（集群下自动扇出到全部主节点）。type 为 SCAN TYPE 过滤（Redis 6.0+，7.4 的 COMMAND DOCS 亦标注 6.0.0；5.0.14 会报 syntax error）。
     /// 游标按节点独立推进；遍历期间键空间变化仍遵循 SCAN 的弱保证（可能重复/漏掉并发增删的键）。
     /// </summary>
     public async IAsyncEnumerable<string> ScanKeysAsync(

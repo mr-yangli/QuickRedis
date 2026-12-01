@@ -16,14 +16,25 @@ public class DisconnectRetryTests
     private sealed class FakeRedis : IDisposable
     {
         private static readonly byte[] OkReply = "+OK\r\n"u8.ToArray();
+
+        /// <summary>声明 4 字节正文却只发 2 字节：读者会把下一条回复的头两字节当成终止符，从此错帧。</summary>
+        private static readonly byte[] MalformedBulkReply = "$4\r\nab\r\n"u8.ToArray();
+
+        /// <summary>本该回 4 段却只回 2 段：用来验证结构异常会被抛出来，而不是当成"没有待办"。</summary>
+        private static readonly byte[] ShortArrayReply = "*2\r\n:9\r\n:9\r\n"u8.ToArray();
+
         private readonly TcpListener _listener;
         private readonly int _dropAtCommandIndex;
+        private readonly int _malformedAtCommandIndex;
+        private readonly int _shortReplyAtCommandIndex;
         private readonly CancellationTokenSource _stop = new();
         private int _received;
 
-        public FakeRedis(int dropAtCommandIndex)
+        public FakeRedis(int dropAtCommandIndex, int malformedAtCommandIndex = -1, int shortReplyAtCommandIndex = -1)
         {
             _dropAtCommandIndex = dropAtCommandIndex;
+            _malformedAtCommandIndex = malformedAtCommandIndex;
+            _shortReplyAtCommandIndex = shortReplyAtCommandIndex;
             _listener = new TcpListener(IPAddress.Loopback, 0);
             _listener.Start();
             Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -80,6 +91,18 @@ public class DisconnectRetryTests
                         // 关键：命令已被"执行"，但回复永远不到——客户端只能靠策略决定是否重发。
                         client.Close();
                         return;
+                    }
+
+                    if (index == _malformedAtCommandIndex)
+                    {
+                        await stream.WriteAsync(MalformedBulkReply, 0, MalformedBulkReply.Length);
+                        continue;
+                    }
+
+                    if (index == _shortReplyAtCommandIndex)
+                    {
+                        await stream.WriteAsync(ShortArrayReply, 0, ShortArrayReply.Length);
+                        continue;
                     }
 
                     await stream.WriteAsync(OkReply, 0, OkReply.Length);
@@ -150,6 +173,69 @@ public class DisconnectRetryTests
         {
             _stop.Cancel();
             _listener.Stop();
+        }
+    }
+
+    /// <summary>
+    /// 独占连接只读了半条回复就失败时，必须判死而不是放回空闲池：
+    /// 池的接纳判据只看 socket 是否还连着，看不出协议已错帧，下一位借用者会拿到从中间开始的流。
+    /// （反向验证：把 SendResultSync/SendResultAsync 的 FailAll 摘掉，本用例稳定失败。）
+    /// </summary>
+    [Fact]
+    public async Task half_read_reply_faults_the_exclusive_connection_instead_of_pooling_it()
+    {
+        using FakeRedis fake = new(dropAtCommandIndex: -1, malformedAtCommandIndex: 2);
+        await using var client = QuickRedisClient.Standalone(fake.ConnectionString);
+
+        // 第 1 条正常，第 2 条收到半条回复（走独占租用的同步直通），第 3 条必须仍然干净
+        Assert.Equal("OK", client.Sync.Execute(string.Empty, false, "PING").AsValue().ToString());
+        await Assert.ThrowsAnyAsync<Exception>(async () =>
+            await Task.Run(() => client.Sync.Execute(string.Empty, false, "GET", "x")));
+
+        Assert.Equal("OK", client.Sync.Execute(string.Empty, false, "PING").AsValue().ToString());
+        Assert.Equal(3, fake.Received);
+    }
+
+    /// <summary>
+    /// XPENDING 摘要 / XAUTOCLAIM 收到结构异常的短回复时必须抛，不能返回"没有待办 / 已扫完"：
+    /// 消费者循环按游标和条数决定要不要继续，静默的空结果等于丢消息。
+    /// </summary>
+    [Fact]
+    public async Task malformed_xpending_summary_is_an_error_not_an_empty_result()
+    {
+        // 两条面各用一个假服务器：共用一个的话，命令序号会被前一次调用推走，注入点就不确定了
+        using FakeRedis asyncFake = new(dropAtCommandIndex: -1, shortReplyAtCommandIndex: 1);
+        await using (QuickRedisClient client = QuickRedisClient.Standalone(asyncFake.ConnectionString))
+        {
+            RedisException asyncError = await Assert.ThrowsAsync<RedisException>(async () => await client.XPendingAsync("s", "g"));
+            Assert.Contains("结构异常", asyncError.Message, StringComparison.Ordinal);
+        }
+
+        using FakeRedis syncFake = new(dropAtCommandIndex: -1, shortReplyAtCommandIndex: 1);
+        await using (QuickRedisClient client = QuickRedisClient.Standalone(syncFake.ConnectionString))
+        {
+            RedisException syncError = Assert.Throws<RedisException>(() => client.Sync.XPending("s", "g"));
+            Assert.Contains("结构异常", syncError.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task malformed_xautoclaim_reply_is_an_error_not_a_drained_cursor()
+    {
+        using FakeRedis asyncFake = new(dropAtCommandIndex: -1, shortReplyAtCommandIndex: 1);
+        await using (QuickRedisClient client = QuickRedisClient.Standalone(asyncFake.ConnectionString))
+        {
+            // 当成"游标已归零、没有条目"的话，消费者循环会就此收工并静默丢掉待认领的消息
+            RedisException asyncError = await Assert.ThrowsAsync<RedisException>(async () =>
+                await client.XAutoClaimAsync("s", "g", "c", 0, "0-0"));
+            Assert.Contains("结构异常", asyncError.Message, StringComparison.Ordinal);
+        }
+
+        using FakeRedis syncFake = new(dropAtCommandIndex: -1, shortReplyAtCommandIndex: 1);
+        await using (QuickRedisClient client = QuickRedisClient.Standalone(syncFake.ConnectionString))
+        {
+            RedisException syncError = Assert.Throws<RedisException>(() => client.Sync.XAutoClaim("s", "g", "c", 0, "0-0"));
+            Assert.Contains("结构异常", syncError.Message, StringComparison.Ordinal);
         }
     }
 

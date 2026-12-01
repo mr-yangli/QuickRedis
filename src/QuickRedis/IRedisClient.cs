@@ -606,6 +606,12 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
     /// <summary>GEORADIUSBYMEMBER：以已有成员为圆心。</summary>
     ValueTask<GeoSearchResult[]> GeoRadiusByMemberAsync(string key, string member, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
 
+    /// <summary>GEORADIUS_RO：只读版（3.4+）。GEORADIUS 因 STORE 变体被服务器标为 write，只读版才能落到副本。</summary>
+    ValueTask<GeoSearchResult[]> GeoRadiusRoAsync(string key, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>GEORADIUSBYMEMBER_RO：只读版（3.4+），可落到副本。</summary>
+    ValueTask<GeoSearchResult[]> GeoRadiusByMemberRoAsync(string key, string member, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
     /// <summary>GEORADIUS … STORE：结果写入 destination，返回成员数。</summary>
     ValueTask<long> GeoRadiusStoreAsync(string destination, string key, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
 
@@ -661,7 +667,7 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
     /// <summary>XTRIM：按 MAXLEN/MINID 裁剪流</summary>
     ValueTask<long> XTrimAsync(string key, long maxLen, bool approximate = true, CancellationToken cancellationToken = default);
 
-    /// <summary>XADD 带裁剪（MAXLEN/MINID，可带 ~ 与 LIMIT）与 NOMKSTREAM；流不存在且 noMkStream=true 时返回 nil。</summary>
+    /// <summary>XADD 带裁剪（MAXLEN/MINID，可带 ~ 与 LIMIT）与 NOMKSTREAM；流不存在且 noMkStream=true 时返回 nil。NOMKSTREAM/MINID/LIMIT 需 Redis 6.2+。</summary>
     ValueTask<RedisValue> XAddAsync(
         string key,
         IEnumerable<KeyValuePair<string, RedisValueInput>> entries,
@@ -888,7 +894,7 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
 
     /// <summary>
     /// 遍历整个键空间：集群下自动扇出到全部主节点逐槽走完游标（既有 <see cref="ScanAsync"/> 只打到一个节点）。
-    /// type 为 SCAN TYPE 过滤（Redis 7.0+）。
+    /// type 为 SCAN TYPE 过滤（Redis 6.0+）。
     /// </summary>
     IAsyncEnumerable<string> ScanKeysAsync(string? match = null, long count = 100, string? type = null, CancellationToken cancellationToken = default);
 
@@ -997,6 +1003,14 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
     ValueTask<QuickRedisSubscriber> ShardSubscribeAsync(
         string channel,
         Action<string, RedisValue> onMessage,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary>SUBSCRIBE 的等确认版本：服务端拒绝（ACL、订阅数上限、非法参数）时当场抛，而不是给一个静默空转的订阅者。</summary>
+    ValueTask<QuickRedisSubscriber> SubscribeAndWaitAsync(
+        IReadOnlyList<string> channels,
+        Action<string, RedisValue> onMessage,
+        Action<string, string, RedisValue>? onPatternMessage = null,
         CancellationToken cancellationToken = default
     );
 

@@ -158,7 +158,7 @@ if (syncPipe.Length != 2 || syncPipe[1].AsValue().ToString() != "PONG")
     Fail("sync pipeline reply order");
 }
 
-// 错误回复必须成为异常而不是污染流
+// 错误回复必须成为异常而不是污染流，且长行（>256B，读缓冲会换数组）要完整带出
 try
 {
     await client.GetAsync("wrongtype");
@@ -166,6 +166,10 @@ try
 }
 catch (RedisServerException ex) when (ex.RedisMessage.StartsWith("WRONGTYPE", StringComparison.Ordinal))
 {
+    if (ex.RedisMessage.Length < 420)
+    {
+        Fail($"long error reply was truncated to {ex.RedisMessage.Length} chars");
+    }
 }
 
 if (client.Sync.Get("long").ToString() != longText)
@@ -341,7 +345,11 @@ internal sealed class MiniRedis : IDisposable
             {
                 if (Key(args[1]) == "wrongtype")
                 {
-                    return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"u8.ToArray();
+                    // 故意超过 256B：错误回复的行长过 _line 初始容量会换数组，
+                    // 这是曾经把整条连接打死的求值顺序缺陷（RespReader 先绑定旧数组再取长度），
+                    // 冒烟必须走这条真实形状，否则短回复测不到。
+                    string detail = new string('x', 400);
+                    return Encoding.ASCII.GetBytes($"-WRONGTYPE Operation against a key holding the wrong kind of value {detail}\r\n");
                 }
 
                 return Bulk(_strings.GetValueOrDefault(Key(args[1])));

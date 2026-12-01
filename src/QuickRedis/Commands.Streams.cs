@@ -30,6 +30,9 @@ public sealed partial class QuickRedisClient
 
     /// <summary>
     /// XADD 带裁剪与 NOMKSTREAM：trim 给出 MAXLEN/MINID（可带 ~ 与 LIMIT），noMkStream=true 时流不存在则不创建（返回 nil）。
+    /// 版本门槛：NOMKSTREAM、MINID、LIMIT 都要 Redis <b>6.2+</b>——在 5.0/6.0 上 NOMKSTREAM 会被当成条目 ID，
+    /// 报的是 "Invalid stream ID specified as stream command argument"，跟真实原因毫无关系（实测 5.0.14）。
+    /// MAXLEN 本身自 5.0 起可用。
     /// </summary>
     public async ValueTask<RedisValue> XAddAsync(
         string key,
@@ -78,7 +81,9 @@ public sealed partial class QuickRedisClient
         RedisResult[] parts = result.IsArray ? result.AsArray() : [];
         if (parts.Length < 4)
         {
-            return new StreamPendingSummary(0, null, null, []);
+            // 结构不对就是协议错了。返回 Count=0 会让调用方以为"没有待确认"而丢消息，
+            // 宁可抛出来让人看见（真回复恒为 [count, min, max, [[consumer,count],…]]）。
+            throw new RedisException($"XPENDING 摘要回复结构异常（期望 4 段，实际 {parts.Length} 段）");
         }
 
         var consumers = new List<(string Consumer, long Count)>();
@@ -245,9 +250,11 @@ public sealed partial class QuickRedisClient
 
         RedisResult result = await ExecuteResultAsync([.. args], key, true, false, cancellationToken);
         RedisResult[] parts = result.IsArray ? result.AsArray() : [];
-        if (parts.Length < 2)
+        if (parts.Length < 2 || !parts[1].IsArray)
         {
-            return ("0-0", [], []);
+            // 绝不能当成"游标已归零、没有条目"：消费者循环 while(cursor!="0-0") 会就此收工并静默丢掉待认领的消息。
+            // 条目段必须是数组——真回复恒为 [cursor, entries[, deleted]]。
+            throw new RedisException($"XAUTOCLAIM 回复结构异常（期望至少 2 段且第二段为数组，实际 {parts.Length} 段）");
         }
 
         string[] deleted = parts.Length >= 3 && parts[2].IsArray

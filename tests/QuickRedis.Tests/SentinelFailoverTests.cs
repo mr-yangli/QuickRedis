@@ -100,8 +100,10 @@ public class SentinelFailoverTests
         Assert.True(await client.PingAsync());
         int dead = await MasterPortAsync(drill);
         Assert.True(await client.SetAsync(pre, "survive-crash"));
-        // 等这条写复制过去，否则"新主上有数据"就只是运气
-        await WaitValueAsync(drill, drill.MasterPort == dead ? drill.ReplicaPort : drill.MasterPort, pre, "survive-crash");
+        // 等这条写复制过去，否则"新主上有数据"就只是运气；复制没到就是靶的问题，不能记在客户端账上
+        Assert.True(
+            await WaitValueAsync(drill, drill.MasterPort == dead ? drill.ReplicaPort : drill.MasterPort, pre, "survive-crash"),
+            "切换前那次写没能在 15s 内复制到副本，演练靶本身不成立");
 
         Converged run = await WithTrafficAsync(
             client,
@@ -314,7 +316,7 @@ public class SentinelFailoverTests
         return (int)addr[1].AsValue().ToInt64();
     }
 
-    private static async Task WaitValueAsync(RedisSentinelServer.Drill drill, int port, string key, string expect)
+    private static async Task<bool> WaitValueAsync(RedisSentinelServer.Drill drill, int port, string key, string expect)
     {
         Stopwatch sw = Stopwatch.StartNew();
         while (sw.Elapsed < TimeSpan.FromSeconds(15))
@@ -322,11 +324,13 @@ public class SentinelFailoverTests
             await using QuickRedisClient direct = QuickRedisClient.Standalone(drill.Node(port));
             if ((await direct.GetAsync(key)).ToString() == expect)
             {
-                return;
+                return true;
             }
 
             await Task.Delay(100);
         }
+
+        return false;
     }
 
     private static async Task<bool> PortAliveAsync(int port)

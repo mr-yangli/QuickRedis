@@ -659,6 +659,50 @@ public class CommandTests
         Assert.Equal(0, ShardSubscribers(client, channel));
     }
 
+    /// <summary>
+    /// 订阅被服务端拒绝时必须当场抛：低版本没有 SSUBSCRIBE 时，接收循环以前会把那条 -ERR
+    /// 当成"非数组回复"跳过，调用方拿到一个 IsAlive=True 却永远收不到消息的订阅者。
+    /// </summary>
+    [Fact]
+    public async Task shard_subscribe_reports_rejection_instead_of_running_silent()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string channel = Prefix + "shard.reject";
+
+        try
+        {
+            await using QuickRedisSubscriber subscriber = await client.ShardSubscribeAsync(
+                channel,
+                (_, _) => { });
+            Assert.True(subscriber.IsAlive);
+            Assert.Null(subscriber.LastError);
+        }
+        catch (RedisServerException ex)
+        {
+            // Redis < 7.0：报错本身可接受，关键是不能静默
+            Assert.Contains("unknown command", ex.Message, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    /// <summary>SubscribeAndWaitAsync：确认到位才返回，且后续消息照常投递。</summary>
+    [Fact]
+    public async Task subscribe_and_wait_returns_only_after_confirmation()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string channel = Prefix + "chan.wait";
+        var got = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using QuickRedisSubscriber subscriber = await client.SubscribeAndWaitAsync(
+            [channel], (ch, body) => got.TrySetResult($"{ch}|{body}"));
+
+        Assert.True(subscriber.IsAlive);
+        Assert.Null(subscriber.LastError);
+        Assert.True(await client.PublishAsync(channel, "confirmed") >= 1);
+        Assert.Equal($"{channel}|confirmed", await got.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
     /// <summary>PUBSUB SHARDNUMSUB 返回 频道/数量 交替的扁平数组，这里取该频道的订阅者数。</summary>
     private static long ShardSubscribers(QuickRedisClient client, string channel)
     {

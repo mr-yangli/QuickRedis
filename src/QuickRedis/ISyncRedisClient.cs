@@ -593,6 +593,12 @@ public interface ISyncRedisClient : IRedisSerializationProvider
     /// <summary>GEORADIUSBYMEMBER。</summary>
     GeoSearchResult[] GeoRadiusByMember(string key, string member, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
 
+    /// <summary>GEORADIUS_RO：只读版（3.4+），主从/哨兵下可落到副本。</summary>
+    GeoSearchResult[] GeoRadiusRo(string key, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>GEORADIUSBYMEMBER_RO：只读版（3.4+），主从/哨兵下可落到副本。</summary>
+    GeoSearchResult[] GeoRadiusByMemberRo(string key, string member, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
     /// <summary>GEORADIUS … STORE。</summary>
     long GeoRadiusStore(string destination, string key, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
 
@@ -648,7 +654,7 @@ public interface ISyncRedisClient : IRedisSerializationProvider
     /// <summary>XTRIM：按 MAXLEN/MINID 裁剪流</summary>
     long XTrim(string key, long maxLen, bool approximate = true, CancellationToken cancellationToken = default);
 
-    /// <summary>XADD 带裁剪与 NOMKSTREAM；流不存在且 noMkStream=true 时返回 nil。</summary>
+    /// <summary>XADD 带裁剪与 NOMKSTREAM；流不存在且 noMkStream=true 时返回 nil。NOMKSTREAM/MINID/LIMIT 需 Redis 6.2+。</summary>
     RedisValue XAdd(string key, IEnumerable<KeyValuePair<string, RedisValueInput>> entries, string? id, StreamTrimOptions? trim, bool noMkStream = false, CancellationToken cancellationToken = default);
 
     /// <summary>XTRIM 按 MAXLEN/MINID 裁剪（MINID/LIMIT 需 Redis 6.2+）。</summary>

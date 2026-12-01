@@ -313,9 +313,18 @@ internal sealed class RedisConnection : IAsyncDisposable
             inline = idle && _burstScore == 0;
             pending = PendingCommand.Lease(!idle);
             _pending.Enqueue(pending);
-            // byte[] 路径（同步回退）绕过 accum：先冲刷，保住与 _pending 一致的线上序。
-            FlushAccumulatedLocked();
-            _unsent.Enqueue(new WriteSegment(command, command.Length, pooled: false));
+            try
+            {
+                // byte[] 路径（同步回退）绕过 accum：先冲刷，保住与 _pending 一致的线上序。
+                FlushAccumulatedLocked();
+                _unsent.Enqueue(new WriteSegment(command, command.Length, pooled: false));
+            }
+            catch (Exception ex)
+            {
+                // 同 EnqueueEncoded：入队后失败会留下永不上网的孤儿命令，只能判死整条连接。
+                FailAll(ex);
+                throw;
+            }
         }
 
         return (pending, inline);
@@ -324,6 +333,10 @@ internal sealed class RedisConnection : IAsyncDisposable
     // string / RedisValueInput 参数：在入队锁内直接编码进共享写缓冲，段满或换段时才段落化。
     private (PendingCommand Pending, bool Inline) EnqueueEncoded(string[] arguments)
     {
+        // Measure 必须在入队之前算：它对 null 元素抛 ArgumentNullException，
+        // 而 _pending 里只要留下一条没有字节上网的孤儿，之后每条回复都会整体错位一格配给它
+        // （调用方拿到别人的结果，最后一条永远等）。参数错误属于调用方，不该顺带打死连接。
+        int needed = RespWriter.Measure(arguments);
         PendingCommand pending;
         bool inline;
         lock (_enqueueLock)
@@ -335,21 +348,27 @@ internal sealed class RedisConnection : IAsyncDisposable
             inline = idle && _burstScore == 0;
             pending = PendingCommand.Lease(!idle);
             _pending.Enqueue(pending);
-
-            int needed = RespWriter.Measure(arguments);
-            if (needed > LargeCommandBytes)
+            try
             {
-                // 大命令（如大 value 写入）：一次性精确缓冲单独成段，避免在锁内做长拷贝。
-                // 必须先冲刷 accum：one-off 段直写 _unsent，若 accum 尚有先入队命令未段落化，
-                // 线上字节序会乱于 _pending 序（回复错位配对）。
-                FlushAccumulatedLocked();
-                byte[] oneOff = RespWriter.Encode(arguments);
-                _unsent.Enqueue(new WriteSegment(oneOff, oneOff.Length, pooled: false));
-                return (pending, inline);
-            }
+                if (needed > LargeCommandBytes)
+                {
+                    // 大命令（如大 value 写入）：一次性精确缓冲单独成段，避免在锁内做长拷贝。
+                    // 必须先冲刷 accum：one-off 段直写 _unsent，若 accum 尚有先入队命令未段落化，
+                    // 线上字节序会乱于 _pending 序（回复错位配对）。
+                    FlushAccumulatedLocked();
+                    byte[] oneOff = RespWriter.Encode(arguments);
+                    _unsent.Enqueue(new WriteSegment(oneOff, oneOff.Length, pooled: false));
+                    return (pending, inline);
+                }
 
-            EnsureAccumCapacityLocked(needed);
-            _accumLength += RespWriter.EncodeInto(_accumBuffer.AsSpan(_accumLength), arguments);
+                EnsureAccumCapacityLocked(needed);
+                _accumLength += RespWriter.EncodeInto(_accumBuffer.AsSpan(_accumLength), arguments);
+            }
+            catch (Exception ex)
+            {
+                FailAll(ex);
+                throw;
+            }
         }
 
         return (pending, inline);
@@ -357,6 +376,7 @@ internal sealed class RedisConnection : IAsyncDisposable
 
     private (PendingCommand Pending, bool Inline) EnqueueEncoded(RedisValueInput[] arguments)
     {
+        int needed = RespWriter.MeasureInputs(arguments);
         PendingCommand pending;
         bool inline;
         lock (_enqueueLock)
@@ -368,19 +388,26 @@ internal sealed class RedisConnection : IAsyncDisposable
             inline = idle && _burstScore == 0;
             pending = PendingCommand.Lease(!idle);
             _pending.Enqueue(pending);
-
-            int needed = RespWriter.MeasureInputs(arguments);
-            if (needed > LargeCommandBytes)
+            try
             {
-                // 同上：直写 _unsent 前先冲刷 accum，保住线上字节序与 _pending 序一致。
-                FlushAccumulatedLocked();
-                byte[] oneOff = RespWriter.EncodeInputs(arguments);
-                _unsent.Enqueue(new WriteSegment(oneOff, oneOff.Length, pooled: false));
-                return (pending, inline);
-            }
+                // 同上：入队之后只剩分配可能失败（OOM），一旦失败同样必须判死连接而不是留下孤儿。
+                if (needed > LargeCommandBytes)
+                {
+                    // 同上：直写 _unsent 前先冲刷 accum，保住线上字节序与 _pending 序一致。
+                    FlushAccumulatedLocked();
+                    byte[] oneOff = RespWriter.EncodeInputs(arguments);
+                    _unsent.Enqueue(new WriteSegment(oneOff, oneOff.Length, pooled: false));
+                    return (pending, inline);
+                }
 
-            EnsureAccumCapacityLocked(needed);
-            _accumLength += RespWriter.EncodeInputsInto(_accumBuffer.AsSpan(_accumLength), arguments);
+                EnsureAccumCapacityLocked(needed);
+                _accumLength += RespWriter.EncodeInputsInto(_accumBuffer.AsSpan(_accumLength), arguments);
+            }
+            catch (Exception ex)
+            {
+                FailAll(ex);
+                throw;
+            }
         }
 
         return (pending, inline);
@@ -675,6 +702,15 @@ internal sealed class RedisConnection : IAsyncDisposable
             RedisResult result = _reader!.ReadSync(cancellationToken);
             return result.IsError ? throw new RedisServerException(result.ErrorMessage!) : result;
         }
+        catch (Exception ex) when (ex is not RedisServerException)
+        {
+            // 写一半或读一半就失败时，这条连接的字节流可能已经错帧：必须判死，
+            // 否则 IsConnected 仍是 true（socket 还开着），ReturnSync 会把它当成健康连接放回空闲池，
+            // 下一位借用者拿到的是从中间开始的回复。
+            // RedisServerException 不在此列——那是一条完整读完的错误回复，流仍然对齐。
+            FailAll(ex);
+            throw;
+        }
         finally
         {
             if (restoreTimeout)
@@ -695,6 +731,12 @@ internal sealed class RedisConnection : IAsyncDisposable
             await WriteAsync(command, cancellationToken);
             RedisResult result = await _reader!.ReadAsync(cancellationToken);
             return result.IsError ? throw new RedisServerException(result.ErrorMessage!) : result;
+        }
+        catch (Exception ex) when (ex is not RedisServerException)
+        {
+            // 同同步面：流可能错帧，判死后才允许出池。
+            FailAll(ex);
+            throw;
         }
         finally
         {
@@ -988,12 +1030,30 @@ internal sealed class RedisConnection : IAsyncDisposable
             return;
         }
 
-        _gate.Dispose();
-        _wake.Dispose();
-        _loopCts.Dispose();
+        // 必须先取消再 Dispose：SemaphoreSlim.Dispose 和 CancellationTokenSource.Dispose 都不会唤醒
+        // 已挂在 WaitAsync 上的读写循环，只 Dispose 会让每条多路复用连接留下一个永久挂起的任务
+        //（容器只调同步 Dispose 的框架正是这条路径）。同步释放不能 await 循环收尾——那会在调用方
+        // 持锁的线程上死锁——所以靠取消让它们自己退出。
+        _loopCts.Cancel();
         _stream?.Dispose();
         _client?.Dispose();
         FailAll(new ObjectDisposedException(nameof(RedisConnection)));
+        DisposeQuietly(_gate);
+        DisposeQuietly(_writeGate);
+        DisposeQuietly(_wake);
+        _loopCts.Dispose();
+    }
+
+    /// <summary>与刚被唤醒的循环抢释放会抛 ObjectDisposedException，这里吞掉：目标本来就是让它释放。</summary>
+    private static void DisposeQuietly(SemaphoreSlim semaphore)
+    {
+        try
+        {
+            semaphore.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     public async ValueTask DisposeAsync()

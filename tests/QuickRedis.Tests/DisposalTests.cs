@@ -1,3 +1,4 @@
+using System.Reflection;
 using QuickRedis.Internal;
 
 namespace QuickRedis.Tests;
@@ -82,7 +83,30 @@ public class DisposalTests
         ObjectDisposedException error = await Assert.ThrowsAsync<ObjectDisposedException>(
             async () => await client.GetAsync("dispose:probe")
         );
-        Assert.Contains(nameof(RedisConnectionPool), error.Message, StringComparison.Ordinal);
+        // 命令面现在先查客户端自己的释放标记：报错主体是客户端，而不是"某个池被释放了"这种间接线索
+        Assert.Contains(nameof(QuickRedisClient), error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 回归（审查 #16）：释放之后发命令不得把拓扑整份重建。以前只有池自己报 ObjectDisposedException，
+    /// 而路由器的 ResolveAsync 会重新发现并新建池——这些新池再没人持有，二次 Dispose 又被幂等门挡掉。
+    /// </summary>
+    [Fact]
+    public async Task disposed_client_does_not_rebuild_the_topology()
+    {
+        await RedisClusterServer.SkipUnlessAvailableAsync();
+        QuickRedisClient client = QuickRedisClient.Cluster(RedisClusterServer.Nodes);
+        Assert.True(await client.PingAsync());
+        ClusterRouter router = (ClusterRouter)client.RouterForDiagnostics;
+        Assert.True(router.PoolCountForDiagnostics >= 1, "运行期间应至少持有一个节点池");
+
+        await client.DisposeAsync();
+        Assert.Equal(0, router.PoolCountForDiagnostics);
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await client.GetAsync("dispose:probe"));
+        Assert.Equal(0, router.PoolCountForDiagnostics);
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await client.SetAsync("dispose:probe", "1"));
+        Assert.Equal(0, router.PoolCountForDiagnostics);
     }
 
     [Fact]
@@ -100,5 +124,40 @@ public class DisposalTests
 
         Assert.Equal(0, pool.IdleExclusiveCount);
         Assert.Equal(0, pool.SharedConnectionCount);
+    }
+
+    /// <summary>
+    /// 回归（审查 #15）：同步释放必须唤醒读写循环。旧实现只 Dispose 了 CTS 与信号量——
+    /// 两者都不会叫醒已挂在 WaitAsync 上的等待者——于是"容器只调同步 Dispose"这条路径上，
+    /// 每条多路复用连接都留下一个永久挂起的任务（连接数看起来是 0，任务还在）。
+    /// </summary>
+    [Fact]
+    public async Task sync_dispose_wakes_the_multiplexed_loops()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using QuickRedisClient client = QuickRedisClient.Standalone(ConnectionString());
+        Assert.True(await client.PingAsync());
+        // 并发压一下：空闲单发走的是调用方直写的内联路径，写循环可能压根没启动，
+        // 那样本用例就只是在测"没有任务要唤醒"，毫无意义。
+        await Task.WhenAll(Enumerable.Range(0, 16).Select(i => client.SetAsync($"dispose:loop-{i}", "v").AsTask()));
+        await client.DelAsync([.. Enumerable.Range(0, 16).Select(i => $"dispose:loop-{i}")]);
+
+        RedisConnectionPool pool = ((StandaloneRouter)client.RouterForDiagnostics).Pool;
+        var shared = (System.Collections.IList)typeof(RedisConnectionPool)
+            .GetField("_shared", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(pool)!;
+        FieldInfo ctsField = typeof(RedisConnection).GetField("_loopCts", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        // 先抓令牌副本（CTS 一旦 Dispose 就再也读不到状态）：本用例要钉的正是"同步释放有没有取消循环"，
+        // 而不是"循环任务有没有被调度完"——后者在全量并发下受线程池排队影响，测出来是假 flake。
+        var tokens = shared.Cast<RedisConnection>()
+            .Select(c => ((CancellationTokenSource)ctsField.GetValue(c)!).Token)
+            .ToArray();
+        Assert.NotEmpty(tokens);
+        Assert.All(tokens, token => Assert.False(token.IsCancellationRequested, "释放前令牌不应已取消"));
+
+        client.Dispose();
+
+        Assert.All(tokens, token => Assert.True(token.IsCancellationRequested, "同步释放没有取消循环令牌：读写循环会被留在 WaitAsync 上永久挂起"));
     }
 }
