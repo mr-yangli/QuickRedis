@@ -182,4 +182,48 @@ public class CoreTests
         await Assert.ThrowsAsync<ArgumentException>(() =>
             client.BitPosAsync("k", true, start: 0).AsTask());
     }
+
+    /// <summary>
+    /// 回归：超过 _line 初始容量（256B）的错误回复曾让读循环按旧数组切新长度而抛
+    /// ArgumentOutOfRangeException，整条连接被打死（真实触发源：RDB 落盘失败后的长 -MISCONF 文本）。
+    /// 异步/同步两条读取路径都要保住流对齐，后续命令不受影响。
+    /// </summary>
+    [Fact]
+    public async Task long_error_reply_keeps_stream_aligned_and_connection_healthy()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+
+        const string Script = "return redis.error_reply(string.rep('x', 400))";
+        string longText = new('x', 400);
+
+        RedisServerException asyncError = await Assert.ThrowsAsync<RedisServerException>(
+            async () => await client.EvalAsync(Script));
+        Assert.Contains(longText, asyncError.RedisMessage, StringComparison.Ordinal);
+
+        RedisServerException syncError = Assert.Throws<RedisServerException>(() => client.Sync.Eval(Script));
+        Assert.Contains(longText, syncError.RedisMessage, StringComparison.Ordinal);
+
+        string key = $"qr:core:{Environment.ProcessId}:longerr";
+        try
+        {
+            Assert.True(await client.SetAsync(key, "v"));
+
+            // 多路复用下长错误与正常命令交错：正常命令必须全部拿到自己的应答。
+            Task[] errors = Enumerable.Range(0, 8)
+                .Select(_ => (Task)Assert.ThrowsAsync<RedisServerException>(async () => await client.EvalAsync(Script)))
+                .ToArray();
+            Task<RedisValue>[] reads = Enumerable.Range(0, 8)
+                .Select(_ => client.GetAsync(key).AsTask())
+                .ToArray();
+            await Task.WhenAll(errors.Concat(reads));
+
+            Assert.All(reads, t => Assert.Equal("v", t.Result.ToString()));
+            Assert.True(await client.PingAsync());
+        }
+        finally
+        {
+            await client.DelAsync(key);
+        }
+    }
 }

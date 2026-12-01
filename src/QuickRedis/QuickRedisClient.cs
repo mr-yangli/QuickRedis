@@ -103,6 +103,16 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         RedisDeserializeDelegate deserialize =
             options.Deserialize ?? throw new ArgumentException("Deserialize 委托不能为 null", nameof(options));
 
+        if (options.Topology == RedisTopology.Cluster
+            && (options.Primary.Database != 0 || options.Replicas.Any(r => r.Database != 0)))
+        {
+            // 集群节点只有 db0 且直接拒绝 SELECT（"SELECT is not allowed in cluster mode"），
+            // 带 defaultDatabase 会在握手阶段失败，故入口即报错，不留到连上才发现。
+            throw new ArgumentException(
+                "集群模式只支持 db0：请把 defaultDatabase 设为 0（Redis 集群节点会拒绝 SELECT）。",
+                nameof(options));
+        }
+
         ITopologyRouter router = options.Topology switch
         {
             RedisTopology.Standalone => new StandaloneRouter(new RedisConnectionPool(options.Primary)),

@@ -547,7 +547,9 @@ internal static class RedisSlot
     {
         int start = key.IndexOf((byte)'{');
         int close = start >= 0 ? key[(start + 1)..].IndexOf((byte)'}') : -1;
-        ReadOnlySpan<byte> effective = start >= 0 && close >= 0 ? key.Slice(start + 1, close) : key;
+        // close 是相对 start+1 的下标：为 0 表示 "{}" 空标签。Redis 规定空标签按整键取槽，
+        // 只有标签内至少一个字节才哈希标签内容（真值：foo{}bar → 14292，{} → 15257）。
+        ReadOnlySpan<byte> effective = start >= 0 && close > 0 ? key.Slice(start + 1, close) : key;
 
         ushort crc = 0;
         foreach (byte b in effective)

@@ -194,7 +194,10 @@ internal sealed class RespReader(Stream stream)
                 return new RedisResult(new RedisValue(CacheCommon(line)));
             case '-':
                 // 错误作为节点返回而不是抛出：多路复用读循环必须把错误归到具体命令，且保持流对齐。
-                return RedisResult.Error(Encoding.UTF8.GetString(_line.AsSpan(0, await ReadLineAsync(cancellationToken))));
+                // 必须先取长度再切 _line：ReadLineAsync 可能 Array.Resize 换掉数组，
+                // 而接收者 _line 在实参求值前就已绑定旧数组（长错误文本会按旧数组切新长度而越界）。
+                int errorLength = await ReadLineAsync(cancellationToken);
+                return RedisResult.Error(Encoding.UTF8.GetString(_line.AsSpan(0, errorLength)));
             case '$':
                 return new RedisResult(await ReadBulkAsync(cancellationToken));
             case '*':
@@ -214,7 +217,8 @@ internal sealed class RespReader(Stream stream)
 
     private async ValueTask<RedisResult> ReadArrayAsync(CancellationToken cancellationToken)
     {
-        ReadOnlySpan<byte> countLine = _line.AsSpan(0, await ReadLineAsync(cancellationToken));
+        int countLength = await ReadLineAsync(cancellationToken);
+        ReadOnlySpan<byte> countLine = _line.AsSpan(0, countLength);
         Utf8Parser.TryParse(countLine, out int count, out _);
         if (count < 0)
         {
@@ -232,7 +236,8 @@ internal sealed class RespReader(Stream stream)
 
     private async ValueTask<RedisValue> ReadBulkAsync(CancellationToken cancellationToken)
     {
-        ReadOnlySpan<byte> lengthLine = _line.AsSpan(0, await ReadLineAsync(cancellationToken));
+        int lengthLineLength = await ReadLineAsync(cancellationToken);
+        ReadOnlySpan<byte> lengthLine = _line.AsSpan(0, lengthLineLength);
         Utf8Parser.TryParse(lengthLine, out int length, out _);
         if (length < 0)
         {
@@ -365,7 +370,9 @@ internal sealed class RespReader(Stream stream)
                 ReadOnlySpan<byte> line = _line.AsSpan(0, lineLength);
                 return new RedisResult(new RedisValue(CacheCommon(line)));
             case '-':
-                return RedisResult.Error(Encoding.UTF8.GetString(_line.AsSpan(0, ReadLineSync(cancellationToken))));
+                // 与异步面同理：先取长度再切 _line，ReadLineSync 可能换掉数组。
+                int errorLength = ReadLineSync(cancellationToken);
+                return RedisResult.Error(Encoding.UTF8.GetString(_line.AsSpan(0, errorLength)));
             case '$':
                 return new RedisResult(ReadBulkSync(cancellationToken));
             case '*':
@@ -383,7 +390,8 @@ internal sealed class RespReader(Stream stream)
 
     private RedisResult ReadArraySync(CancellationToken cancellationToken)
     {
-        ReadOnlySpan<byte> countLine = _line.AsSpan(0, ReadLineSync(cancellationToken));
+        int countLength = ReadLineSync(cancellationToken);
+        ReadOnlySpan<byte> countLine = _line.AsSpan(0, countLength);
         Utf8Parser.TryParse(countLine, out int count, out _);
         if (count < 0)
         {
@@ -401,7 +409,8 @@ internal sealed class RespReader(Stream stream)
 
     private RedisValue ReadBulkSync(CancellationToken cancellationToken)
     {
-        ReadOnlySpan<byte> lengthLine = _line.AsSpan(0, ReadLineSync(cancellationToken));
+        int lengthLineLength = ReadLineSync(cancellationToken);
+        ReadOnlySpan<byte> lengthLine = _line.AsSpan(0, lengthLineLength);
         Utf8Parser.TryParse(lengthLine, out int length, out _);
         if (length < 0)
         {
