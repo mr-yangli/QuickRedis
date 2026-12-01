@@ -40,8 +40,8 @@ var masterReplica= QuickRedisClient.MasterReplica("master:6379", "replica1:6379"
 ## 特性
 
 - **四种拓扑**：单机、哨兵（自动发现主/从、故障切换刷新）、集群（CRC16 槽位、MOVED/ASK 重定向）、主从（写主读从、轮询）。
-- **AOT / trimming 干净**：RESP 编解码基于 `IBufferWriter<byte>` / `Span<byte>` / `Utf8Formatter`，无反射、无动态代码；库工程开启 `IsAotCompatible` 与 trim/single-file/AOT 分析器，Native AOT 冒烟真发布真运行。
-- **命令面**：String / Hash / List / Set / SortedSet（含 ZADD 修饰符、ZDIFF/ZUNION/ZINTER、字典序、阻塞弹出、ZMPOP）/ Stream（含 XPENDING/XCLAIM/XAUTOCLAIM/XINFO 与消费者组运维）/ Key（含过期条件、OBJECT、COPY 跨库）/ Script（含 FUNCTION/FCALL 与 EVALSHA 自动重载）/ Bitmap（含 BITFIELD）/ HyperLogLog / Geo（含 GEOSEARCH 全形状）/ Server / 管理面（SLOWLOG / ACL / CLIENT / COMMAND / LATENCY）/ PubSub（频道+模式，分片发布侧）/ Transaction（WATCH）/ Pipeline / SCAN 家族 + 集群扇出键空间遍历；未封装的命令走 `Execute` / `ExecuteInputs` 原始直通（异步同步都有）。
+- **AOT / trimming 干净**：RESP 编解码基于 `IBufferWriter<byte>` / `Span<byte>` / `Utf8Formatter`，无反射、无动态代码；库工程开启 `IsAotCompatible` 与 trim/single-file/AOT 分析器。Native AOT 冒烟不只"能发布能启动"：原生产物在进程内假 RESP 服务器上真跑一遍六种回复形态、异步+同步两条读取路径、管道保序、错误回复后的连接复用，以及默认序列化器的 enum / `Nullable<T>` 与自定义委托的复杂对象往返。
+- **命令面**：String / Hash / List / Set / SortedSet（含 ZADD 修饰符、ZDIFF/ZUNION/ZINTER、字典序、阻塞弹出、ZMPOP）/ Stream（含 XPENDING/XCLAIM/XAUTOCLAIM/XINFO 与消费者组运维）/ Key（含过期条件、OBJECT、COPY 跨库）/ Script（含 FUNCTION/FCALL、EVALSHA 自动重载与逐主节点预加载）/ Bitmap（含 BITFIELD）/ HyperLogLog / Geo（含 GEOSEARCH 全形状）/ Server / 管理面（SLOWLOG / ACL / CLIENT / COMMAND / LATENCY）/ PubSub（频道 + 模式 + 分片订阅 SSUBSCRIBE，按频道槽定节点）/ Transaction（WATCH）/ Pipeline / SCAN 家族 + 集群扇出键空间遍历；未封装的命令走 `Execute` / `ExecuteInputs` 原始直通（异步同步都有）。
 - **分布式锁**：`Acquire` / `AcquireAsync` 返回 `QuickRedisLock`，内置 2ms 起步带抖动指数退避（上限 50ms）、属主校验释放、看门狗续期、`HandleLostToken` 与 `IsLost`。
 - **二进制友好**：`RedisValueInput` 联合类型（string / byte[] / Memory / Span 隐式转换），二进制值无需中间字符串。
 - **可配置序列化**：核心零反射、零依赖；默认序列化器覆盖基本类型 + 枚举（按底层整数）+ `Nullable<T>`，空载荷一律视作缺失。复杂对象用 `RedisOptions.Serialize` / `Deserialize` 字节级委托接入任意序列化库，泛型便利方法同步异步成对共 32 个（`Get/Set/HGet/HSet/SetNx/SetEx/GetSet/GetDel/MGet/MSet/MSetNx/GetOrSet` + Hash 侧 `HSetNx/HMGet/HGetAll/HMSet` 等），不把序列化依赖塞进核心。
@@ -112,7 +112,7 @@ for (int i = 0; i < keys.Length; i += 100)
 ```bash
 dotnet build QuickRedis.slnx -c Release
 
-# 测试（双 TFM；本机 314 例：250 通过 / 64 跳过版本门控，默认本机 127.0.0.1:6379 db12）
+# 测试（双 TFM；本机 358 例：290 通过 / 68 跳过版本门控，默认本机 127.0.0.1:6379 db12）
 ./tests/QuickRedis.Tests/bin/Release/net11.0/QuickRedis.Tests.exe
 
 # 指向其它服务器（高版本命令按服务器版本自动跳过，低版本不会误报）
@@ -133,7 +133,7 @@ dotnet run -c Release -f net11.0 --project benchmarks/QuickRedis.Benchmarks -- -
 ./scripts/run-aot-smoke.ps1
 ```
 
-测试覆盖核心编解码、并发正确性、全命令族、多路复用、事务/订阅、释放与逐出、序列化、集群路由与扇出，以及业务场景（分布式锁、CAS、批量插入、大 value）；分十二册，详见使用文档"测试覆盖"与"已知限制"。基准内置 QuickRedis / SharpRedis 1.0.1 / FreeRedis 1.5.5 / StackExchange.Redis 3.4.35 / NewLife.Redis 7.0.2026.1024 五方对比、PING canary 与 EVAL 预编码 A/B（NewLife 显式管道读需 `FullPipeline=true`），数据以本机实测为准（见使用文档"性能实测"），未实测的性能结论不写入文档。
+测试覆盖核心编解码、并发正确性、全命令族、多路复用、事务/订阅、释放与逐出、序列化、集群路由与扇出，以及业务场景（分布式锁、CAS、批量插入、大 value）；分 22 册（含一条文档口径防漂移用例），详见使用文档"测试覆盖"与"已知限制"。基准内置 QuickRedis / SharpRedis 1.0.1 / FreeRedis 1.5.5 / StackExchange.Redis 3.4.35 / NewLife.Redis 7.0.2026.1024 五方对比、PING canary 与 EVAL 预编码 A/B（NewLife 显式管道读需 `FullPipeline=true`），数据以本机实测为准（见使用文档"性能实测"），未实测的性能结论不写入文档。
 
 ## 文档
 

@@ -2,6 +2,12 @@
 
 ## 10.4.0
 
+- **分片订阅补齐（SSUBSCRIBE / SUNSUBSCRIBE）**：此前分片 Pub/Sub 只有发布侧——`SPublish` 发出去的消息在客户端无处可收。新增 `ShardSubscribe(channel, onMessage)`：按频道名（含 hashtag 规则）算槽、在该槽所属**主节点**上建立常驻订阅连接，接收循环识别 `smessage` 后交给与 `message` 同一个回调。**一个订阅连接只服务一个分片**（Redis 自身的分片语义，不是客户端限制），跨分片需每个分片各建一个订阅者，文档已写明。Redis 7.0+；本机 5.0.14 靶按版本跳过，7.4.9 靶执行。
+- **逐主节点预加载 `ScriptLoadAllMasters` / `FunctionLoadAllMasters`（异步同步成对）**：`SCRIPT LOAD` 与 `FUNCTION LOAD` 都是节点本地状态，集群下只 LOAD 一处会让别的节点报 `NOSCRIPT` / `Unknown function`，而 `EvalSha(script…)` 的自动回退只补得上"回 NOSCRIPT 的那一台"。两个 helper 走 `ResolveAllMastersAsync` 扇出，返回各节点一致的 sha1 / 库名，不一致即抛（说明下发途中脚本被改动）。集群用例逐节点断言 `SCRIPT EXISTS` 为真、再用**不带脚本原文**的 EVALSHA 打跨槽键；反向验证：把 helper 退回单节点 LOAD，该用例稳定报"该主节点未缓存脚本"。脚本内容带 GUID，避免共享靶上的历史缓存让断言恒真。
+- **AOT 冒烟改为真跑编解码与序列化**：它此前只验"能发布能启动"，且槽位检查自己抄了一份 CRC16——那份副本永远通过，等于没测库里的实现。现在通过 `InternalsVisibleTo` 调库内 `RedisSlot`，断言 12 条真机槽位真值；并在**进程内假 RESP 服务器上真跑 socket**，覆盖 `+` / `:` / `$` / `*` / nil / `-ERR` 六种回复、异步与同步两条读取路径、两面管道保序、错误回复后连接仍可用、默认序列化器的 enum 与 `Nullable<T>`、自定义序列化委托的复杂对象往返。原生产物输出 `AOT OK slots=12 keys=8`，其中 8 正是假服务器收到的键数。
+- **槽位真值必须按原始 UTF-8 字节向服务器要（本轮踩到的口径错误）**：`redis-cli ... CLUSTER KEYSLOT 中文键` 会先把参数经控制台代码页转码，得到的是另一串字节的槽位——实测 `141`（错）vs `-x` 传原始 UTF-8 字节的 `3730`（对，且与库内实现一致）。写死真值时用 `printf '%s' 键 | redis-cli -x CLUSTER KEYSLOT`，或直接向客户端要（`ClusterTests` 的活库对账就是后者，多字节键已进列表）。
+- **文档口径防漂移**：新增 `DocConsistencyTests`，把 README / 使用文档 / 本版变更说明里的测试数量与册数对账反射发现数（此前 314 / 322 / 346 三套数字并存），并要求写死地址的用例就地标注「靶无关」。两条都做过反向验证：改回旧数字、去掉标注，用例即失败。`minPoolSize=0` 等校验口径同步修正见下。
+
 - **EvalSha 的 NOSCRIPT 重载改为直接发 EVAL**：原来先 `SCRIPT LOAD` 再重试 EVALSHA，但 SCRIPT LOAD 是**节点本地状态**，而我们按空键路由 → 集群下会 LOAD 到持有槽 0 的节点，而回 NOSCRIPT 的是持有该键槽的另一节点，重载恰好在其最有价值的场景里必然失败（新增集群用例做过反向验证：改回旧写法稳定报 `NOSCRIPT`）。EVAL 在应答的那台节点上执行并顺带把脚本写进它的缓存，一次往返、拓扑无关，因此不再需要 LOAD。同步面同改。
 - **同步 `HMSet` 与异步统一发 `HSET`**：同步面此前发 `HMSET`（自 Redis 4.0 起废弃，精简发行版会移除），且回复是 `+OK` 而非整数，两面同名不同命令。现在命令字一致，接口/实现注释同步改写；由于活库上两个命令字都能用、行为无差异，改用进程内假服务器记录实际命令词来钉住（`hmset_sends_hset_on_both_surfaces`）。
 - **MOVED/ASK 端点解析支持 IPv6**：`ParseEndPoint` 此前用 `Split(':', 2)`，把 `[::1]:7001` 解析成主机 `"["` + 端口解析失败回落 6379——集群节点以 IPv6 上报时重定向会连向不存在的端点；而 `HostAndPort` 又会把 IPv6 输出成带方括号的形式，两边不对称。现直接复用 `RedisEndPoint.Parse`（认方括号、同一套校验），不再各写一遍解析逻辑。
@@ -17,7 +23,7 @@
 - **不再在共享靶上制造全局副作用**：去掉 `SCRIPT FLUSH`（它会清掉整台服务器的脚本缓存，并与并行运行的 `ScriptingTests` 互相打断）改为用"从未加载过的 sha 必为 false"覆盖同一断言面；`FUNCTION DUMP → RESTORE` 的往返移除（DUMP 导出的是整台服务器所有函数库，APPEND 会因别人的库存在而报错、REPLACE 会覆盖别人的库），保留 DUMP 只读断言 + 按源码重载这条等价恢复路径，并在注释里写明 RESTORE 需要自管空服务器；`SLOWLOG RESET` 后不再断言长度为 0（并行的 1MB 大 value / KEYS 用例随时会写入新的慢查询条目），`LATENCY RESET` 不再断言返回 0（取决于靶上此前有无事件）。
 - **修掉测试自身的数据泄漏与恒真断言**：`MultiplexTests` 曾写入 1280 个键只删 1 个，且前缀含每次运行的 GUID，导致后续任何运行都无法清理——现全量删除并断言清干净；`ClusterTests` 的"单节点 SCAN ≤ 扇出结果"是恒真式，改为严格小于（否则扇出根本没被验证）；"随机槽必为空"改为断言指定键不在结果里（共享靶上随机槽很可能有别人的键）；`StreamTests` 的 `XLen <= 3` 恒真式改为按观测长度推导精确裁剪数。
 - **测试目标推导与清理补全**：`COPY 跨库`用例此前用字符串替换 `defaultDatabase=12`，任何不含该片面量靶配置都会让"写入目标库"与"读回库"分叉，现改为从解析出的端点推导邻库号，并把副本清理放进 `finally`；哨兵用例的门控从"哨兵可用"收紧为"副本也在"（否则 `ReplicaPools.Count >= 1` 是硬失败）。
-- **内网地址出包**：`192.168.0.228` 原先写在 `docs/quickredis-usage.md` 里，而该文件是 `PackageReadmeFile`、会被打进发布的 nupkg——现统一换成 `<host>` 占位。
+- **内网地址出包**：`docs/quickredis-usage.md` 里原先写死了一台内网测试机的私有地址，而该文件是 `PackageReadmeFile`、会被打进发布的 nupkg——现统一换成 `<host>` 占位（本条也不复述该地址：变更记录同样会进公开仓库）。
 
 - **公开成员 XML 注释补全，并摘掉 `CS1591` 屏蔽**：库工程此前用 `<NoWarn>CS1591</NoWarn>` 压掉"缺少 XML 注释"，而 `GenerateDocumentationFile` 是开着的——等于产出的包没有 IntelliSense 文档。现在 794 处缺注释的公开成员全部补齐（两个接口各 ~190、同步实现面 ~170，其余为值类型/联合类型成员、枚举值、构造与隐式转换运算符、释放方法），根 `Directory.Build.props` 不再屏蔽 `CS1591`，改由 `tests/` 与 `benchmarks/` 自己的 props 关闭（测试类不需要文档）。描述按 Redis 命令语义写，带版本门槛（如 `ZDIFF（6.2+）`）与坑位提示（如 `RedisValueInput` 的 span 构造会拷贝、`Keys`/`Scan` 是节点本地）。今后新增公开成员不写注释会直接编译失败。
 
@@ -50,7 +56,7 @@
   - 键/过期：`ExpireCondition`（NX/XX/GT/LT）+ 四个过期命令的条件重载、`SetOptions`（XX/EXAT/PXAT/KEEPTTL）、`SetGet`、`GetEx` 的 EXAT/PXAT、`Copy` 带 DB、`Object Encoding/IdleTime/RefCount/Freq`、`Memory Usage/Doctor/Stats`、`Sort` 与 `SortStore` 拆开（`SORT … STORE` 返回计数而非数组，混在一个返回类型里会丢结果）、`SortRo`、`Lcs`/`LcsIdx`、`Wait`、`FlushAll`、`SwapDb`。
   - 集群与分片：`ScanKeys`/`ScanKeysAsync`（IAsyncEnumerable）按主节点扇出——既有 `ScanAsync` 是节点本地命令，集群下只能看到一个节点的键；`CLUSTER SLOTS/SHARDS/KEYSLOT/COUNTKEYSINSLOT/GETKEYSINSLOT/REPLICAS/MYID`，其中 COUNT/GET 走新增的按槽路由通路（节点本地命令按空键路由会随机落点、只返回该节点份额）；`SPublish`、`PUBSUB SHARDCHANNELS/SHARDNUMSUB/NUMPAT`。`SSUBSCRIBE` 需要按槽分布的常驻订阅连接，属订阅者改造，本轮未做。
   - 管理面：`SLOWLOG GET/LEN/RESET`、`ACL WHOAMI/LIST/GETUSER/CAT`、`CLIENT LIST/ID/INFO/GETREDIR/UNBLOCK`、`COMMAND COUNT/INFO`、`LATENCY LATEST/HISTORY/RESET`。
-- **测试册新增 9 册**：ClusterTests、ScriptingTests、SortedSetTests、StreamTests、ListSetTests、GeoBitFieldTests、KeyAdminTests、AdminTests，加上既有各册共 322 例；本机 Windows 5.0.14 与 LAN 7.4.9 双靶验证，高版本命令按服务器版本动态跳过（本机 258 过 / 64 跳，7.4.9 全 161 过 0 跳）。
+- **测试册新增 10 册**：ClusterTests、ScriptingTests、SortedSetTests、StreamTests、ListSetTests、GeoBitFieldTests、KeyAdminTests、AdminTests、DisconnectRetryTests，加上既有各册共 358 例；本机 Windows 5.0.14 与 LAN 7.4.9 双靶验证，高版本命令按服务器版本动态跳过（本机 290 过 / 68 跳，7.4.9 全 179 过 0 跳，集群册打本机 7001-7003）。新增 `DocConsistencyTests` 把 README / 使用文档 / 本版变更说明里的测试数量与反射发现数对账（此前 314 / 322 / 346 三套数字并存），并要求写死地址的用例就地标注「靶无关」——否则 QUICKREDIS_TEST_CONNECTION 指到别处时跳过判断与被测服务器会分叉。
 - **哨兵与主从路径补覆盖**：此前 0 测试。新增 `SentinelTests`（主节点发现、写入落到真主——用直连同库核对、副本被发现、同步面走通、缺 masterName/哨兵节点时构造期报错）与 `MasterReplicaTests`（写落主池、读轮询到副本池——副本上可见复制后的值、无副本时读回退主池、多键命令）；`MasterReplicaRouter` / `SentinelRouter` 增加只读诊断访问器 `PrimaryPool` / `ReplicaPools` 作为读路由证据，不在热路径加计数器。一键靶脚本 `scripts/run-sentinel-tests.ps1`（起副本 6380 + 哨兵 26379，`-Stop` 只关自己拉起的节点）与 `scripts/run-cluster-tests.ps1`（起三主集群 7001-7003）。真实故障切换演练需关停主节点、会影响同靶其它用例，未纳入常规册，已写进"已知限制"。
 
 ## 10.3.1

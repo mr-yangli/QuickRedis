@@ -65,15 +65,49 @@ public class ClusterTests
         await using var client = QuickRedisClient.Cluster(RedisClusterServer.Nodes);
 
         // 空标签 "{}" 必须按整键取槽（Redis 规则），非空标签取标签内容，多个标签只认第一个。
+        // 多字节键留在列表里：这里是直接向服务器要真值，能钉住"按 UTF-8 字节哈希"这一点
+        //（离线断言里的同类真值见 AOT 冒烟，redis-cli 直接传 CJK 会被控制台代码页转码而不可信）。
         string[] keys =
         [
             "foo{}bar", "{}", "a{b}c{d}", "user:{1000}:profile", "foo{bar}",
             "{x}", "a{}b{c}", "abc", "", "{", "a{", "a}", "中文{标签}键",
+            "中文键", "emoji-\U0001F600",
         ];
 
         foreach (string key in keys)
         {
             Assert.Equal(ServerSlot(client, key), SlotOf(key));
+        }
+    }
+
+    /// <summary>
+    /// 逐主节点 SCRIPT LOAD 的真集群证据：每个节点的 SCRIPT EXISTS 都为真，
+    /// 且**不带脚本原文**的 EVALSHA 在跨槽键上不会报 NOSCRIPT。
+    /// （反向验证过：把 helper 换成单节点 ScriptLoadAsync 后，本用例稳定报 NOSCRIPT。）
+    /// </summary>
+    [Fact]
+    public async Task cluster_script_load_all_masters_primes_every_node()
+    {
+        await RedisClusterServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Cluster(RedisClusterServer.Nodes);
+        // 脚本必须每次唯一：共享靶上同名脚本早被前一轮缓存了，固定内容会让本用例永远通过。
+        string script = $"return 7 -- {Guid.NewGuid():N}";
+        string sha = await client.ScriptLoadAllMastersAsync(script);
+        Assert.Equal(40, sha.Length);
+
+        ITopologyRouter router = (ITopologyRouter)client.RouterForDiagnostics;
+        IReadOnlyList<RedisConnectionPool> masters = await router.ResolveAllMastersAsync();
+        Assert.True(masters.Count >= 2, $"集群应有至少两个主节点，实际 {masters.Count}");
+        foreach (RedisConnectionPool pool in masters)
+        {
+            RedisResult reply = await pool.SendAsync(RespWriter.Encode("SCRIPT", "EXISTS", sha));
+            Assert.True(reply.AsArray()[0].AsValue().ToBoolean(), "该主节点未缓存脚本");
+        }
+
+        // 脚本只 return 常量，不会创建路由键，因此无需清理
+        for (int i = 0; i < 16; i++)
+        {
+            Assert.Equal(7, (await client.EvalShaAsync(sha, [$"{Prefix}sha:{i}"], [])).ToInt64());
         }
     }
 
@@ -191,7 +225,7 @@ public class ClusterTests
     {
         // 集群节点直接拒绝 SELECT，带 defaultDatabase 会在握手阶段失败，故入口即报错（无需服务器）。
         ArgumentException fromFactory = Assert.Throws<ArgumentException>(
-            () => QuickRedisClient.Cluster("127.0.0.1:7001,defaultDatabase=12"));
+            () => QuickRedisClient.Cluster("127.0.0.1:7001,defaultDatabase=12")); // 靶无关：构造期即抛，不连服务器
         Assert.Contains("db0", fromFactory.Message, StringComparison.Ordinal);
 
         var options = new RedisOptions

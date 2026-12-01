@@ -14,5 +14,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="QuickRedis.Tests" />
     <InternalsVisibleTo Include="QuickRedis.Benchmarks" />
+    <!-- AOT 冒烟要跑库内 CRC16，而不是自己抄一份（抄的那份永远通过，等于没测） -->
+    <InternalsVisibleTo Include="QuickRedis.Tests.AotSmoke" />
   </ItemGroup>
 </Project>

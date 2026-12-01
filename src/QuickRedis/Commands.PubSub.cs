@@ -26,6 +26,36 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>
+    /// SSUBSCRIBE（Redis 7.0+ 分片频道）：直接返回已订阅该频道的订阅者。
+    /// 分片频道的消息只由持有其槽的节点投递，所以订阅连接按频道名（含 hashtag 规则）定槽解析，
+    /// 且**一个订阅连接只服务一个分片**——跨分片订阅请为每个分片各建一个订阅者，
+    /// 否则这条连接收不到属于其它分片的消息（这是 Redis 自身的分片语义）。
+    /// 走主节点：SPUBLISH 的消息一定落在槽所属的主上。
+    /// </summary>
+    public async ValueTask<QuickRedisSubscriber> ShardSubscribeAsync(
+        string channel,
+        Action<string, RedisValue> onMessage,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentException.ThrowIfNullOrEmpty(channel);
+        ArgumentNullException.ThrowIfNull(onMessage);
+        RedisConnectionPool pool = await _router.ResolveAsync(true, SlotOf(channel), cancellationToken);
+        RedisConnection connection = await pool.RentAsync(cancellationToken);
+        var subscriber = new QuickRedisSubscriber(connection, pool, onMessage, null);
+        try
+        {
+            await subscriber.SSubscribeAsync([channel], cancellationToken);
+            return subscriber;
+        }
+        catch
+        {
+            await subscriber.DisposeAsync();
+            throw;
+        }
+    }
+
+    /// <summary>
     /// 列出当前活跃频道（PUBSUB CHANNELS）。
     /// </summary>
     public async ValueTask<RedisValue[]> PubSubChannelsAsync(string? pattern = null, CancellationToken cancellationToken = default)
@@ -89,6 +119,17 @@ public sealed class QuickRedisSubscriber : IAsyncDisposable
     public ValueTask PUnsubscribeAsync(IReadOnlyList<string> patterns, CancellationToken cancellationToken = default) =>
         SendSubscriptionAsync("PUNSUBSCRIBE", patterns, cancellationToken);
 
+    /// <summary>
+    /// SSUBSCRIBE：追加订阅分片频道（Redis 7.0+）。
+    /// 订阅连接只服务一个节点，故这些频道必须落在同一分片（同槽），否则服务器不会把消息送到这条连接。
+    /// </summary>
+    public ValueTask SSubscribeAsync(IReadOnlyList<string> channels, CancellationToken cancellationToken = default) =>
+        SendSubscriptionAsync("SSUBSCRIBE", channels, cancellationToken);
+
+    /// <summary>SUNSUBSCRIBE：退订分片频道</summary>
+    public ValueTask SUnsubscribeAsync(IReadOnlyList<string> channels, CancellationToken cancellationToken = default) =>
+        SendSubscriptionAsync("SUNSUBSCRIBE", channels, cancellationToken);
+
     private async ValueTask SendSubscriptionAsync(string command, IReadOnlyList<string> targets, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -118,7 +159,9 @@ public sealed class QuickRedisSubscriber : IAsyncDisposable
                 }
 
                 string kind = parts[0].AsValue().ToString();
-                if (kind.Equals("message", StringComparison.OrdinalIgnoreCase) && parts.Length >= 3)
+                // smessage 与 message 同形（频道, 载荷）：分片频道走 SSUBSCRIBE，投递格式一致，交给同一个回调。
+                if ((kind.Equals("message", StringComparison.OrdinalIgnoreCase)
+                        || kind.Equals("smessage", StringComparison.OrdinalIgnoreCase)) && parts.Length >= 3)
                 {
                     _onMessage(parts[1].AsValue().ToString(), parts[2].AsValue());
                 }
@@ -127,7 +170,7 @@ public sealed class QuickRedisSubscriber : IAsyncDisposable
                     _onPatternMessage(parts[1].AsValue().ToString(), parts[2].AsValue().ToString(), parts[3].AsValue());
                 }
 
-                // subscribe/unsubscribe/psubscribe/punsubscribe 确认包无需处理。
+                // subscribe/unsubscribe/psubscribe/punsubscribe/ssubscribe/sunsubscribe 确认包无需处理。
             }
         }
         catch (OperationCanceledException)

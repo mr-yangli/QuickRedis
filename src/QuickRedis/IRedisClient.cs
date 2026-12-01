@@ -780,6 +780,12 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
     /// <summary>SCRIPT LOAD：把脚本载入服务器缓存，返回 sha1</summary>
     ValueTask<RedisValue> ScriptLoadAsync(string script, CancellationToken cancellationToken = default);
 
+    /// <summary>逐主节点 SCRIPT LOAD（集群下脚本缓存是节点本地状态），返回 sha1。</summary>
+    ValueTask<string> ScriptLoadAllMastersAsync(string script, CancellationToken cancellationToken = default);
+
+    /// <summary>逐主节点 FUNCTION LOAD（7.0+），返回库名。</summary>
+    ValueTask<string> FunctionLoadAllMastersAsync(string libraryCode, bool replace = false, CancellationToken cancellationToken = default);
+
     /// <summary>SCRIPT EXISTS：查询脚本是否已在缓存</summary>
     ValueTask<bool[]> ScriptExistsAsync(params string[] sha1s);
 
@@ -984,6 +990,13 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
     ValueTask<QuickRedisSubscriber> SubscribeAsync(
         Action<string, RedisValue> onMessage,
         Action<string, string, RedisValue>? onPatternMessage = null,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary>SSUBSCRIBE（7.0+）：按频道槽建立已订阅的专用订阅者；跨分片订阅需每个分片各建一个。</summary>
+    ValueTask<QuickRedisSubscriber> ShardSubscribeAsync(
+        string channel,
+        Action<string, RedisValue> onMessage,
         CancellationToken cancellationToken = default
     );
 

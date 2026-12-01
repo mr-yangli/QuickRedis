@@ -1,0 +1,146 @@
+using System.Globalization;
+using System.Reflection;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace QuickRedis.Tests;
+
+/// <summary>
+/// 文档口径防漂移：README / 使用文档 / 本版变更说明里的测试数量必须等于代码里的真实发现数。
+/// 这些数字曾在六处互相矛盾（314 / 322 / 346 并存），纯靠人工同步不住，故用一条用例钉住。
+/// 只校验 CHANGELOG 的当前版本段落：旧版本条目是当时的历史快照，不参与对账。
+/// </summary>
+public class DocConsistencyTests
+{
+    private static readonly string[] TestAttributes = ["Xunit.FactAttribute", "Xunit.TheoryAttribute"];
+
+    private static readonly Regex UsageCounts = new(@"共 (\d+) 个测试方法（xunit\.v3，双 TFM 跑满 (\d+) 例）", RegexOptions.Compiled);
+    private static readonly Regex BookCount = new(@"分 (\d+) 册", RegexOptions.Compiled);
+    private static readonly Regex ReadmeRun = new(@"本机 (\d+) 例：(\d+) 通过 / (\d+) 跳过", RegexOptions.Compiled);
+    private static readonly Regex ChangelogCounts = new(@"加上既有各册共 (\d+) 例.*?本机 (\d+) 过 / (\d+) 跳，7\.4\.9 全 (\d+) 过", RegexOptions.Compiled | RegexOptions.Singleline);
+
+    [Fact]
+    public void documented_test_counts_match_discovery()
+    {
+        string root = FindRepoRoot();
+        int methods = CountTestMethods();
+        int books = CountTestBooks();
+        // 命令册没有数据行 Theory，故每个方法在两个 TFM 上各执行一次
+        int executed = methods * 2;
+
+        string readme = ReadDoc(root, "README.md");
+        string usage = ReadDoc(root, "docs/quickredis-usage.md");
+        string changelog = CurrentSection(ReadDoc(root, "CHANGELOG.md"));
+
+        Match usageMatch = UsageCounts.Match(usage);
+        Assert.True(usageMatch.Success, "使用文档缺少「共 N 个测试方法（xunit.v3，双 TFM 跑满 N 例）」口径句");
+        Assert.Equal(methods, int.Parse(usageMatch.Groups[1].Value, CultureInfo.InvariantCulture));
+        Assert.Equal(executed, int.Parse(usageMatch.Groups[2].Value, CultureInfo.InvariantCulture));
+
+        Match readmeMatch = ReadmeRun.Match(readme);
+        Assert.True(readmeMatch.Success, "README 缺少「本机 N 例：N 通过 / N 跳过」口径句");
+        Assert.Equal(executed, int.Parse(readmeMatch.Groups[1].Value, CultureInfo.InvariantCulture));
+        int passed = int.Parse(readmeMatch.Groups[2].Value, CultureInfo.InvariantCulture);
+        int skipped = int.Parse(readmeMatch.Groups[3].Value, CultureInfo.InvariantCulture);
+        Assert.Equal(executed, passed + skipped);
+
+        foreach (var (name, text) in new[] { ("README", readme), ("使用文档", usage) })
+        {
+            Match match = BookCount.Match(text);
+            Assert.True(match.Success, $"{name} 缺少「分 N 册」口径句");
+            Assert.Equal(books, int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture));
+        }
+
+        Match logMatch = ChangelogCounts.Match(changelog);
+        Assert.True(logMatch.Success, "本版变更说明缺少测试数量口径句");
+        Assert.Equal(executed, int.Parse(logMatch.Groups[1].Value, CultureInfo.InvariantCulture));
+        Assert.Equal(passed, int.Parse(logMatch.Groups[2].Value, CultureInfo.InvariantCulture));
+        Assert.Equal(skipped, int.Parse(logMatch.Groups[3].Value, CultureInfo.InvariantCulture));
+        // 7.4.9 靶无版本门控，故"全 N 过"就是方法数
+        Assert.Equal(methods, int.Parse(logMatch.Groups[4].Value, CultureInfo.InvariantCulture));
+    }
+
+    private static readonly Regex Construction = new(
+        @"QuickRedisClient\.\w+\(|RedisOptions\.\w+\(|Sentinels\s*=\s*\[|Primary\s*=\s*RedisEndPoint\.Parse\(",
+        RegexOptions.Compiled);
+    private static readonly Regex LiteralAddress = new("\"(127\\.0\\.0\\.1|localhost|\\[?::1\\]?)[:,]", RegexOptions.Compiled);
+
+    [Fact]
+    public void literal_test_targets_are_declared_target_agnostic()
+    {
+        // 用例里写死地址会让版本门控与被测服务器脱钩：QUICKREDIS_TEST_CONNECTION 指到别处时，
+        // 跳过判断打靶服务器、命令实际打本机。靶基座自身例外；
+        // 真正与靶无关的用例（构造期即抛、不发任何请求）必须就地标注「靶无关」声明意图。
+        string dir = Path.Combine(FindRepoRoot(), "tests", "QuickRedis.Tests");
+        string[] helpers = ["RedisTestServer.cs", "RedisClusterServer.cs", "RedisSentinelServer.cs"];
+        var offenders = new List<string>();
+        foreach (string file in Directory.GetFiles(dir, "*.cs"))
+        {
+            if (helpers.Contains(Path.GetFileName(file), StringComparer.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string[] lines = File.ReadAllLines(file, Encoding.UTF8);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (!Construction.IsMatch(lines[i]) || !LiteralAddress.IsMatch(lines[i]))
+                {
+                    continue;
+                }
+
+                bool declared = lines[i].Contains("靶无关", StringComparison.Ordinal)
+                    || (i > 0 && lines[i - 1].Contains("靶无关", StringComparison.Ordinal));
+                if (!declared)
+                {
+                    offenders.Add($"{Path.GetFileName(file)}:{i + 1}: {lines[i].Trim()}");
+                }
+            }
+        }
+
+        Assert.Empty(offenders);
+    }
+
+    private static int CountTestMethods() => TestClasses().Sum(type => TestMethods(type).Count());
+
+    private static int CountTestBooks() => TestClasses().Count();
+
+    private static IEnumerable<Type> TestClasses() =>
+        typeof(DocConsistencyTests).Assembly.GetTypes()
+            .Where(type => type.IsClass && !type.IsAbstract && TestMethods(type).Any());
+
+    private static IEnumerable<MethodInfo> TestMethods(Type type) =>
+        type.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+            .Where(method => method.CustomAttributes.Any(attr => TestAttributes.Contains(attr.AttributeType.FullName)));
+
+    private static string FindRepoRoot()
+    {
+        DirectoryInfo? dir = new(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "QuickRedis.slnx")))
+        {
+            dir = dir.Parent;
+        }
+
+        if (dir is null)
+        {
+            Assert.Skip("未找到仓库根（QuickRedis.slnx），文档口径校验跳过");
+        }
+
+        return dir!.FullName;
+    }
+
+    private static string ReadDoc(string root, string relative)
+    {
+        string path = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
+        Assert.True(File.Exists(path), $"文档不存在：{relative}");
+        return File.ReadAllText(path, Encoding.UTF8);
+    }
+
+    private static string CurrentSection(string changelog)
+    {
+        int start = changelog.IndexOf("## ", StringComparison.Ordinal);
+        Assert.True(start >= 0, "CHANGELOG 缺少版本段落");
+        int next = changelog.IndexOf("\n## ", start + 1, StringComparison.Ordinal);
+        return next < 0 ? changelog[start..] : changelog[start..next];
+    }
+}

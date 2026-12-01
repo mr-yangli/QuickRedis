@@ -2437,6 +2437,55 @@ public sealed partial class QuickRedisClient
     public RedisValue ScriptLoad(string script, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["SCRIPT", "LOAD", script], string.Empty, true, cancellationToken).AsValue();
 
+    /// <summary>同步版逐主节点 SCRIPT LOAD（集群下脚本缓存是节点本地状态，只 LOAD 一处会在别的节点报 NOSCRIPT）。</summary>
+    public string ScriptLoadAllMasters(string script, CancellationToken cancellationToken = default) =>
+        LoadOnAllMasters("SCRIPT", script, replace: false, cancellationToken);
+
+    /// <summary>同步版逐主节点 FUNCTION LOAD，返回库名。</summary>
+    public string FunctionLoadAllMasters(string libraryCode, bool replace = false, CancellationToken cancellationToken = default) =>
+        LoadOnAllMasters("FUNCTION", libraryCode, replace, cancellationToken);
+
+    /// <summary>
+    /// 逐主节点同步执行 SCRIPT LOAD / FUNCTION LOAD：每个节点各占一条独占连接，
+    /// 返回值必须在各节点一致（sha1 由内容决定、库名由代码决定），否则说明下发途中被改动。
+    /// </summary>
+    private string LoadOnAllMasters(string kind, string payload, bool replace, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(payload);
+        string[] command = kind == "SCRIPT"
+            ? ["SCRIPT", "LOAD", payload]
+            : replace ? ["FUNCTION", "LOAD", "REPLACE", payload] : ["FUNCTION", "LOAD", payload];
+        byte[] encoded = RespWriter.Encode(command);
+        IReadOnlyList<RedisConnectionPool> masters = Task.Run(
+            async () => await _router.ResolveAllMastersAsync(cancellationToken)).GetAwaiter().GetResult();
+
+        string? result = null;
+        foreach (RedisConnectionPool pool in masters)
+        {
+            RedisConnection connection = pool.RentSync(cancellationToken);
+            string current;
+            try
+            {
+                current = connection.SendResultSync(encoded, cancellationToken).AsValue().ToString();
+            }
+            finally
+            {
+                pool.ReturnSync(connection);
+            }
+
+            if (result is null)
+            {
+                result = current;
+            }
+            else if (!string.Equals(result, current, kind == "SCRIPT" ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            {
+                throw new RedisException($"节点间 {command[0]} LOAD 返回值不一致：{result} vs {current}");
+            }
+        }
+
+        return result ?? throw new RedisException("拓扑未发现任何主节点");
+    }
+
     /// <summary>SCRIPT EXISTS：查询脚本是否已在缓存</summary>
     public bool[] ScriptExists(params string[] sha1s)
     {

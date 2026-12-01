@@ -146,4 +146,62 @@ public class ScriptingTests
             await client.FunctionDeleteAsync(library);
         }
     }
+
+    /// <summary>
+    /// 逐主节点预加载：SCRIPT LOAD 是节点本地状态，helper 必须在每个主节点都下发（集群证据见 ClusterTests）。
+    /// 单机靶上它退化为一次 LOAD，这里钉住两条契约：返回的 sha1 等于脚本内容的 SHA1，
+    /// 且之后**不带脚本原文**的 EVALSHA 直接可用（不触发 NOSCRIPT 回退）。
+    /// </summary>
+    [Fact]
+    public async Task script_load_all_masters_primes_cache_for_bare_evalsha()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string script = $"return redis.call('SET', KEYS[1], '{Guid.NewGuid():N}')";
+        string key = K("preload");
+        try
+        {
+            string sha = await client.ScriptLoadAllMastersAsync(script);
+            Assert.Equal(Sha1Of(script), sha);
+            Assert.True((await client.ScriptExistsAsync(CancellationToken.None, sha))[0]);
+            Assert.Equal("OK", (await client.EvalShaAsync(sha, [key], [])).ToString());
+
+            string syncSha = client.Sync.ScriptLoadAllMasters(script);
+            Assert.Equal(sha, syncSha);
+            Assert.Equal("OK", client.Sync.EvalSha(syncSha, [key], []).ToString());
+        }
+        finally
+        {
+            await client.DelAsync(key);
+        }
+    }
+
+    /// <summary>FUNCTION LOAD 同样是节点本地状态（7.0+）；helper 返回库名，之后 FCALL 直接可用。</summary>
+    [Fact]
+    public async Task function_load_all_masters_returns_library_name()
+    {
+        await RedisTestServer.SkipUnlessVersionAsync("7.0");
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        // 纯字母数字：ProcessId 的 "N" 格式会带千分位逗号，别把那种字符塞进库名
+        string library = $"qrprime{Guid.NewGuid():N}"[..24];
+        string code = $"#!lua name={library}\nredis.register_function('{library}_echo', function(keys, args) return args[1] end)";
+        bool loaded = false;
+        try
+        {
+            Assert.Equal(library, await client.FunctionLoadAllMastersAsync(code));
+            loaded = true;
+            Assert.Equal("ping", (await client.FcallAsync($"{library}_echo", [], ["ping"])).AsValue().ToString());
+
+            Assert.Equal(library, client.Sync.FunctionLoadAllMasters(code, replace: true));
+            Assert.Equal("pong", (await client.FcallAsync($"{library}_echo", [], ["pong"])).AsValue().ToString());
+        }
+        finally
+        {
+            // 清理不能在 finally 里抛：否则它会盖掉 try 里真正的失败原因
+            if (loaded)
+            {
+                await client.FunctionDeleteAsync(library);
+            }
+        }
+    }
 }

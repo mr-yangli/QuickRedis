@@ -266,7 +266,7 @@ public class LockTests
     [Fact]
     public async Task acquire_validates_timeouts_before_connecting()
     {
-        await using var client = QuickRedisClient.Standalone("127.0.0.1:1");
+        await using var client = QuickRedisClient.Standalone("127.0.0.1:1"); // 靶无关：端口 1 不建连，校验先于连接
 
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
             client.AcquireAsync("key", TimeSpan.Zero).AsTask());

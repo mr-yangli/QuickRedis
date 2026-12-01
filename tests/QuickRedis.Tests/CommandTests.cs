@@ -621,6 +621,52 @@ public class CommandTests
         await subscriber.PUnsubscribeAsync([pattern]);
     }
 
+    /// <summary>
+    /// SSUBSCRIBE / SPUBLISH（Redis 7.0+ 分片频道）：消息必须回到分片订阅者，
+    /// SHARDNUMSUB 能看到订阅，SUNSUBSCRIBE 后计数归零。本机 5.0.14 不支持，按版本跳过。
+    /// </summary>
+    [Fact]
+    public async Task shard_pubsub_delivers_to_ssubscribe_and_stops_after_sunsubscribe()
+    {
+        await RedisTestServer.SkipUnlessVersionAsync("7.0");
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string channel = Prefix + "shard";
+
+        var got = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using QuickRedisSubscriber subscriber = await client.ShardSubscribeAsync(
+            channel,
+            (ch, body) => got.TrySetResult($"{ch}|{body}")
+        );
+
+        for (int i = 0; i < 100 && ShardSubscribers(client, channel) < 1; i++)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.Equal(1, ShardSubscribers(client, channel));
+        Assert.Contains(channel, (await client.PubSubShardChannelsAsync(Prefix + "*")).Select(v => v.ToString()).ToArray());
+
+        Assert.True(await client.SPublishAsync(channel, "sharded") >= 1);
+        Assert.Equal($"{channel}|sharded", await got.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(subscriber.IsAlive);
+
+        await subscriber.SUnsubscribeAsync([channel]);
+        for (int i = 0; i < 100 && ShardSubscribers(client, channel) > 0; i++)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.Equal(0, ShardSubscribers(client, channel));
+    }
+
+    /// <summary>PUBSUB SHARDNUMSUB 返回 频道/数量 交替的扁平数组，这里取该频道的订阅者数。</summary>
+    private static long ShardSubscribers(QuickRedisClient client, string channel)
+    {
+        RedisValue[] flat = client.Sync.Execute(string.Empty, false, "PUBSUB", "SHARDNUMSUB", channel).AsArray()
+            .Select(x => x.AsValue()).ToArray();
+        return flat.Length >= 2 ? flat[1].ToInt64() : 0;
+    }
+
     [Fact]
     public async Task transaction_exec_returns_queued_results()
     {

@@ -1,4 +1,5 @@
 using System.Globalization;
+using QuickRedis.Internal;
 
 namespace QuickRedis;
 
@@ -8,6 +9,60 @@ public sealed partial class QuickRedisClient
     // EVALSHA 的 NOSCRIPT 自动重载需要脚本原文：只给 sha1 的重载无法重载（服务器脚本缓存被
     // SCRIPT FLUSH 或节点重启清空后就会失败），故另给带 script 的重载，失败时 LOAD 一次再重试。
     // FUNCTION 族与 SCRIPT LOAD 一样是节点本地状态：集群下需自行对每个主节点执行。
+
+    /// <summary>
+    /// 对**每个主节点**执行 SCRIPT LOAD，返回 sha1（sha1 只由脚本内容决定，各节点必然相同）。
+    /// 脚本缓存是节点本地状态：集群下只 LOAD 一处，其它节点执行 EVALSHA 就会报 NOSCRIPT，
+    /// 而带脚本原文的重载只会补上"回 NOSCRIPT 的那一台"。预加载请用它。
+    /// 单机 / 主从 / 哨兵拓扑等价于一次 SCRIPT LOAD。
+    /// </summary>
+    public ValueTask<string> ScriptLoadAllMastersAsync(string script, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(script);
+        return LoadOnAllMastersAsync(["SCRIPT", "LOAD", script], StringComparison.OrdinalIgnoreCase, "SCRIPT LOAD", cancellationToken);
+    }
+
+    /// <summary>
+    /// 对**每个主节点**执行 FUNCTION LOAD，返回库名。函数库同样是节点本地状态，
+    /// 集群下 FCALL 会按第一个 key 的槽落到别的节点，只 LOAD 一处即会随机报 Unknown function。
+    /// </summary>
+    public ValueTask<string> FunctionLoadAllMastersAsync(string libraryCode, bool replace = false, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(libraryCode);
+        string[] command = replace
+            ? ["FUNCTION", "LOAD", "REPLACE", libraryCode]
+            : ["FUNCTION", "LOAD", libraryCode];
+        return LoadOnAllMastersAsync(command, StringComparison.Ordinal, "FUNCTION LOAD", cancellationToken);
+    }
+
+    /// <summary>
+    /// 逐主节点下发并比对返回值：sha1 由脚本内容决定、库名由代码决定，
+    /// 各节点不一致只可能是途中被改，故直接抛而不是静默取第一个。
+    /// </summary>
+    private async ValueTask<string> LoadOnAllMastersAsync(
+        string[] command,
+        StringComparison comparison,
+        string label,
+        CancellationToken cancellationToken
+    )
+    {
+        byte[] encoded = RespWriter.Encode(command);
+        string? result = null;
+        foreach (RedisConnectionPool pool in await _router.ResolveAllMastersAsync(cancellationToken))
+        {
+            string current = (await pool.SendAsync(encoded, cancellationToken)).AsValue().ToString();
+            if (result is null)
+            {
+                result = current;
+            }
+            else if (!string.Equals(result, current, comparison))
+            {
+                throw new RedisException($"节点间 {label} 返回值不一致：{result} vs {current}");
+            }
+        }
+
+        return result ?? throw new RedisException("拓扑未发现任何主节点");
+    }
 
     /// <summary>
     /// EVALSHA + NOSCRIPT 自动重载：服务器回 NOSCRIPT 时用 <paramref name="script"/> 重新 SCRIPT LOAD 并重试一次。

@@ -93,7 +93,7 @@ public class SentinelTests
         var noMaster = new RedisOptions
         {
             Topology = RedisTopology.Sentinel,
-            Sentinels = ["127.0.0.1:26379"],
+            Sentinels = ["127.0.0.1:26379"], // 靶无关：构造期校验，不连哨兵
         };
         ArgumentException error = Assert.Throws<ArgumentException>(() => QuickRedisClient.Create(noMaster));
         Assert.Contains("SentinelMasterName", error.Message, StringComparison.Ordinal);

@@ -707,6 +707,12 @@ public interface ISyncRedisClient : IRedisSerializationProvider
     /// <summary>SCRIPT LOAD：把脚本载入服务器缓存，返回 sha1</summary>
     RedisValue ScriptLoad(string script, CancellationToken cancellationToken = default);
 
+    /// <summary>逐主节点 SCRIPT LOAD（集群下脚本缓存是节点本地状态），返回 sha1。</summary>
+    string ScriptLoadAllMasters(string script, CancellationToken cancellationToken = default);
+
+    /// <summary>逐主节点 FUNCTION LOAD（7.0+），返回库名。</summary>
+    string FunctionLoadAllMasters(string libraryCode, bool replace = false, CancellationToken cancellationToken = default);
+
     /// <summary>SCRIPT EXISTS：查询脚本是否已在缓存</summary>
     bool[] ScriptExists(params string[] sha1s);
 

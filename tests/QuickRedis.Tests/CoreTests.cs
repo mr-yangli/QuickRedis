@@ -140,7 +140,7 @@ public class CoreTests
     [Fact]
     public async Task client_satisfies_iredisclient_interface()
     {
-        // 构造不建立连接；接口应覆盖客户端全部公开能力
+        // 构造不建立连接；接口应覆盖客户端全部公开能力（靶无关）
         await using IRedisClient client = QuickRedisClient.Standalone("127.0.0.1:6379,defaultDatabase=15");
         Assert.Equal(RedisTopology.Standalone, client.Topology);
         Assert.IsAssignableFrom<IRedisClient>(client);
@@ -149,6 +149,7 @@ public class CoreTests
     [Fact]
     public void topology_factories_set_kind()
     {
+        // 靶无关：只断言工厂把拓扑标记设对，不产生连接
         Assert.Equal(RedisTopology.Standalone, RedisOptions.Standalone("127.0.0.1:6379").Topology);
         Assert.Equal(RedisTopology.MasterReplica, RedisOptions.MasterReplica("m:6379", "s:6379").Topology);
         Assert.Equal(RedisTopology.Sentinel, RedisOptions.Sentinel("mymaster", "s1:26379").Topology);
@@ -203,7 +204,7 @@ public class CoreTests
     [Fact]
     public async Task set_rejects_keepTtl_conflicts()
     {
-        await using var client = QuickRedisClient.Standalone("127.0.0.1:6379");
+        await using var client = QuickRedisClient.Standalone("127.0.0.1:6379"); // 靶无关：参数校验在请求发出前抛出
         await Assert.ThrowsAsync<ArgumentException>(() =>
             client.SetAsync("k", "v", TimeSpan.FromSeconds(1), keepTtl: true).AsTask());
         await Assert.ThrowsAsync<ArgumentException>(() =>
@@ -213,7 +214,7 @@ public class CoreTests
     [Fact]
     public async Task getex_rejects_expiry_with_persist()
     {
-        await using var client = QuickRedisClient.Standalone("127.0.0.1:6379");
+        await using var client = QuickRedisClient.Standalone("127.0.0.1:6379"); // 靶无关：参数校验在请求发出前抛出
         await Assert.ThrowsAsync<ArgumentException>(() =>
             client.GetExAsync("k", TimeSpan.FromSeconds(1), persist: true).AsTask());
     }
@@ -221,7 +222,7 @@ public class CoreTests
     [Fact]
     public async Task zrangebyscore_requires_full_limit()
     {
-        await using var client = QuickRedisClient.Standalone("127.0.0.1:6379");
+        await using var client = QuickRedisClient.Standalone("127.0.0.1:6379"); // 靶无关：参数校验在请求发出前抛出
         await Assert.ThrowsAsync<ArgumentException>(() =>
             client.ZRangeByScoreAsync("k", "-inf", "+inf", offset: 0).AsTask());
     }
@@ -229,7 +230,7 @@ public class CoreTests
     [Fact]
     public async Task bitpos_requires_full_range()
     {
-        await using var client = QuickRedisClient.Standalone("127.0.0.1:6379");
+        await using var client = QuickRedisClient.Standalone("127.0.0.1:6379"); // 靶无关：参数校验在请求发出前抛出
         await Assert.ThrowsAsync<ArgumentException>(() =>
             client.BitPosAsync("k", true, start: 0).AsTask());
     }
