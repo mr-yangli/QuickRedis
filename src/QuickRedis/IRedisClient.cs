@@ -708,6 +708,89 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
 
     ValueTask<RedisValue> ClusterNodesAsync(CancellationToken cancellationToken = default);
 
+    // ---- 集群扇出遍历 / CLUSTER 子命令 / 分片 PubSub -----------------------------------------
+
+    /// <summary>
+    /// 遍历整个键空间：集群下自动扇出到全部主节点逐槽走完游标（既有 <see cref="ScanAsync"/> 只打到一个节点）。
+    /// type 为 SCAN TYPE 过滤（Redis 7.0+）。
+    /// </summary>
+    IAsyncEnumerable<string> ScanKeysAsync(string? match = null, long count = 100, string? type = null, CancellationToken cancellationToken = default);
+
+    /// <summary>ScanKeysAsync 的收集版。</summary>
+    ValueTask<string[]> ScanKeysAllAsync(string? match = null, long count = 100, string? type = null, CancellationToken cancellationToken = default);
+
+    /// <summary>CLUSTER SLOTS：槽区间与主从端点。</summary>
+    ValueTask<RedisResult> ClusterSlotsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>CLUSTER SHARDS（Redis 7.0+）。</summary>
+    ValueTask<RedisResult> ClusterShardsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>CLUSTER KEYSLOT：服务器真值槽位，可用于校验客户端槽位计算。</summary>
+    ValueTask<long> ClusterKeySlotAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<long> ClusterCountKeysInSlotAsync(int slot, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> ClusterGetKeysInSlotAsync(int slot, long count, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> ClusterReplicasAsync(string nodeId, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> ClusterMyIdAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>SPUBLISH（Redis 7.0+）：向分片频道发布，按 channel 定槽，返回接收者数。</summary>
+    ValueTask<long> SPublishAsync(string channel, string message, CancellationToken cancellationToken = default);
+
+    /// <summary>PUBSUB SHARDCHANNELS（Redis 7.0+）。</summary>
+    ValueTask<RedisValue[]> PubSubShardChannelsAsync(string? pattern = null, CancellationToken cancellationToken = default);
+
+    /// <summary>PUBSUB SHARDNUMSUB（Redis 7.0+）：扁平 频道/数量 数组。</summary>
+    ValueTask<RedisResult> PubSubShardNumSubAsync(IEnumerable<string> channels, CancellationToken cancellationToken = default);
+
+    /// <summary>PUBSUB NUMPAT：活跃模式订阅数。</summary>
+    ValueTask<long> PubSubNumPatAsync(CancellationToken cancellationToken = default);
+
+    // ---- SLOWLOG / ACL / CLIENT / COMMAND / LATENCY ------------------------------------------
+
+    /// <summary>SLOWLOG GET：嵌套数组。</summary>
+    ValueTask<RedisResult> SlowLogGetAsync(long? count = null, CancellationToken cancellationToken = default);
+
+    ValueTask<long> SlowLogLenAsync(CancellationToken cancellationToken = default);
+
+    ValueTask<bool> SlowLogResetAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>ACL WHOAMI（Redis 6.0+）。</summary>
+    ValueTask<RedisValue> AclWhoAmIAsync(CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue[]> AclListAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>ACL GETUSER：扁平 map 数组。</summary>
+    ValueTask<RedisResult> AclGetUserAsync(string username, CancellationToken cancellationToken = default);
+
+    /// <summary>ACL CAT：category 为空时列出全部分类。</summary>
+    ValueTask<RedisValue[]> AclCatAsync(string? category = null, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> ClientListAsync(CancellationToken cancellationToken = default);
+
+    ValueTask<long> ClientIdAsync(CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> ClientInfoAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>CLIENT GETREDIR：-1 表示未开启键空间通知重定向。</summary>
+    ValueTask<long> ClientGetRedirAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>CLIENT UNBLOCK：timeout=true 按超时解除，否则按错误解除。</summary>
+    ValueTask<bool> ClientUnblockAsync(long clientId, bool timeout = false, CancellationToken cancellationToken = default);
+
+    ValueTask<long> CommandCountAsync(CancellationToken cancellationToken = default);
+
+    ValueTask<RedisResult> CommandInfoAsync(IEnumerable<string> commands, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisResult> LatencyLatestAsync(CancellationToken cancellationToken = default);
+
+    ValueTask<RedisResult> LatencyHistoryAsync(string eventName, CancellationToken cancellationToken = default);
+
+    /// <summary>LATENCY RESET：返回被重置的事件数。</summary>
+    ValueTask<long> LatencyResetAsync(IEnumerable<string>? eventNames = null, CancellationToken cancellationToken = default);
+
     // ---- Pub/Sub ---------------------------------------------------------------------------
 
     ValueTask<long> PublishAsync(string channel, string message, CancellationToken cancellationToken = default);

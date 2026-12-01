@@ -2103,6 +2103,157 @@ public sealed partial class QuickRedisClient
         }
     }
 
+    // ---- CLUSTER 子命令 / 分片 PubSub --------------------------------------------------------
+
+    /// <summary>CLUSTER SLOTS。</summary>
+    public RedisResult ClusterSlots(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["CLUSTER", "SLOTS"], string.Empty, false, cancellationToken);
+
+    /// <summary>CLUSTER SHARDS（Redis 7.0+）。</summary>
+    public RedisResult ClusterShards(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["CLUSTER", "SHARDS"], string.Empty, false, cancellationToken);
+
+    /// <summary>CLUSTER KEYSLOT：服务器真值槽位。</summary>
+    public long ClusterKeySlot(string key, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["CLUSTER", "KEYSLOT", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+
+    /// <summary>CLUSTER COUNTKEYSINSLOT：按槽路由到持有该槽的节点。</summary>
+    public long ClusterCountKeysInSlot(int slot, CancellationToken cancellationToken = default) =>
+        ExecuteBySlotSync(["CLUSTER", "COUNTKEYSINSLOT", slot.ToString(CultureInfo.InvariantCulture)], slot, false, cancellationToken).AsValue().ToInt64();
+
+    /// <summary>CLUSTER GETKEYSINSLOT：按槽路由到持有该槽的节点。</summary>
+    public RedisValue[] ClusterGetKeysInSlot(int slot, long count, CancellationToken cancellationToken = default)
+    {
+        RedisResult result = ExecuteBySlotSync(
+            ["CLUSTER", "GETKEYSINSLOT", slot.ToString(CultureInfo.InvariantCulture), count.ToString(CultureInfo.InvariantCulture)],
+            slot,
+            false,
+            cancellationToken);
+        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+    }
+
+    /// <summary>CLUSTER REPLICAS。</summary>
+    public RedisValue[] ClusterReplicas(string nodeId, CancellationToken cancellationToken = default)
+    {
+        RedisResult result = ExecuteResultSync(["CLUSTER", "REPLICAS", nodeId], string.Empty, false, cancellationToken);
+        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+    }
+
+    /// <summary>CLUSTER MYID。</summary>
+    public RedisValue ClusterMyId(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["CLUSTER", "MYID"], string.Empty, cancellationToken: cancellationToken).AsValue();
+
+    /// <summary>SPUBLISH（Redis 7.0+）：按 channel 定槽。</summary>
+    public long SPublish(string channel, string message, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["SPUBLISH", channel, message], channel, true, cancellationToken).AsValue().ToInt64();
+
+    /// <summary>PUBSUB SHARDCHANNELS（Redis 7.0+）。</summary>
+    public RedisValue[] PubSubShardChannels(string? pattern = null, CancellationToken cancellationToken = default)
+    {
+        RedisResult result = ExecuteResultSync(
+            pattern is null ? ["PUBSUB", "SHARDCHANNELS"] : ["PUBSUB", "SHARDCHANNELS", pattern],
+            string.Empty,
+            false,
+            cancellationToken);
+        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+    }
+
+    /// <summary>PUBSUB SHARDNUMSUB（Redis 7.0+）。</summary>
+    public RedisResult PubSubShardNumSub(IEnumerable<string> channels, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["PUBSUB", "SHARDNUMSUB", .. channels], string.Empty, false, cancellationToken);
+
+    /// <summary>PUBSUB NUMPAT。</summary>
+    public long PubSubNumPat(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["PUBSUB", "NUMPAT"], string.Empty, cancellationToken: cancellationToken).AsValue().ToInt64();
+
+    // ---- SLOWLOG / ACL / CLIENT / COMMAND / LATENCY ------------------------------------------
+
+    /// <summary>SLOWLOG GET。</summary>
+    public RedisResult SlowLogGet(long? count = null, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(
+            count.HasValue ? ["SLOWLOG", "GET", count.Value.ToString(CultureInfo.InvariantCulture)] : ["SLOWLOG", "GET"],
+            string.Empty,
+            false,
+            cancellationToken);
+
+    /// <summary>SLOWLOG LEN。</summary>
+    public long SlowLogLen(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["SLOWLOG", "LEN"], string.Empty, cancellationToken: cancellationToken).AsValue().ToInt64();
+
+    /// <summary>SLOWLOG RESET。</summary>
+    public bool SlowLogReset(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["SLOWLOG", "RESET"], string.Empty, true, cancellationToken).AsValue().ToBoolean();
+
+    /// <summary>ACL WHOAMI（Redis 6.0+）。</summary>
+    public RedisValue AclWhoAmI(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["ACL", "WHOAMI"], string.Empty, cancellationToken: cancellationToken).AsValue();
+
+    /// <summary>ACL LIST。</summary>
+    public RedisValue[] AclList(CancellationToken cancellationToken = default)
+    {
+        RedisResult result = ExecuteResultSync(["ACL", "LIST"], string.Empty, false, cancellationToken);
+        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+    }
+
+    /// <summary>ACL GETUSER。</summary>
+    public RedisResult AclGetUser(string username, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["ACL", "GETUSER", username], string.Empty, false, cancellationToken);
+
+    /// <summary>ACL CAT。</summary>
+    public RedisValue[] AclCat(string? category = null, CancellationToken cancellationToken = default)
+    {
+        RedisResult result = ExecuteResultSync(category is null ? ["ACL", "CAT"] : ["ACL", "CAT", category], string.Empty, false, cancellationToken);
+        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+    }
+
+    /// <summary>CLIENT LIST。</summary>
+    public RedisValue ClientList(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["CLIENT", "LIST"], string.Empty, cancellationToken: cancellationToken).AsValue();
+
+    /// <summary>CLIENT ID。</summary>
+    public long ClientId(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["CLIENT", "ID"], string.Empty, cancellationToken: cancellationToken).AsValue().ToInt64();
+
+    /// <summary>CLIENT INFO。</summary>
+    public RedisValue ClientInfo(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["CLIENT", "INFO"], string.Empty, cancellationToken: cancellationToken).AsValue();
+
+    /// <summary>CLIENT GETREDIR。</summary>
+    public long ClientGetRedir(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["CLIENT", "GETREDIR"], string.Empty, cancellationToken: cancellationToken).AsValue().ToInt64();
+
+    /// <summary>CLIENT UNBLOCK。</summary>
+    public bool ClientUnblock(long clientId, bool timeout = false, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(
+            ["CLIENT", "UNBLOCK", clientId.ToString(CultureInfo.InvariantCulture), timeout ? "TIMEOUT" : "ERROR"],
+            string.Empty,
+            true,
+            cancellationToken).AsValue().ToBoolean();
+
+    /// <summary>COMMAND COUNT。</summary>
+    public long CommandCount(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["COMMAND", "COUNT"], string.Empty, cancellationToken: cancellationToken).AsValue().ToInt64();
+
+    /// <summary>COMMAND INFO。</summary>
+    public RedisResult CommandInfo(IEnumerable<string> commands, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["COMMAND", "INFO", .. commands.ToArray()], string.Empty, false, cancellationToken);
+
+    /// <summary>LATENCY LATEST。</summary>
+    public RedisResult LatencyLatest(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["LATENCY", "LATEST"], string.Empty, false, cancellationToken);
+
+    /// <summary>LATENCY HISTORY。</summary>
+    public RedisResult LatencyHistory(string eventName, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["LATENCY", "HISTORY", eventName], string.Empty, false, cancellationToken);
+
+    /// <summary>LATENCY RESET。</summary>
+    public long LatencyReset(IEnumerable<string>? eventNames = null, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(
+            eventNames is null ? ["LATENCY", "RESET"] : ["LATENCY", "RESET", .. eventNames],
+            string.Empty,
+            true,
+            cancellationToken).AsValue().ToInt64();
+
     // ---- Script ---------------------------------------------------------------------------
 
     public RedisValue Eval(string script, IReadOnlyList<string> keys, IReadOnlyList<string> arguments, CancellationToken cancellationToken = default)

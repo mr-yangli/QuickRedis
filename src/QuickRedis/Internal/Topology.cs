@@ -25,6 +25,11 @@ internal interface ITopologyRouter : IAsyncDisposable
     ValueTask RefreshAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// 枚举全部主节点池（集群扇出扫描用）：集群返回每个主节点一个池，其余拓扑返回单个主池。
+    /// </summary>
+    ValueTask<IReadOnlyList<RedisConnectionPool>> ResolveAllMastersAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// 同步释放全部连接池（不等待读写循环收尾，socket 关闭是同步的）。
     /// 供只识别 IDisposable 的释放路径使用，例如显式调用 ServiceProvider.Dispose() 的框架（Furion）。
     /// </summary>
@@ -52,6 +57,9 @@ internal sealed class StandaloneRouter(RedisConnectionPool pool) : ITopologyRout
         ValueTask.CompletedTask;
 
     public ValueTask RefreshAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+
+    public ValueTask<IReadOnlyList<RedisConnectionPool>> ResolveAllMastersAsync(CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult<IReadOnlyList<RedisConnectionPool>>([pool]);
 
     public ValueTask DisposeAsync() => pool.DisposeAsync();
 
@@ -93,6 +101,9 @@ internal sealed class MasterReplicaRouter(RedisConnectionPool primary, IReadOnly
         ValueTask.CompletedTask;
 
     public ValueTask RefreshAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+
+    public ValueTask<IReadOnlyList<RedisConnectionPool>> ResolveAllMastersAsync(CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult<IReadOnlyList<RedisConnectionPool>>([primary]);
 
     public async ValueTask DisposeAsync()
     {
@@ -161,6 +172,26 @@ internal sealed class SentinelRouter : ITopologyRouter
         }
 
         return primary ?? throw new InvalidOperationException("哨兵未返回可用主节点");
+    }
+
+    public async ValueTask<IReadOnlyList<RedisConnectionPool>> ResolveAllMastersAsync(CancellationToken cancellationToken = default)
+    {
+        RedisConnectionPool? primary;
+        lock (_stateLock)
+        {
+            primary = _primary is null || DateTimeOffset.UtcNow - _lastRefresh > TimeSpan.FromSeconds(10) ? null : _primary;
+        }
+
+        if (primary is null)
+        {
+            await RefreshAsync(cancellationToken);
+            lock (_stateLock)
+            {
+                primary = _primary;
+            }
+        }
+
+        return primary is null ? [] : [primary];
     }
 
     public bool TryResolveSync(bool write, int slot, CancellationToken cancellationToken, out RedisConnectionPool? pool)
@@ -372,6 +403,39 @@ internal sealed class ClusterRouter : ITopologyRouter
         }
 
         return GetPool(slotMap.TryGetValue(slot, out RedisEndPoint? endPoint) ? endPoint : _seedNodes[0]);
+    }
+
+    public async ValueTask<IReadOnlyList<RedisConnectionPool>> ResolveAllMastersAsync(CancellationToken cancellationToken = default)
+    {
+        Dictionary<int, RedisEndPoint> slotMap;
+        lock (_stateLock)
+        {
+            slotMap = _slotMap;
+        }
+
+        if (slotMap.Count == 0 || DateTimeOffset.UtcNow - _lastRefresh > TimeSpan.FromMinutes(1))
+        {
+            await RefreshAsync(cancellationToken);
+            lock (_stateLock)
+            {
+                slotMap = _slotMap;
+            }
+        }
+
+        // 槽位表里每个主节点只取一次（16384 个槽映射到少数主节点）。
+        var masters = new Dictionary<string, RedisEndPoint>(StringComparer.OrdinalIgnoreCase);
+        foreach (RedisEndPoint endPoint in slotMap.Values)
+        {
+            masters[endPoint.HostAndPort] = endPoint;
+        }
+
+        var pools = new List<RedisConnectionPool>(masters.Count);
+        foreach (RedisEndPoint endPoint in masters.Values)
+        {
+            pools.Add(GetPool(endPoint));
+        }
+
+        return pools;
     }
 
     public bool TryResolveSync(bool write, int slot, CancellationToken cancellationToken, out RedisConnectionPool? pool)

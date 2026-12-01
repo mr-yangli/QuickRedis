@@ -627,6 +627,75 @@ public interface ISyncRedisClient : IRedisSerializationProvider
 
     RedisValue ClusterNodes(CancellationToken cancellationToken = default);
 
+    // ---- 集群扇出遍历 / CLUSTER 子命令 / 分片 PubSub -----------------------------------------
+
+    /// <summary>同步版全键空间遍历：集群下扇出到全部主节点（既有 Scan 只打到一个节点）。</summary>
+    string[] ScanKeys(string? match = null, long count = 100, string? type = null, CancellationToken cancellationToken = default);
+
+    RedisResult ClusterSlots(CancellationToken cancellationToken = default);
+
+    /// <summary>CLUSTER SHARDS（Redis 7.0+）。</summary>
+    RedisResult ClusterShards(CancellationToken cancellationToken = default);
+
+    /// <summary>CLUSTER KEYSLOT：服务器真值槽位。</summary>
+    long ClusterKeySlot(string key, CancellationToken cancellationToken = default);
+
+    long ClusterCountKeysInSlot(int slot, CancellationToken cancellationToken = default);
+
+    RedisValue[] ClusterGetKeysInSlot(int slot, long count, CancellationToken cancellationToken = default);
+
+    RedisValue[] ClusterReplicas(string nodeId, CancellationToken cancellationToken = default);
+
+    RedisValue ClusterMyId(CancellationToken cancellationToken = default);
+
+    /// <summary>SPUBLISH（Redis 7.0+）。</summary>
+    long SPublish(string channel, string message, CancellationToken cancellationToken = default);
+
+    /// <summary>PUBSUB SHARDCHANNELS（Redis 7.0+）。</summary>
+    RedisValue[] PubSubShardChannels(string? pattern = null, CancellationToken cancellationToken = default);
+
+    /// <summary>PUBSUB SHARDNUMSUB（Redis 7.0+）。</summary>
+    RedisResult PubSubShardNumSub(IEnumerable<string> channels, CancellationToken cancellationToken = default);
+
+    long PubSubNumPat(CancellationToken cancellationToken = default);
+
+    // ---- SLOWLOG / ACL / CLIENT / COMMAND / LATENCY ------------------------------------------
+
+    RedisResult SlowLogGet(long? count = null, CancellationToken cancellationToken = default);
+
+    long SlowLogLen(CancellationToken cancellationToken = default);
+
+    bool SlowLogReset(CancellationToken cancellationToken = default);
+
+    /// <summary>ACL WHOAMI（Redis 6.0+）。</summary>
+    RedisValue AclWhoAmI(CancellationToken cancellationToken = default);
+
+    RedisValue[] AclList(CancellationToken cancellationToken = default);
+
+    RedisResult AclGetUser(string username, CancellationToken cancellationToken = default);
+
+    RedisValue[] AclCat(string? category = null, CancellationToken cancellationToken = default);
+
+    RedisValue ClientList(CancellationToken cancellationToken = default);
+
+    long ClientId(CancellationToken cancellationToken = default);
+
+    RedisValue ClientInfo(CancellationToken cancellationToken = default);
+
+    long ClientGetRedir(CancellationToken cancellationToken = default);
+
+    bool ClientUnblock(long clientId, bool timeout = false, CancellationToken cancellationToken = default);
+
+    long CommandCount(CancellationToken cancellationToken = default);
+
+    RedisResult CommandInfo(IEnumerable<string> commands, CancellationToken cancellationToken = default);
+
+    RedisResult LatencyLatest(CancellationToken cancellationToken = default);
+
+    RedisResult LatencyHistory(string eventName, CancellationToken cancellationToken = default);
+
+    long LatencyReset(IEnumerable<string>? eventNames = null, CancellationToken cancellationToken = default);
+
     // ---- Pub/Sub ---------------------------------------------------------------------------
 
     /// <summary>发布消息，返回收到消息的订阅者数量。</summary>

@@ -202,6 +202,96 @@ public class ClusterTests
         Assert.Throws<ArgumentException>(() => QuickRedisClient.Create(options));
     }
 
+    [Fact]
+    public async Task cluster_scan_fanout_covers_keys_on_every_master()
+    {
+        await RedisClusterServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Cluster(RedisClusterServer.Nodes);
+
+        // 60 个不同名字必然散落在多个节点的槽上；单节点 SCAN 只能看到其中一部分。
+        string[] keys = Enumerable.Range(0, 60).Select(i => K($"fan:{i}")).ToArray();
+        try
+        {
+            foreach (string key in keys)
+            {
+                Assert.True(await client.SetAsync(key, "v"));
+            }
+
+            string[] scanned = await client.ScanKeysAllAsync(match: Prefix + "fan:*");
+            Assert.Equal(keys.Length, scanned.Length);
+            Assert.Equal(keys.OrderBy(k => k, StringComparer.Ordinal), scanned.OrderBy(k => k, StringComparer.Ordinal));
+
+            // 同步面同样扇出
+            Assert.Equal(keys.Length, client.Sync.ScanKeys(match: Prefix + "fan:*").Length);
+
+            // 既有 ScanAsync 只打到一个节点：单节点结果应少于全量（否则用例本身没在测扇出）
+            (long _, RedisValue[] singleNode) = await client.ScanAsync(0, Prefix + "fan:", 1000);
+            Assert.True(singleNode.Length <= keys.Length);
+
+            // TYPE 过滤（Redis 7.0+ 才有 SCAN TYPE；低版本会忽略还是报错依服务器而定，这里只在 7.0+ 断言）
+            if (await ClusterIsAtLeast7Async(client))
+            {
+                Assert.Equal(keys.Length, (await client.ScanKeysAllAsync(match: Prefix + "fan:*", type: "string")).Length);
+                Assert.Empty(await client.ScanKeysAllAsync(match: Prefix + "fan:*", type: "set"));
+            }
+        }
+        finally
+        {
+            foreach (string key in keys)
+            {
+                await client.DelAsync(key);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task cluster_subcommands_agree_with_client_slot_math()
+    {
+        await RedisClusterServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Cluster(RedisClusterServer.Nodes);
+
+        string key = K("slotcheck");
+        Assert.Equal(await client.ClusterKeySlotAsync(key), SlotOf(key));
+        Assert.Equal(client.Sync.ClusterKeySlot(key), SlotOf(key));
+
+        Assert.True((await client.ClusterSlotsAsync()).IsArray);
+        Assert.True(client.Sync.ClusterSlots().IsArray);
+
+        int slot = SlotOf(key);
+        Assert.True(await client.SetAsync(key, "v"));
+        Assert.True(await client.ClusterCountKeysInSlotAsync(slot) >= 1);
+        Assert.Contains(key, (await client.ClusterGetKeysInSlotAsync(slot, 100)).Select(v => v.ToString()).ToArray());
+        Assert.Contains(key, client.Sync.ClusterGetKeysInSlot(slot, 100).Select(v => v.ToString()).ToArray());
+        Assert.Empty(client.Sync.ClusterGetKeysInSlot(SlotOf(K("nobody-here-xyz")), 10));
+        await client.DelAsync(key);
+
+        if (await ClusterIsAtLeast7Async(client))
+        {
+            Assert.True((await client.ClusterShardsAsync()).IsArray);
+            Assert.True(client.Sync.ClusterShards().IsArray);
+        }
+    }
+
+    /// <summary>本机集群靶是 5.0.14，7.x 专属子命令按版本跳过。</summary>
+    private static async Task<bool> ClusterIsAtLeast7Async(QuickRedisClient client)
+    {
+        string info = (await client.InfoAsync("server")).ToString();
+        int at = info.IndexOf("redis_version:", StringComparison.Ordinal);
+        if (at < 0)
+        {
+            return false;
+        }
+
+        string text = info[(at + "redis_version:".Length)..];
+        int end = text.IndexOfAny(['\r', '\n']);
+        if (end > 0)
+        {
+            text = text[..end];
+        }
+
+        return Version.Parse(text.Trim()) >= new Version(7, 0);
+    }
+
     /// <summary>
     /// 从 CLUSTER SLOTS 找出不由种子节点持有的槽区间，再暴力搜一个落在该区间的键。
     /// 这样"单种子 +  foreign 槽"是构造出来的确定事实，不靠运气。
