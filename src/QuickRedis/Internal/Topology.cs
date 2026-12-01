@@ -278,7 +278,10 @@ internal sealed class SentinelRouter : ITopologyRouter
     /// <summary>拓扑是否还在时效窗内（成功 10s，失败 1s 后重试）。</summary>
     private bool Fresh => Environment.TickCount64 < Volatile.Read(ref _nextAllowedRefreshMs);
 
-    public ValueTask RefreshAsync(CancellationToken cancellationToken = default)
+    /// <summary>单次拓扑发现的硬上限：哨兵挂住不回时不能把等刷新的命令一直吊着。</summary>
+    private const int RefreshTimeoutMs = 5000;
+
+    public async ValueTask RefreshAsync(CancellationToken cancellationToken = default)
     {
         Task inFlight;
         lock (_stateLock)
@@ -289,21 +292,25 @@ internal sealed class SentinelRouter : ITopologyRouter
             }
             else
             {
+                // 共享任务绝不能绑在发起方的取消令牌上：一个被取消的调用方会让所有等这次刷新的命令
+                // 一起失败，还会白烧退避窗口。核心任务自己带超时兜底。
                 long seq = ++_refreshSeq;
-                inFlight = RefreshCoreAsync(seq, cancellationToken);
+                inFlight = RefreshCoreAsync(seq);
                 _refreshInFlight = inFlight;
             }
         }
 
-        return new ValueTask(inFlight);
+        // 调用方只按自己的令牌退出；后台那次刷新继续跑完，别人照样受益。
+        await inFlight.WaitAsync(cancellationToken);
     }
 
-    private async Task RefreshCoreAsync(long seq, CancellationToken cancellationToken)
+    private async Task RefreshCoreAsync(long seq)
     {
         bool applied = false;
         try
         {
-            applied = await RefreshOnceAsync(seq, cancellationToken);
+            using var bound = new CancellationTokenSource(RefreshTimeoutMs);
+            applied = await RefreshOnceAsync(seq, bound.Token);
         }
         finally
         {
@@ -679,7 +686,7 @@ internal sealed class ClusterRouter : ITopologyRouter
         return ValueTask.CompletedTask;
     }
 
-    public ValueTask RefreshAsync(CancellationToken cancellationToken = default)
+    public async ValueTask RefreshAsync(CancellationToken cancellationToken = default)
     {
         Task inFlight;
         lock (_stateLock)
@@ -690,20 +697,22 @@ internal sealed class ClusterRouter : ITopologyRouter
             }
             else
             {
-                inFlight = RefreshCoreAsync(cancellationToken);
+                // 同哨兵面：共享任务不绑发起方的令牌，避免一个取消拖垮所有等拓扑的命令。
+                inFlight = RefreshCoreAsync();
                 _refreshInFlight = inFlight;
             }
         }
 
-        return new ValueTask(inFlight);
+        await inFlight.WaitAsync(cancellationToken);
     }
 
-    private async Task RefreshCoreAsync(CancellationToken cancellationToken)
+    private async Task RefreshCoreAsync()
     {
         bool applied = false;
         try
         {
-            applied = await RefreshOnceAsync(cancellationToken);
+            using var bound = new CancellationTokenSource(5000);
+            applied = await RefreshOnceAsync(bound.Token);
         }
         finally
         {

@@ -2,6 +2,9 @@
 
 ## 10.4.0
 
+- **审查自己写的修复，又抓到两条（已修）**：① 同步面的 `RentSync` 原先在 `try` **之外**——而故障切换期间最常见的那个 `ObjectDisposedException`（刷新把整池换掉）恰恰是租用那一刻抛的，于是它绕过了我刚加的重试分支直接抛给业务；现在租用进 `try`、`finally` 按非空归还。② 单飞刷新共享的是任务，但我把**发起方的取消令牌**也一起共享了：一个被取消的调用方会让所有等这次刷新的命令一起失败，还白烧退避窗口。现在核心任务自带 5s 超时、调用方只按自己的令牌退出（`WaitAsync`），哨兵与集群两条路同口径；新增并发回归用例（一半调用方带已取消令牌）。
+- **一条我自己的误判，撤回**：审查报告里我担心"空键即主节点"的新规则会把 `RetryWritesOnDisconnect=false` 的纯读服务命令也带进写重发闸门。逐条核对后确认没有这回事——路由用 `write || ServiceRouted(key)`，而 `MayResendOnDisconnect` 始终只看原始 `write`，两者是分开的。
+
 - **修 P0：入队之后才抛的编码异常会把整条多路复用连接弄成永久错位**（全量审查里唯一一条 P0，已实弹复现）。`EnqueueEncoded` 原先是 `_pending.Enqueue(pending)` 之后再 `RespWriter.Measure`，而 `Measure` 对 `null` 元素抛 `ArgumentNullException`——于是队列里留下一条**永远不会有任何字节上网**的孤儿命令，之后每条回复都被错位配给它：调用方拿到别人的结果，最后一条命令永远等。实测 `MGetAsync(["k", null])` 抛完之后，同一连接上 5 条 GET 一条都回不来。现在 `Measure` 挪到入队之前（参数错误是调用方的事，不该顺带打死连接），而入队之后真的失败（分配失败等）则一律 `FailAll` 判死连接、把在途命令按故障抛回。回归用例带超时，退回旧代码时该用例直接挂死而不是"意外通过"。
 - **修 P1：只读了半条回复的独占连接会被放回空闲池毒害下一位**。独占路径（`SendResultSync`/`SendResultAsync`）读失败时只往外抛，从不置故障标记，而池的接纳判据只看 socket 是否还连着——协议已经错帧它看不出来。上一轮我自己下的"连接归还前会验活，毒化不了池"结论是错的，只覆盖了"先 Dispose 再归还"那一路。现在两条独占路径凡是**非** `RedisServerException` 的失败（服务端错误是完整读完的回复，流仍然对齐）一律判死。
 - **修 P1：订阅被服务端拒绝不再静默**。接收循环只处理数组回复，`-ERR unknown command 'SSUBSCRIBE'` / `-NOPERM` 这类回复被直接跳过，调用方拿到一个 `IsAlive=True` 却永远收不到消息的订阅者（5.0.14 上实测如此）。现在错误回复会记下 `LastError` 并判故障；新增 `SubscribeAndWaitAsync`，`ShardSubscribeAsync` 也改为**等到 `ssubscribe` 确认或拒绝**才返回。
@@ -72,7 +75,7 @@
   - 键/过期：`ExpireCondition`（NX/XX/GT/LT）+ 四个过期命令的条件重载、`SetOptions`（XX/EXAT/PXAT/KEEPTTL）、`SetGet`、`GetEx` 的 EXAT/PXAT、`Copy` 带 DB、`Object Encoding/IdleTime/RefCount/Freq`、`Memory Usage/Doctor/Stats`、`Sort` 与 `SortStore` 拆开（`SORT … STORE` 返回计数而非数组，混在一个返回类型里会丢结果）、`SortRo`、`Lcs`/`LcsIdx`、`Wait`、`FlushAll`、`SwapDb`。
   - 集群与分片：`ScanKeys`/`ScanKeysAsync`（IAsyncEnumerable）按主节点扇出——既有 `ScanAsync` 是节点本地命令，集群下只能看到一个节点的键；`CLUSTER SLOTS/SHARDS/KEYSLOT/COUNTKEYSINSLOT/GETKEYSINSLOT/REPLICAS/MYID`，其中 COUNT/GET 走新增的按槽路由通路（节点本地命令按空键路由会随机落点、只返回该节点份额）；`SPublish`、`PUBSUB SHARDCHANNELS/SHARDNUMSUB/NUMPAT`。`SSUBSCRIBE` 需要按槽分布的常驻订阅连接，属订阅者改造，本轮未做。
   - 管理面：`SLOWLOG GET/LEN/RESET`、`ACL WHOAMI/LIST/GETUSER/CAT`、`CLIENT LIST/ID/INFO/GETREDIR/UNBLOCK`、`COMMAND COUNT/INFO`、`LATENCY LATEST/HISTORY/RESET`。
-- **测试册新增 10 册**：ClusterTests、ScriptingTests、SortedSetTests、StreamTests、ListSetTests、GeoBitFieldTests、KeyAdminTests、AdminTests、DisconnectRetryTests，加上既有各册共 386 例；本机 Windows 5.0.14 与 LAN 7.4.9 双靶验证，高版本命令按服务器版本动态跳过（本机 314 过 / 72 跳，7.4.9 全 191 过，哨兵演练册 2 例只在 -Drill 一次性靶上跑）。新增 `DocConsistencyTests` 把 README / 使用文档 / 本版变更说明里的测试数量与反射发现数对账（此前 314 / 322 / 346 三套数字并存），并要求写死地址的用例就地标注「靶无关」——否则 QUICKREDIS_TEST_CONNECTION 指到别处时跳过判断与被测服务器会分叉。
+- **测试册新增 10 册**：ClusterTests、ScriptingTests、SortedSetTests、StreamTests、ListSetTests、GeoBitFieldTests、KeyAdminTests、AdminTests、DisconnectRetryTests，加上既有各册共 388 例；本机 Windows 5.0.14 与 LAN 7.4.9 双靶验证，高版本命令按服务器版本动态跳过（本机 316 过 / 72 跳，7.4.9 全 192 过，哨兵演练册 2 例只在 -Drill 一次性靶上跑）。新增 `DocConsistencyTests` 把 README / 使用文档 / 本版变更说明里的测试数量与反射发现数对账（此前 314 / 322 / 346 三套数字并存），并要求写死地址的用例就地标注「靶无关」——否则 QUICKREDIS_TEST_CONNECTION 指到别处时跳过判断与被测服务器会分叉。
 - **哨兵与主从路径补覆盖**：此前 0 测试。新增 `SentinelTests`（主节点发现、写入落到真主——用直连同库核对、副本被发现、同步面走通、缺 masterName/哨兵节点时构造期报错）与 `MasterReplicaTests`（写落主池、读轮询到副本池——副本上可见复制后的值、无副本时读回退主池、多键命令）；`MasterReplicaRouter` / `SentinelRouter` 增加只读诊断访问器 `PrimaryPool` / `ReplicaPools` 作为读路由证据，不在热路径加计数器。一键靶脚本 `scripts/run-sentinel-tests.ps1`（起副本 6380 + 哨兵 26379，`-Stop` 只关自己拉起的节点）与 `scripts/run-cluster-tests.ps1`（起三主集群 7001-7003）。真实故障切换演练需关停主节点、会影响同靶其它用例，未纳入常规册，已写进"已知限制"。
 
 ## 10.3.1

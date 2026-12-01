@@ -275,7 +275,7 @@ BenchmarkDotNet 0.16 InProcess，5 预热 + 10 迭代；数字为单次操作均
 
 ## 测试覆盖
 
-共 193 个测试方法（xunit.v3，双 TFM 跑满 386 例），分 23 册 + AOT 冒烟 + 集群/哨兵一键靶：
+共 194 个测试方法（xunit.v3，双 TFM 跑满 388 例），分 23 册 + AOT 冒烟 + 集群/哨兵一键靶：
 
 | 册 | 内容 |
 |---|---|
@@ -291,7 +291,7 @@ BenchmarkDotNet 0.16 InProcess，5 预热 + 10 迭代；数字为单次操作均
 | SyncTests | 同步命令面真同步 I/O 行为与回退路径 |
 | ClusterTests | 跨槽路由（异步+同步）、槽位与服务器 `CLUSTER KEYSLOT` 真值对齐、单种子 MOVED 跟随、空 hashtag 键跨种子可读、hashtag 同槽多键、CROSSSLOT 透传、`CLUSTER INFO/NODES/SLOTS/SHARDS`、扇出遍历覆盖全部主节点、集群只允许 db0 |
 | ScriptingTests / SortedSetTests / StreamTests / ListSetTests / GeoBitFieldTests / KeyAdminTests / AdminTests | 按命令族的补充面与版本门控用例 |
-| SentinelTests | 哨兵主节点发现、写入落到真主（直连同库核对）、副本被发现、同步面走通；缺 masterName 或哨兵节点时构造期报错 |
+| SentinelTests | 哨兵主节点发现、写入落到真主（直连同库核对）、副本被发现、同步面走通；缺 masterName 或哨兵节点时构造期报错；刷新复用连接池不泄漏；**并发取消的调用方不得拖垮单飞刷新**（一半请求带已取消令牌，另一半必须照常拿到拓扑） |
 | MasterReplicaTests | 写落主池、读轮询到副本池（副本上可见复制后的值）、无副本时读回退主池、多键命令 |
 | DisconnectRetryTests | 进程内假 RESP 服务器做故障注入：写已生效而回复丢失时按 `RetryWritesOnDisconnect` 决定重发/抛出，并断言服务器收到的命令词序列（同一条 SET 到两次 / 只有一次 / 读重发的是 GET） |
 | DocConsistencyTests | 文档口径防漂移：测试数量与册数对账反射发现数、写死地址的用例必须标注「靶无关」 |

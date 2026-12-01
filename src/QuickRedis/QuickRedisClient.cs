@@ -305,9 +305,13 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
             }
 
             bool wantFallback = false;
-            RedisConnection connection = pool!.RentSync(cancellationToken);
+            RedisConnection? connection = null;
+            RedisConnectionPool rentedFrom = pool!;
             try
             {
+                // 租用必须放在 try 里：故障切换期间刷新会替换掉整个池，
+                // RentSync 这时抛的 ObjectDisposedException 若落在 try 之外，就绕过了下面的重试与回退。
+                connection = rentedFrom.RentSync(cancellationToken);
                 return connection.SendResultSync(command, cancellationToken, blocking);
             }
             catch (RedisServerException ex) when (TryParseRedirect(ex.RedisMessage, out _, out _, out _))
@@ -326,7 +330,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
             }
             catch (EndOfStreamException)
             {
-                connection.DisposeSync();
+                connection?.DisposeSync();
                 if (!MayResendOnDisconnect(write))
                 {
                     throw WriteRetrySuppressed(new EndOfStreamException());
@@ -341,6 +345,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
             catch (ObjectDisposedException)
             {
                 // 刷新把这条命令所在的池换掉了（故障切换期间很常见）：与断连同一策略处置。
+                connection?.DisposeSync();
                 if (!MayResendOnDisconnect(write))
                 {
                     throw WriteRetrySuppressed(new ObjectDisposedException(nameof(RedisConnectionPool)));
@@ -350,12 +355,15 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
             }
             catch
             {
-                connection.DisposeSync();
+                connection?.DisposeSync();
                 throw;
             }
             finally
             {
-                pool.ReturnSync(connection);
+                if (connection is not null)
+                {
+                    rentedFrom.ReturnSync(connection);
+                }
             }
 
             if (wantFallback)

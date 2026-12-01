@@ -112,7 +112,7 @@ for (int i = 0; i < keys.Length; i += 100)
 ```bash
 dotnet build QuickRedis.slnx -c Release
 
-# 测试（双 TFM；本机 386 例：314 通过 / 72 跳过版本门控与演练靶门控，默认本机 127.0.0.1:6379 db12）
+# 测试（双 TFM；本机 388 例：316 通过 / 72 跳过版本门控与演练靶门控，默认本机 127.0.0.1:6379 db12）
 ./tests/QuickRedis.Tests/bin/Release/net11.0/QuickRedis.Tests.exe
 
 # 指向其它服务器（高版本命令按服务器版本自动跳过，低版本不会误报）

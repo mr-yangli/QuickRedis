@@ -135,4 +135,55 @@ public class SentinelTests
         Assert.Contains(router.ReplicaPools, pool => ReferenceEquals(pool, replicasBefore[0]));
         Assert.True(ReferenceEquals(router.PrimaryPool, primaryBefore));
     }
+
+    /// <summary>
+    /// 回归（自查 F2）：单飞刷新共享的是任务，不是某个调用方的取消令牌。
+    /// 一半调用方带着已取消的令牌并发触发刷新时，另一半必须照样拿到拓扑——
+    /// 否则一个取消就会让整批命令一起失败，还会白烧退避窗口。
+    /// </summary>
+    [Fact]
+    public async Task cancelled_refresh_callers_do_not_doom_the_shared_refresh()
+    {
+        await RedisSentinelServer.SkipUnlessReplicaAsync();
+        await using var client = CreateSentinelClient();
+        var router = (SentinelRouter)client.RouterForDiagnostics;
+
+        var tasks = new List<Task>();
+        for (int i = 0; i < 16; i++)
+        {
+            // 裸的已取消令牌（不借 CancellationTokenSource）：省得 CTS 被提前 Dispose 之后
+            // 后台任务注册取消回调时抛 ObjectDisposedException，那是测试自己的问题而不是被测代码的。
+            var doomed = new CancellationToken(true);
+            // 已取消的调用方：允许它以 OperationCanceledException 退出
+            tasks.Add(Task.Run(async () =>
+            {
+                try
+                {
+                    await client.PingAsync(doomed);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }));
+        }
+
+        for (int i = 0; i < 16; i++)
+        {
+            tasks.Add(Task.Run(async () => Assert.True(await client.PingAsync())));
+        }
+
+        await Task.WhenAll(tasks);
+
+        // 拓扑必须仍然可用（刷新结果没被取消的调用方污染）
+        string key = K("refresh-token");
+        try
+        {
+            Assert.True(await client.SetAsync(key, "ok"));
+            Assert.NotNull(router.PrimaryPool);
+        }
+        finally
+        {
+            await client.DelAsync(key);
+        }
+    }
 }
