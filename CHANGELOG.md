@@ -2,6 +2,8 @@
 
 ## 10.4.0
 
+- **公开成员 XML 注释补全，并摘掉 `CS1591` 屏蔽**：库工程此前用 `<NoWarn>CS1591</NoWarn>` 压掉"缺少 XML 注释"，而 `GenerateDocumentationFile` 是开着的——等于产出的包没有 IntelliSense 文档。现在 794 处缺注释的公开成员全部补齐（两个接口各 ~190、同步实现面 ~170，其余为值类型/联合类型成员、枚举值、构造与隐式转换运算符、释放方法），根 `Directory.Build.props` 不再屏蔽 `CS1591`，改由 `tests/` 与 `benchmarks/` 自己的 props 关闭（测试类不需要文档）。描述按 Redis 命令语义写，带版本门槛（如 `ZDIFF（6.2+）`）与坑位提示（如 `RedisValueInput` 的 span 构造会拷贝、`Keys`/`Scan` 是节点本地）。今后新增公开成员不写注释会直接编译失败。
+
 - **连接串与端点校验（破坏性：非法配置从此报错而非静默接受）**：`RedisEndPoint.Parse` 此前把 `"password=secret"` 解析成主机名 `password=secret`、`port=99999`/`defaultDatabase=-1`/`maxPoolSize=0` 全部照收（后者拖到 `SemaphoreSlim` 构造才抛无上下文异常）、`int.Parse`/`bool.Parse` 抛裸 `FormatException`、未知选项静默跳过（拼错 `receiveTimeout` 等于没配）。现在：主机段为空/含空格逗号`=` 拒绝，端口 1-65535，数据库非负，`minPoolSize ≥ 1` 且 `maxPoolSize ≥ minPoolSize`，超时与 `idleseconds` 非负，数值/布尔解析失败与未知选项抛 `FormatException` 并指名该项；错误只标注来源不回显整串（避免口令进日志）。新增 IPv6 支持：`[::1]:6379`，`HostAndPort` 对方括号形式回显一致。校验由 `Parse` 与 `QuickRedisClient.Create` 两个入口调用（记录类的 `with` 复制不经过构造函数，故不能放进构造体）。
 - **写命令断连重发可控**：新增 `RedisOptions.RetryWritesOnDisconnect`（默认 `true`，保持既有韧性）。默认行为是"至少一次"——响应丢失时写命令会被重发，`INCR`/`LPUSH`/整批管道可能二次生效；设为 `false` 后写命令不再自动重发，改抛 `RedisException` 说明该命令可能已生效、由调用方按幂等性决定重试（读命令始终重试）。管道按写处理。三种行为都用新增的**进程内假 Redis 服务器故障注入**验证（对指定序号的命令"收下不回包并断连"）：默认策略下服务器确实收到两次同一写、关掉后只有一次并抛错、关掉策略时读仍然重试。
 - **哨兵刷新不再泄漏连接池**：`SENTINEL slaves` 每轮刷新都为副本 `new RedisConnectionPool`，而释放条件又只覆盖"端点变了"的旧池，于是端点未变时旧池（连接 + 清扫定时器）整体无人释放。改为按端点复用（对齐 `ClusterRouter.GetPool` 的做法），释放判定改成按引用比较"本轮没再被用到"，避免把并发刷新刚复用的池关掉。回归用例连做三轮刷新，断言池数量不增长且引用不变。

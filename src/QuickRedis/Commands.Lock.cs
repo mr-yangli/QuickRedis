@@ -8,6 +8,7 @@ public sealed partial class QuickRedisClient
     private const int LockRetryBaseMs = 2;
     private const int LockRetryMaxMs = 50;
 
+    /// <summary>同步获取分布式锁；超时返回 null</summary>
     public QuickRedisLock? Acquire(
         string key,
         TimeSpan lockTimeout,
@@ -16,6 +17,7 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     ) => AcquireSync(key, lockTimeout, waitTimeout, refreshInterval, cancellationToken);
 
+    /// <summary>异步获取分布式锁；超时返回 null</summary>
     public ValueTask<QuickRedisLock?> AcquireAsync(
         string key,
         TimeSpan lockTimeout,
@@ -224,6 +226,7 @@ internal static class QuickRedisLockScripts
     internal static readonly byte[] ReleaseBytes = Encoding.UTF8.GetBytes(Release);
 }
 
+/// <summary>分布式锁句柄：属主令牌 + 可选看门狗</summary>
 public sealed class QuickRedisLock : IAsyncDisposable, IDisposable
 {
     private readonly QuickRedisClient _client;
@@ -254,12 +257,16 @@ public sealed class QuickRedisLock : IAsyncDisposable, IDisposable
         }
     }
 
+    /// <summary>锁的键名</summary>
     public string Key { get; }
 
+    /// <summary>锁被夺走或续期失败时取消的令牌</summary>
     public CancellationToken HandleLostToken => _lost.Token;
 
+    /// <summary>锁是否已丢失</summary>
     public bool IsLost => _lost.IsCancellationRequested;
 
+    /// <summary>续期锁的过期时间（看门狗内部亦调用）</summary>
     public async ValueTask<bool> RefreshAsync(CancellationToken cancellationToken = default)
     {
         if (Volatile.Read(ref _disposed) != 0 || IsLost)
@@ -283,17 +290,20 @@ public sealed class QuickRedisLock : IAsyncDisposable, IDisposable
         return refreshed;
     }
 
+    /// <summary>校验属主后释放锁</summary>
     public ValueTask<bool> ReleaseAsync(CancellationToken cancellationToken = default) =>
         ReleaseAsyncCore(cancellationToken);
 
     /// <summary>同步释放（属主校验）；重复释放返回 false。</summary>
     public bool Release(CancellationToken cancellationToken = default) => ReleaseSync(cancellationToken);
 
+    /// <summary>异步释放锁（属主校验后删键）并停止看门狗</summary>
     public async ValueTask DisposeAsync()
     {
         await ReleaseAsync();
     }
 
+    /// <summary>同步释放锁（属主校验后删键）并停止看门狗</summary>
     public void Dispose()
     {
         ReleaseSync();

@@ -9,62 +9,86 @@ namespace QuickRedis;
 /// </summary>
 public readonly struct RedisValueInput : IEquatable<RedisValueInput>
 {
+    /// <summary>空实例（等价于未携带值）</summary>
     public static readonly RedisValueInput Empty = default;
 
     private readonly string? _rawString;
     private readonly ReadOnlyMemory<char>? _memoryChar;
     private readonly ReadOnlyMemory<byte>? _memoryByte;
 
+    /// <summary>以字符串形式构造时保留的原始引用，否则为 null</summary>
     public string? RawString => _rawString;
 
+    /// <summary>字符内存形式的取值</summary>
     public ReadOnlyMemory<char>? MemoryChar => _memoryChar;
 
+    /// <summary>字节内存形式的取值</summary>
     public ReadOnlyMemory<byte>? MemoryByte => _memoryByte;
 
+    /// <summary>是否携带了值（非默认实例）</summary>
     public bool HasValue =>
         _rawString is not null || _memoryChar.HasValue || _memoryByte.HasValue;
 
+    /// <summary>是否为空实例或无值</summary>
     public bool IsNullOrEmpty =>
         !HasValue
         || (_rawString is not null && _rawString.Length == 0)
         || (_memoryChar.HasValue && _memoryChar.Value.Length == 0)
         || (_memoryByte.HasValue && _memoryByte.Value.Length == 0);
 
+    /// <summary>以字符串构造（保留引用，不拷贝）</summary>
     public RedisValueInput(string value) => _rawString = value ?? throw new ArgumentNullException(nameof(value));
 
+    /// <summary>以字节数组构造（包装为视图，不拷贝）</summary>
     public RedisValueInput(byte[] value) => _memoryByte = (value ?? throw new ArgumentNullException(nameof(value))).AsMemory();
 
+    /// <summary>以字符内存构造（视图，不拷贝）</summary>
     public RedisValueInput(ReadOnlyMemory<char> value) => _memoryChar = value;
 
+    /// <summary>以字节内存构造（视图，不拷贝）</summary>
     public RedisValueInput(ReadOnlyMemory<byte> value) => _memoryByte = value;
 
+    /// <summary>以字符 span 构造（span 无法长期持有，会拷贝一份）</summary>
     public RedisValueInput(ReadOnlySpan<char> value) => _memoryChar = value.ToArray();
 
+    /// <summary>以字节 span 构造（span 无法长期持有，会拷贝一份）</summary>
     public RedisValueInput(ReadOnlySpan<byte> value) => _memoryByte = value.ToArray();
 
+    /// <summary>以字符段构造（原数组的视图，不拷贝）</summary>
     public RedisValueInput(ArraySegment<char> value) => _memoryChar = new ReadOnlyMemory<char>(value.Array, value.Offset, value.Count);
 
+    /// <summary>以字节段构造（原数组的视图，不拷贝）</summary>
     public RedisValueInput(ArraySegment<byte> value) => _memoryByte = new ReadOnlyMemory<byte>(value.Array, value.Offset, value.Count);
 
+    /// <summary>字符串隐式转为命令参数</summary>
     public static implicit operator RedisValueInput(string value) => new(value);
 
+    /// <summary>字节数组隐式转为命令参数（null → 空）</summary>
     public static implicit operator RedisValueInput(byte[]? value) =>
         value is null ? Empty : new RedisValueInput(value);
 
+    /// <summary>字符内存隐式转为命令参数</summary>
     public static implicit operator RedisValueInput(ReadOnlyMemory<char> value) => new(value);
 
+    /// <summary>字符内存隐式转为命令参数</summary>
     public static implicit operator RedisValueInput(Memory<char> value) => new(value);
 
+    /// <summary>字节内存隐式转为命令参数</summary>
     public static implicit operator RedisValueInput(ReadOnlyMemory<byte> value) => new(value);
 
+    /// <summary>字节内存隐式转为命令参数</summary>
     public static implicit operator RedisValueInput(Memory<byte> value) => new(value);
 
+    /// <summary>字符 span 隐式转为命令参数（会拷贝）</summary>
     public static implicit operator RedisValueInput(ReadOnlySpan<char> value) => new(value);
 
+    /// <summary>字节 span 隐式转为命令参数（会拷贝）</summary>
     public static implicit operator RedisValueInput(ReadOnlySpan<byte> value) => new(value);
 
+    /// <summary>字符段隐式转为命令参数</summary>
     public static implicit operator RedisValueInput(ArraySegment<char> value) => new(value);
 
+    /// <summary>字节段隐式转为命令参数</summary>
     public static implicit operator RedisValueInput(ArraySegment<byte> value) => new(value);
 
     /// <summary>负载的 UTF-8/原始字节数（不含 bulk 头尾）。</summary>
@@ -113,6 +137,7 @@ public readonly struct RedisValueInput : IEquatable<RedisValueInput>
         return offset;
     }
 
+    /// <summary>按内容比较</summary>
     public bool Equals(RedisValueInput other)
     {
         if (HasValue != other.HasValue)
@@ -138,8 +163,10 @@ public readonly struct RedisValueInput : IEquatable<RedisValueInput>
         return other._rawString is not null && string.Equals(_rawString, other._rawString, StringComparison.Ordinal);
     }
 
+    /// <summary>按内容比较</summary>
     public override bool Equals(object? obj) => obj is RedisValueInput other && Equals(other);
 
+    /// <summary>按内容计算哈希</summary>
     public override int GetHashCode()
     {
         if (_rawString is not null) return StringComparer.Ordinal.GetHashCode(_rawString);
@@ -148,6 +175,7 @@ public readonly struct RedisValueInput : IEquatable<RedisValueInput>
         return 0;
     }
 
+    /// <summary>按来源给出字符串形式（字节来源按 UTF-8 解码）</summary>
     public override string ToString()
     {
         if (_rawString is not null) return _rawString;
@@ -156,7 +184,9 @@ public readonly struct RedisValueInput : IEquatable<RedisValueInput>
         return string.Empty;
     }
 
+    /// <summary>按内容比较（表示形式不同但内容相同即相等）</summary>
     public static bool operator ==(RedisValueInput left, RedisValueInput right) => left.Equals(right);
 
+    /// <summary>按内容比较的反向形式</summary>
     public static bool operator !=(RedisValueInput left, RedisValueInput right) => !left.Equals(right);
 }

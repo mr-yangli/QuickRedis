@@ -10,10 +10,15 @@ namespace QuickRedis;
 [Flags]
 public enum ExpireCondition
 {
+    /// <summary>不带条件</summary>
     None = 0,
+    /// <summary>NX：仅当键当前无过期时设置</summary>
     OnlyIfNoTtl = 1,
+    /// <summary>XX：仅当键当前有过期时设置</summary>
     OnlyIfHasTtl = 2,
+    /// <summary>GT：仅当新过期时间更晚时设置</summary>
     GreaterThan = 4,
+    /// <summary>LT：仅当新过期时间更早时设置</summary>
     LessThan = 8,
 }
 

@@ -73,15 +73,19 @@ public sealed class QuickRedisSubscriber : IAsyncDisposable
         _receiveLoop = Task.Run(ReceiveLoopAsync);
     }
 
+    /// <summary>创建专用订阅者（独占连接）</summary>
     public ValueTask SubscribeAsync(IReadOnlyList<string> channels, CancellationToken cancellationToken = default) =>
         SendSubscriptionAsync("SUBSCRIBE", channels, cancellationToken);
 
+    /// <summary>UNSUBSCRIBE：退订频道</summary>
     public ValueTask UnsubscribeAsync(IReadOnlyList<string> channels, CancellationToken cancellationToken = default) =>
         SendSubscriptionAsync("UNSUBSCRIBE", channels, cancellationToken);
 
+    /// <summary>PSUBSCRIBE：按模式订阅</summary>
     public ValueTask PSubscribeAsync(IReadOnlyList<string> patterns, CancellationToken cancellationToken = default) =>
         SendSubscriptionAsync("PSUBSCRIBE", patterns, cancellationToken);
 
+    /// <summary>PUNSUBSCRIBE：退订模式</summary>
     public ValueTask PUnsubscribeAsync(IReadOnlyList<string> patterns, CancellationToken cancellationToken = default) =>
         SendSubscriptionAsync("PUNSUBSCRIBE", patterns, cancellationToken);
 
@@ -141,6 +145,7 @@ public sealed class QuickRedisSubscriber : IAsyncDisposable
     /// </summary>
     public bool IsAlive => !_faulted && !_stop.IsCancellationRequested && !_receiveLoop.IsCompleted;
 
+    /// <summary>退订并归还独占订阅连接</summary>
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)

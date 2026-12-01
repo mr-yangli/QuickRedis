@@ -13,7 +13,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <!-- 库工程要求公开成员全部带 XML 注释（CS1591 不再屏蔽）；测试/基准工程在各自 props 里关闭 -->
     <InvariantGlobalization>false</InvariantGlobalization>
 
     <Version>10.4.0</Version>

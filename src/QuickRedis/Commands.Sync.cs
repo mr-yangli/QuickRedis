@@ -13,9 +13,11 @@ public sealed partial class QuickRedisClient
 {
     // ---- String ------------------------------------------------------------------------
 
+    /// <summary>GET：读取字符串值；键不存在返回 nil</summary>
     public RedisValue Get(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["GET", key], key, cancellationToken: cancellationToken).AsValue();
 
+    /// <summary>SET：写入字符串值，可带过期/NX/XX/KEEPTTL；返回是否写入</summary>
     public bool Set(
         string key,
         RedisValueInput value,
@@ -51,15 +53,19 @@ public sealed partial class QuickRedisClient
         return result.ToString().Equals("OK", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>SETNX：仅在键不存在时写入并设过期</summary>
     public bool SetNx(string key, RedisValueInput value, int expireSeconds, CancellationToken cancellationToken = default) =>
         Set(key, value, TimeSpan.FromSeconds(expireSeconds), true, false, cancellationToken);
 
+    /// <summary>SETEX：写入并设置过期秒数</summary>
     public bool SetEx(string key, RedisValueInput value, TimeSpan expiry, CancellationToken cancellationToken = default) =>
         Set(key, value, expiry, false, false, cancellationToken);
 
+    /// <summary>INCR：整数自增 1</summary>
     public long Incr(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["INCR", key], key, true, cancellationToken).AsValue().ToInt64();
 
+    /// <summary>INCRBY：整数按增量变化</summary>
     public long IncrBy(string key, long value, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(
             ["INCRBY", key, value.ToString(CultureInfo.InvariantCulture)],
@@ -68,6 +74,7 @@ public sealed partial class QuickRedisClient
             cancellationToken
         ).AsValue().ToInt64();
 
+    /// <summary>INCRBYFLOAT：浮点增量变化</summary>
     public RedisValue IncrByFloat(string key, double value, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(
             ["INCRBYFLOAT", key, value.ToString("R", CultureInfo.InvariantCulture)],
@@ -76,9 +83,11 @@ public sealed partial class QuickRedisClient
             cancellationToken
         ).AsValue();
 
+    /// <summary>DECR：整数自减 1</summary>
     public long Decr(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["DECR", key], key, true, cancellationToken).AsValue().ToInt64();
 
+    /// <summary>DECRBY：整数按减量变化</summary>
     public long DecrBy(string key, long value, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(
             ["DECRBY", key, value.ToString(CultureInfo.InvariantCulture)],
@@ -87,18 +96,23 @@ public sealed partial class QuickRedisClient
             cancellationToken
         ).AsValue().ToInt64();
 
+    /// <summary>APPEND：追加到字符串尾部，返回新长度</summary>
     public long Append(string key, RedisValueInput value, CancellationToken cancellationToken = default) =>
         ExecuteInputsSync(key, true, cancellationToken, "APPEND", key, value).AsValue().ToInt64();
 
+    /// <summary>STRLEN：字符串长度（字节）</summary>
     public long StrLen(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["STRLEN", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
+    /// <summary>GETSET：写入新值并返回旧值</summary>
     public RedisValue GetSet(string key, RedisValueInput value, CancellationToken cancellationToken = default) =>
         ExecuteInputsSync(key, true, cancellationToken, "GETSET", key, value).AsValue();
 
+    /// <summary>GETDEL（6.2+）：取值并删除键</summary>
     public RedisValue GetDel(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["GETDEL", key], key, true, cancellationToken).AsValue();
 
+    /// <summary>GETEX：取值并按需设置过期</summary>
     public RedisValue GetEx(string key, TimeSpan? expiry = null, bool persist = false, CancellationToken cancellationToken = default)
     {
         if (expiry.HasValue && persist)
@@ -121,6 +135,7 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync([.. args], key, true, cancellationToken).AsValue();
     }
 
+    /// <summary>GETRANGE：取子串（含端点，支持负下标）</summary>
     public RedisValue GetRange(string key, long start, long end, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(
             ["GETRANGE", key, start.ToString(CultureInfo.InvariantCulture), end.ToString(CultureInfo.InvariantCulture)],
@@ -128,6 +143,7 @@ public sealed partial class QuickRedisClient
             cancellationToken: cancellationToken
         ).AsValue();
 
+    /// <summary>SETRANGE：从偏移处覆写子串</summary>
     public long SetRange(string key, long offset, RedisValueInput value, CancellationToken cancellationToken = default) =>
         ExecuteInputsSync(
             key,
@@ -139,6 +155,7 @@ public sealed partial class QuickRedisClient
             value
         ).AsValue().ToInt64();
 
+    /// <summary>MGET：批量取值，缺失位置为 nil（集群下需同槽）</summary>
     public RedisValue[] MGet(IEnumerable<string> keys, CancellationToken cancellationToken = default)
     {
         string[] keyArray = keys.ToArray();
@@ -154,6 +171,7 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>MSET：批量写入（集群下需同槽）</summary>
     public void MSet(IEnumerable<KeyValuePair<string, RedisValueInput>> items, CancellationToken cancellationToken = default)
     {
         var args = new List<RedisValueInput> { "MSET" };
@@ -177,6 +195,7 @@ public sealed partial class QuickRedisClient
         ExecuteInputsSync(firstKey, true, cancellationToken, [.. args]);
     }
 
+    /// <summary>MSETNX：批量写入，任一键已存在则整批不写</summary>
     public bool MSetNx(IEnumerable<KeyValuePair<string, RedisValueInput>> items, CancellationToken cancellationToken = default)
     {
         var args = new List<RedisValueInput> { "MSETNX" };
@@ -202,15 +221,19 @@ public sealed partial class QuickRedisClient
 
     // ---- Hash --------------------------------------------------------------------------
 
+    /// <summary>HSET：设置哈希字段，返回新增字段数</summary>
     public long HSet(string key, string field, RedisValueInput value, CancellationToken cancellationToken = default) =>
         ExecuteInputsSync(key, true, cancellationToken, "HSET", key, field, value).AsValue().ToInt64();
 
+    /// <summary>HGET：取哈希字段值</summary>
     public RedisValue HGet(string key, string field, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["HGET", key, field], key, cancellationToken: cancellationToken).AsValue();
 
+    /// <summary>HSETNX：字段已存在时不覆盖</summary>
     public bool HSetNx(string key, string field, RedisValueInput value, CancellationToken cancellationToken = default) =>
         ExecuteInputsSync(key, true, cancellationToken, "HSETNX", key, field, value).AsValue().ToBoolean();
 
+    /// <summary>HMSET：批量设置字段（服务器侧已并入 HSET）</summary>
     public void HMSet(string key, IReadOnlyDictionary<string, RedisValueInput> fields, CancellationToken cancellationToken = default)
     {
         if (fields.Count == 0)
@@ -228,6 +251,7 @@ public sealed partial class QuickRedisClient
         ExecuteInputsSync(key, true, cancellationToken, [.. args]);
     }
 
+    /// <summary>HMSET：批量设置字段（服务器侧已并入 HSET）</summary>
     public void HMSet(string key, IReadOnlyDictionary<string, string> fields, CancellationToken cancellationToken = default)
     {
         var converted = new Dictionary<string, RedisValueInput>(fields.Count, StringComparer.Ordinal);
@@ -239,6 +263,7 @@ public sealed partial class QuickRedisClient
         HMSet(key, converted, cancellationToken);
     }
 
+    /// <summary>HMGET：批量取字段，缺失为 nil</summary>
     public RedisValue[] HMGet(string key, IEnumerable<string> fields, CancellationToken cancellationToken = default)
     {
         string[] fieldArray = fields.ToArray();
@@ -255,11 +280,14 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>HGETALL：取全部字段与值</summary>
     public Dictionary<string, RedisValue> HGetAll(string key, CancellationToken cancellationToken = default) =>
         ParseHashFields(ExecuteResultSync(["HGETALL", key], key, cancellationToken: cancellationToken));
 
+    /// <summary>HDEL：删除字段，返回删除数</summary>
     public long HDel(string key, params string[] fields) => HDel(key, (IEnumerable<string>)fields, CancellationToken.None);
 
+    /// <summary>HDEL：删除字段，返回删除数</summary>
     public long HDel(string key, IEnumerable<string> fields, CancellationToken cancellationToken = default)
     {
         string[] fieldArray = fields.ToArray();
@@ -275,24 +303,29 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync(args, key, true, cancellationToken).AsValue().ToInt64();
     }
 
+    /// <summary>HEXISTS：字段是否存在</summary>
     public bool HExists(string key, string field, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["HEXISTS", key, field], key, cancellationToken: cancellationToken).AsValue().ToBoolean();
 
+    /// <summary>HLEN：字段数量</summary>
     public long HLen(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["HLEN", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
+    /// <summary>HKEYS：全部字段名</summary>
     public RedisValue[] HKeys(string key, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(["HKEYS", key], key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>HVALS：全部字段值</summary>
     public RedisValue[] HVals(string key, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(["HVALS", key], key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>HINCRBY：哈希字段整数增减</summary>
     public long HIncrBy(string key, string field, long value, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(
             ["HINCRBY", key, field, value.ToString(CultureInfo.InvariantCulture)],
@@ -301,6 +334,7 @@ public sealed partial class QuickRedisClient
             cancellationToken
         ).AsValue().ToInt64();
 
+    /// <summary>HINCRBYFLOAT：哈希字段浮点增减</summary>
     public RedisValue HIncrByFloat(string key, string field, double value, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(
             ["HINCRBYFLOAT", key, field, value.ToString("R", CultureInfo.InvariantCulture)],
@@ -309,9 +343,11 @@ public sealed partial class QuickRedisClient
             cancellationToken
         ).AsValue();
 
+    /// <summary>HSTRLEN：字段值的长度</summary>
     public long HStrLen(string key, string field, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["HSTRLEN", key, field], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
+    /// <summary>HRANDFIELD（6.2+）：随机取字段</summary>
     public RedisValue[] HRandField(string key, int count, bool withValues = false, CancellationToken cancellationToken = default)
     {
         List<string> args = ["HRANDFIELD", key, count.ToString(CultureInfo.InvariantCulture)];
@@ -324,6 +360,7 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>HSCAN：增量遍历哈希字段</summary>
     public (long Cursor, RedisValue[] Items) HScan(string key, long cursor = 0, string? match = null, long? count = null, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(
@@ -336,8 +373,10 @@ public sealed partial class QuickRedisClient
 
     // ---- Key ---------------------------------------------------------------------------
 
+    /// <summary>DEL：删除键，返回删除数</summary>
     public long Del(params string[] keys) => Del((IEnumerable<string>)keys, CancellationToken.None);
 
+    /// <summary>DEL：删除键，返回删除数</summary>
     public long Del(IEnumerable<string> keys, CancellationToken cancellationToken)
     {
         string[] keyArray = keys.ToArray();
@@ -352,6 +391,7 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync(args, keyArray[0], true, cancellationToken).AsValue().ToInt64();
     }
 
+    /// <summary>UNLINK：异步删除（后台回收），返回删除数</summary>
     public long Unlink(params string[] keys)
     {
         if (keys.Length == 0)
@@ -362,9 +402,11 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync(["UNLINK", .. keys], keys[0], true).AsValue().ToInt64();
     }
 
+    /// <summary>EXISTS：键是否存在</summary>
     public bool Exists(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["EXISTS", key], key, cancellationToken: cancellationToken).AsValue().ToBoolean();
 
+    /// <summary>EXISTS：批量统计存在的键数</summary>
     public long ExistsMany(IEnumerable<string> keys, CancellationToken cancellationToken = default)
     {
         string[] keyArray = keys.ToArray();
@@ -376,6 +418,7 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync(["EXISTS", .. keyArray], keyArray[0], cancellationToken: cancellationToken).AsValue().ToInt64();
     }
 
+    /// <summary>EXPIRE：设置相对过期</summary>
     public bool Expire(string key, TimeSpan expiry, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(
             ["PEXPIRE", key, ((long)expiry.TotalMilliseconds).ToString(CultureInfo.InvariantCulture)],
@@ -384,6 +427,7 @@ public sealed partial class QuickRedisClient
             cancellationToken
         ).AsValue().ToBoolean();
 
+    /// <summary>EXPIREAT：设置绝对过期时刻</summary>
     public bool ExpireAt(string key, DateTimeOffset when, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(
             ["PEXPIREAT", key, when.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture)],
@@ -392,36 +436,45 @@ public sealed partial class QuickRedisClient
             cancellationToken
         ).AsValue().ToBoolean();
 
+    /// <summary>EXPIRETIME（7.0+）：过期时刻的 Unix 秒</summary>
     public long ExpireTime(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["EXPIRETIME", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
+    /// <summary>PEXPIRETIME（7.0+）：过期时刻的 Unix 毫秒</summary>
     public long PExpireTime(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["PEXPIRETIME", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
+    /// <summary>PERSIST：移除过期时间</summary>
     public bool Persist(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["PERSIST", key], key, true, cancellationToken).AsValue().ToBoolean();
 
+    /// <summary>TTL：剩余秒数（-1 无过期，-2 键不存在）</summary>
     public long Ttl(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["TTL", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
+    /// <summary>TYPE：键的数据类型</summary>
     public RedisValue Type(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["TYPE", key], key, cancellationToken: cancellationToken).AsValue();
 
+    /// <summary>RENAME：重命名（覆盖已有目标键）</summary>
     public bool Rename(string key, string newKey, CancellationToken cancellationToken = default)
     {
         RedisValue result = ExecuteResultSync(["RENAME", key, newKey], key, true, cancellationToken).AsValue();
         return result.ToString().Equals("OK", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>RENAMENX：目标键不存在时才重命名</summary>
     public bool RenameNx(string key, string newKey, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["RENAMENX", key, newKey], key, true, cancellationToken).AsValue().ToBoolean();
 
+    /// <summary>KEYS：按模式列出键（阻塞式，生产慎用；集群下只打到路由节点）</summary>
     public RedisValue[] Keys(string pattern, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(["KEYS", pattern], string.Empty, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>SCAN：增量遍历当前节点的键空间</summary>
     public (long Cursor, RedisValue[] Items) Scan(long cursor = 0, string? match = null, long? count = null, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(
@@ -432,9 +485,11 @@ public sealed partial class QuickRedisClient
         return QuickRedisClient.ParseScanReply(result);
     }
 
+    /// <summary>RANDOMKEY：随机取一个键</summary>
     public RedisValue RandomKey(CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["RANDOMKEY"], string.Empty, cancellationToken: cancellationToken).AsValue();
 
+    /// <summary>TOUCH：批量刷新访问时长（LFU/LRU 语义）</summary>
     public long Touch(params string[] keys)
     {
         if (keys.Length == 0)
@@ -445,6 +500,7 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync(["TOUCH", .. keys], keys[0], true).AsValue().ToInt64();
     }
 
+    /// <summary>COPY（6.2+）：复制键到目标名/目标库</summary>
     public bool Copy(string source, string destination, bool replace = false, CancellationToken cancellationToken = default)
     {
         List<string> args = ["COPY", source, destination];
@@ -456,9 +512,11 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync([.. args], source, true, cancellationToken).AsValue().ToBoolean();
     }
 
+    /// <summary>DUMP：导出键的二进制序列化表示</summary>
     public RedisValue Dump(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["DUMP", key], key, cancellationToken: cancellationToken).AsValue();
 
+    /// <summary>RESTORE：从 DUMP 载荷重建键</summary>
     public bool Restore(string key, long ttlMilliseconds, RedisValueInput payload, bool replace = false, CancellationToken cancellationToken = default)
     {
         var args = new List<RedisValueInput>
@@ -478,27 +536,35 @@ public sealed partial class QuickRedisClient
 
     // ---- List --------------------------------------------------------------------------
 
+    /// <summary>LPUSH：左端入列，返回新长度</summary>
     public long LPush(string key, params string[] values) =>
         ExecuteResultSync(["LPUSH", key, .. values], key, true).AsValue().ToInt64();
 
+    /// <summary>RPUSH：右端入列，返回新长度</summary>
     public long RPush(string key, params string[] values) =>
         ExecuteResultSync(["RPUSH", key, .. values], key, true).AsValue().ToInt64();
 
+    /// <summary>LPUSHX：键存在时才左端入列</summary>
     public long LPushX(string key, params string[] values) =>
         ExecuteResultSync(["LPUSHX", key, .. values], key, true).AsValue().ToInt64();
 
+    /// <summary>RPUSHX：键存在时才右端入列</summary>
     public long RPushX(string key, params string[] values) =>
         ExecuteResultSync(["RPUSHX", key, .. values], key, true).AsValue().ToInt64();
 
+    /// <summary>LPOP：左端弹出</summary>
     public RedisValue LPop(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["LPOP", key], key, true, cancellationToken).AsValue();
 
+    /// <summary>RPOP：右端弹出</summary>
     public RedisValue RPop(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["RPOP", key], key, true, cancellationToken).AsValue();
 
+    /// <summary>BLPOP：阻塞式左端弹出，超时返回 null</summary>
     public (string Key, RedisValue Value)? BLPop(IEnumerable<string> keys, double timeoutSeconds, CancellationToken cancellationToken = default) =>
         BlockingPop("BLPOP", keys, timeoutSeconds, cancellationToken);
 
+    /// <summary>BRPOP：阻塞式右端弹出，超时返回 null</summary>
     public (string Key, RedisValue Value)? BRPop(IEnumerable<string> keys, double timeoutSeconds, CancellationToken cancellationToken = default) =>
         BlockingPop("BRPOP", keys, timeoutSeconds, cancellationToken);
 
@@ -526,9 +592,11 @@ public sealed partial class QuickRedisClient
         return parts.Length >= 2 ? (parts[0].AsValue().ToString(), parts[1].AsValue()) : null;
     }
 
+    /// <summary>LLEN：列表长度</summary>
     public long LLen(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["LLEN", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
+    /// <summary>LRANGE：按下标区间取元素</summary>
     public RedisValue[] LRange(string key, long start, long stop, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(
@@ -539,12 +607,15 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>LINDEX：按下标取元素（支持负下标）</summary>
     public RedisValue LIndex(string key, long index, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["LINDEX", key, index.ToString(CultureInfo.InvariantCulture)], key, cancellationToken: cancellationToken).AsValue();
 
+    /// <summary>LREM：按值删除元素，count 控制方向与数量</summary>
     public long LRem(string key, long count, string value, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["LREM", key, count.ToString(CultureInfo.InvariantCulture), value], key, true, cancellationToken).AsValue().ToInt64();
 
+    /// <summary>LSET：按下标覆写元素</summary>
     public bool LSet(string key, long index, string value, CancellationToken cancellationToken = default)
     {
         RedisValue result = ExecuteResultSync(
@@ -556,6 +627,7 @@ public sealed partial class QuickRedisClient
         return result.ToString().Equals("OK", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>LTRIM：裁剪到指定区间</summary>
     public bool LTrim(string key, long start, long stop, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(
             ["LTRIM", key, start.ToString(CultureInfo.InvariantCulture), stop.ToString(CultureInfo.InvariantCulture)],
@@ -564,9 +636,11 @@ public sealed partial class QuickRedisClient
             cancellationToken
         ).AsValue().ToBoolean();
 
+    /// <summary>LINSERT：在基准元素前/后插入</summary>
     public long LInsert(string key, bool before, string pivot, string value, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["LINSERT", key, before ? "BEFORE" : "AFTER", pivot, value], key, true, cancellationToken).AsValue().ToInt64();
 
+    /// <summary>LMOVE（6.2+）：在两列表之间原子搬运一个元素</summary>
     public RedisValue LMove(string source, string destination, RedisListSide from, RedisListSide to, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(
             ["LMOVE", source, destination, from == RedisListSide.Left ? "LEFT" : "RIGHT", to == RedisListSide.Left ? "LEFT" : "RIGHT"],
@@ -575,9 +649,11 @@ public sealed partial class QuickRedisClient
             cancellationToken
         ).AsValue();
 
+    /// <summary>RPOPLPUSH：右端弹出并左端压入目标列表</summary>
     public RedisValue RPopLPush(string source, string destination, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["RPOPLPUSH", source, destination], source, true, cancellationToken).AsValue();
 
+    /// <summary>LPOS（6.0.6+）：查元素下标</summary>
     public long? LPos(string key, string element, long? rank = null, long? maxLen = null, CancellationToken cancellationToken = default)
     {
         List<string> args = ["LPOS", key, element];
@@ -599,33 +675,41 @@ public sealed partial class QuickRedisClient
 
     // ---- Set ---------------------------------------------------------------------------
 
+    /// <summary>SADD：添加成员，返回新增数</summary>
     public long SAdd(string key, params string[] members) =>
         ExecuteResultSync(["SADD", key, .. members], key, true).AsValue().ToInt64();
 
+    /// <summary>SREM：删除成员，返回删除数</summary>
     public long SRem(string key, params string[] members) =>
         ExecuteResultSync(["SREM", key, .. members], key, true).AsValue().ToInt64();
 
+    /// <summary>SMEMBERS：全部成员</summary>
     public RedisValue[] SMembers(string key, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(["SMEMBERS", key], key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>SISMEMBER：成员是否存在</summary>
     public bool SIsMember(string key, string member, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["SISMEMBER", key, member], key, cancellationToken: cancellationToken).AsValue().ToBoolean();
 
+    /// <summary>SMISMEMBER（6.2+）：批量判断成员是否存在</summary>
     public bool[] SMIsMember(string key, IEnumerable<string> members, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(["SMISMEMBER", key, .. members], key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue().ToBoolean()).ToArray() : [];
     }
 
+    /// <summary>SCARD：成员数</summary>
     public long SCard(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["SCARD", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
+    /// <summary>SPOP：随机弹出成员</summary>
     public RedisValue SPop(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["SPOP", key], key, true, cancellationToken).AsValue();
 
+    /// <summary>SRANDMEMBER：随机取成员（不删除）</summary>
     public RedisValue[] SRandMember(string key, int count, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(
@@ -636,36 +720,44 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>SUNION：并集</summary>
     public RedisValue[] SUnion(params string[] keys)
     {
         RedisResult result = ExecuteResultSync(["SUNION", .. keys], keys[0]);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>SINTER：交集</summary>
     public RedisValue[] SInter(params string[] keys)
     {
         RedisResult result = ExecuteResultSync(["SINTER", .. keys], keys[0]);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>SDIFF：差集</summary>
     public RedisValue[] SDiff(params string[] keys)
     {
         RedisResult result = ExecuteResultSync(["SDIFF", .. keys], keys[0]);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>SMOVE：在两集合间原子移动成员</summary>
     public bool SMove(string source, string destination, string member, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["SMOVE", source, destination, member], source, true, cancellationToken).AsValue().ToBoolean();
 
+    /// <summary>SUNIONSTORE：并集写入目标键</summary>
     public long SUnionStore(string destination, params string[] keys) =>
         ExecuteResultSync(["SUNIONSTORE", destination, .. keys], destination, true).AsValue().ToInt64();
 
+    /// <summary>SINTERSTORE：交集写入目标键</summary>
     public long SInterStore(string destination, params string[] keys) =>
         ExecuteResultSync(["SINTERSTORE", destination, .. keys], destination, true).AsValue().ToInt64();
 
+    /// <summary>SDIFFSTORE：差集写入目标键</summary>
     public long SDiffStore(string destination, params string[] keys) =>
         ExecuteResultSync(["SDIFFSTORE", destination, .. keys], destination, true).AsValue().ToInt64();
 
+    /// <summary>SINTERCARD（7.0+）：交集基数，可限量</summary>
     public long SInterCard(IEnumerable<string> keys, long? limit = null, CancellationToken cancellationToken = default)
     {
         string[] keyArray = keys.ToArray();
@@ -684,6 +776,7 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync([.. args], keyArray[0], cancellationToken: cancellationToken).AsValue().ToInt64();
     }
 
+    /// <summary>SSCAN：增量遍历集合成员</summary>
     public (long Cursor, RedisValue[] Items) SScan(string key, long cursor = 0, string? match = null, long? count = null, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(
@@ -696,6 +789,7 @@ public sealed partial class QuickRedisClient
 
     // ---- Sorted Set ---------------------------------------------------------------------
 
+    /// <summary>ZADD：添加/更新成员分数，返回新增数</summary>
     public long ZAdd(string key, IEnumerable<KeyValuePair<double, string>> members, CancellationToken cancellationToken = default)
     {
         var args = new List<string> { "ZADD", key };
@@ -708,24 +802,30 @@ public sealed partial class QuickRedisClient
         return args.Count == 2 ? 0 : ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToInt64();
     }
 
+    /// <summary>ZREM：删除成员，返回删除数</summary>
     public long ZRem(string key, params string[] members) =>
         ExecuteResultSync(["ZREM", key, .. members], key, true).AsValue().ToInt64();
 
+    /// <summary>ZSCORE：取成员分数</summary>
     public RedisValue ZScore(string key, string member, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["ZSCORE", key, member], key, cancellationToken: cancellationToken).AsValue();
 
+    /// <summary>ZMSCORE（6.2+）：批量取分数</summary>
     public RedisValue[] ZMScore(string key, IEnumerable<string> members, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(["ZMSCORE", key, .. members], key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>ZCARD：成员数</summary>
     public long ZCard(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["ZCARD", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
+    /// <summary>ZCOUNT：分数区间内成员数</summary>
     public long ZCount(string key, string min, string max, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["ZCOUNT", key, min, max], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
+    /// <summary>ZRANGE：按排名区间取成员</summary>
     public RedisValue[] ZRange(string key, long start, long stop, bool withScores = false, CancellationToken cancellationToken = default)
     {
         string[] args = withScores
@@ -735,6 +835,7 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>ZREVRANGE：按排名区间反向取成员</summary>
     public RedisValue[] ZRevRange(string key, long start, long stop, bool withScores = false, CancellationToken cancellationToken = default)
     {
         string[] args = withScores
@@ -744,9 +845,11 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>ZRANGEBYSCORE：按分数区间取成员</summary>
     public RedisValue[] ZRangeByScore(string key, string min, string max, bool withScores = false, long? offset = null, long? count = null, CancellationToken cancellationToken = default) =>
         ZRangeByScoreCore("ZRANGEBYSCORE", key, min, max, withScores, offset, count, cancellationToken);
 
+    /// <summary>ZREVRANGEBYSCORE：按分数区间反向取成员</summary>
     public RedisValue[] ZRevRangeByScore(string key, string max, string min, bool withScores = false, long? offset = null, long? count = null, CancellationToken cancellationToken = default) =>
         ZRangeByScoreCore("ZREVRANGEBYSCORE", key, max, min, withScores, offset, count, cancellationToken);
 
@@ -781,12 +884,14 @@ public sealed partial class QuickRedisClient
         return result.IsNull ? null : result.ToInt64();
     }
 
+    /// <summary>ZREVRANK：成员反向排名，不存在返回 null</summary>
     public long? ZRevRank(string key, string member, CancellationToken cancellationToken = default)
     {
         RedisValue result = ExecuteResultSync(["ZREVRANK", key, member], key, cancellationToken: cancellationToken).AsValue();
         return result.IsNull ? null : result.ToInt64();
     }
 
+    /// <summary>ZINCRBY：累加成员分数并返回新分数</summary>
     public RedisValue ZIncrBy(string key, double increment, string member, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(
             ["ZINCRBY", key, increment.ToString("R", CultureInfo.InvariantCulture), member],
@@ -795,9 +900,11 @@ public sealed partial class QuickRedisClient
             cancellationToken
         ).AsValue();
 
+    /// <summary>ZPOPMIN：弹出最小成员</summary>
     public RedisValue[] ZPopMin(string key, int count = 1, CancellationToken cancellationToken = default) =>
         ZPopCore("ZPOPMIN", key, count, cancellationToken);
 
+    /// <summary>ZPOPMAX：弹出最大成员</summary>
     public RedisValue[] ZPopMax(string key, int count = 1, CancellationToken cancellationToken = default) =>
         ZPopCore("ZPOPMAX", key, count, cancellationToken);
 
@@ -812,6 +919,7 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>ZRANDMEMBER（6.2+）：随机取成员</summary>
     public RedisValue[] ZRandMember(string key, int count, bool withScores = false, CancellationToken cancellationToken = default)
     {
         List<string> args = ["ZRANDMEMBER", key, count.ToString(CultureInfo.InvariantCulture)];
@@ -824,9 +932,11 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>ZREMRANGEBYSCORE：按分数区间删除</summary>
     public long ZRemRangeByScore(string key, string min, string max, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["ZREMRANGEBYSCORE", key, min, max], key, true, cancellationToken).AsValue().ToInt64();
 
+    /// <summary>ZREMRANGEBYRANK：按排名区间删除</summary>
     public long ZRemRangeByRank(string key, long start, long stop, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(
             ["ZREMRANGEBYRANK", key, start.ToString(CultureInfo.InvariantCulture), stop.ToString(CultureInfo.InvariantCulture)],
@@ -835,9 +945,11 @@ public sealed partial class QuickRedisClient
             cancellationToken
         ).AsValue().ToInt64();
 
+    /// <summary>ZUNIONSTORE：并集写入目标键</summary>
     public long ZUnionStore(string destination, IReadOnlyList<string> keys, IReadOnlyList<double>? weights = null, string? aggregate = null, CancellationToken cancellationToken = default) =>
         ZStore("ZUNIONSTORE", destination, keys, weights, aggregate, cancellationToken);
 
+    /// <summary>ZINTERSTORE：交集写入目标键</summary>
     public long ZInterStore(string destination, IReadOnlyList<string> keys, IReadOnlyList<double>? weights = null, string? aggregate = null, CancellationToken cancellationToken = default) =>
         ZStore("ZINTERSTORE", destination, keys, weights, aggregate, cancellationToken);
 
@@ -872,6 +984,7 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync([.. args], destination, true, cancellationToken).AsValue().ToInt64();
     }
 
+    /// <summary>ZSCAN：增量遍历排序集成员</summary>
     public (long Cursor, RedisValue[] Items) ZScan(string key, long cursor = 0, string? match = null, long? count = null, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(
@@ -1307,15 +1420,19 @@ public sealed partial class QuickRedisClient
 
     // ---- Bitmap / HyperLogLog / Geo -------------------------------------------------------
 
+    /// <summary>SETBIT：置指定位，返回旧值</summary>
     public bool SetBit(string key, long offset, bool value, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["SETBIT", key, offset.ToString(CultureInfo.InvariantCulture), value ? "1" : "0"], key, true, cancellationToken).AsValue().ToBoolean();
 
+    /// <summary>GETBIT：读取指定位</summary>
     public bool GetBit(string key, long offset, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["GETBIT", key, offset.ToString(CultureInfo.InvariantCulture)], key, cancellationToken: cancellationToken).AsValue().ToBoolean();
 
+    /// <summary>BITCOUNT：统计置位的数量，可带区间与位/字节单位</summary>
     public long BitCount(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["BITCOUNT", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
+    /// <summary>BITCOUNT：统计置位的数量，可带区间与位/字节单位</summary>
     public long BitCount(string key, long start, long end, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(
             ["BITCOUNT", key, start.ToString(CultureInfo.InvariantCulture), end.ToString(CultureInfo.InvariantCulture)],
@@ -1323,6 +1440,7 @@ public sealed partial class QuickRedisClient
             cancellationToken: cancellationToken
         ).AsValue().ToInt64();
 
+    /// <summary>BITPOS：查第一个指定位的下标，未找到返回 -1</summary>
     public long BitPos(string key, bool bit, long? start = null, long? end = null, CancellationToken cancellationToken = default)
     {
         if (start.HasValue != end.HasValue)
@@ -1340,18 +1458,23 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync([.. args], key, cancellationToken: cancellationToken).AsValue().ToInt64();
     }
 
+    /// <summary>BITOP：AND/OR/XOR/NOT 位运算写入目标键</summary>
     public long BitOp(string operation, string destination, params string[] keys) =>
         ExecuteResultSync(["BITOP", operation, destination, .. keys], destination, true).AsValue().ToInt64();
 
+    /// <summary>PFADD：向 HyperLogLog 添加元素</summary>
     public long PfAdd(string key, params string[] elements) =>
         ExecuteResultSync(["PFADD", key, .. elements], key, true).AsValue().ToInt64();
 
+    /// <summary>PFCOUNT：估算基数</summary>
     public long PfCount(params string[] keys) =>
         ExecuteResultSync(["PFCOUNT", .. keys], keys[0]).AsValue().ToInt64();
 
+    /// <summary>PFMERGE：合并多个 HyperLogLog</summary>
     public bool PfMerge(string destination, params string[] sources) =>
         ExecuteResultSync(["PFMERGE", destination, .. sources], destination, true).AsValue().ToBoolean();
 
+    /// <summary>GEOADD：添加地理坐标，可带 NX/XX/CH</summary>
     public long GeoAdd(string key, IEnumerable<(double Longitude, double Latitude, string Member)> positions, CancellationToken cancellationToken = default)
     {
         var args = new List<string> { "GEOADD", key };
@@ -1365,9 +1488,11 @@ public sealed partial class QuickRedisClient
         return args.Count == 2 ? 0 : ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToInt64();
     }
 
+    /// <summary>GEODIST：两点间距离</summary>
     public RedisValue GeoDistance(string key, string member1, string member2, string unit = "km", CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["GEODIST", key, member1, member2, unit], key, cancellationToken: cancellationToken).AsValue();
 
+    /// <summary>GEOPOS：取成员经纬度</summary>
     public (double Longitude, double Latitude)?[] GeoPos(string key, IEnumerable<string> members, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(["GEOPOS", key, .. members], key, cancellationToken: cancellationToken);
@@ -1390,6 +1515,7 @@ public sealed partial class QuickRedisClient
         }).ToArray();
     }
 
+    /// <summary>GEOHASH：取成员的 geohash 字符串</summary>
     public RedisValue[] GeoHash(string key, IEnumerable<string> members, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(["GEOHASH", key, .. members], key, cancellationToken: cancellationToken);
@@ -1398,6 +1524,7 @@ public sealed partial class QuickRedisClient
 
     // ---- Stream ---------------------------------------------------------------------------
 
+    /// <summary>XADD：追加流条目，返回条目 ID</summary>
     public RedisValue XAdd(
         string key,
         IEnumerable<KeyValuePair<string, RedisValueInput>> entries,
@@ -1420,15 +1547,19 @@ public sealed partial class QuickRedisClient
         return ExecuteInputsSync(key, true, cancellationToken, [.. args]).AsValue();
     }
 
+    /// <summary>XADD：追加流条目，返回条目 ID</summary>
     public RedisValue XAdd(string key, string field, string value, CancellationToken cancellationToken = default) =>
         XAdd(key, [new KeyValuePair<string, RedisValueInput>(field, value)], null, cancellationToken);
 
+    /// <summary>XLEN：流长度</summary>
     public long XLen(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["XLEN", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
+    /// <summary>XRANGE：按 ID 区间正序读取条目</summary>
     public RedisResult[] XRange(string key, string start = "-", string end = "+", long? count = null, CancellationToken cancellationToken = default) =>
         XRangeCore("XRANGE", key, start, end, count, cancellationToken);
 
+    /// <summary>XREVRANGE：按 ID 区间反向读取条目</summary>
     public RedisResult[] XRevRange(string key, string end = "+", string start = "-", long? count = null, CancellationToken cancellationToken = default) =>
         XRangeCore("XREVRANGE", key, end, start, count, cancellationToken);
 
@@ -1445,9 +1576,11 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray() : [];
     }
 
+    /// <summary>XREAD：读取新条目，可阻塞</summary>
     public RedisResult[] XRead(IEnumerable<KeyValuePair<string, string>> streams, long? count = null, long? blockMs = null, CancellationToken cancellationToken = default) =>
         XReadCore("XREAD", null, null, streams, count, blockMs, false, cancellationToken);
 
+    /// <summary>XREADGROUP：以消费者组身份读取</summary>
     public RedisResult[] XReadGroup(string group, string consumer, IEnumerable<KeyValuePair<string, string>> streams, long? count = null, long? blockMs = null, bool noAck = false, CancellationToken cancellationToken = default) =>
         XReadCore("XREADGROUP", group, consumer, streams, count, blockMs, noAck, cancellationToken);
 
@@ -1499,6 +1632,7 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray() : [];
     }
 
+    /// <summary>XGROUP CREATE：创建消费者组</summary>
     public bool XGroupCreate(string key, string group, string id = "$", bool mkStream = false, CancellationToken cancellationToken = default)
     {
         List<string> args = ["XGROUP", "CREATE", key, group, id];
@@ -1510,12 +1644,15 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToBoolean();
     }
 
+    /// <summary>XACK：确认条目，返回确认数</summary>
     public long XAck(string key, string group, params string[] ids) =>
         ExecuteResultSync(["XACK", key, group, .. ids], key, true).AsValue().ToInt64();
 
+    /// <summary>XDEL：删除条目，返回删除数</summary>
     public long XDel(string key, params string[] ids) =>
         ExecuteResultSync(["XDEL", key, .. ids], key, true).AsValue().ToInt64();
 
+    /// <summary>XTRIM：按 MAXLEN/MINID 裁剪流</summary>
     public long XTrim(string key, long maxLen, bool approximate = true, CancellationToken cancellationToken = default)
     {
         List<string> args = ["XTRIM", key, "MAXLEN"];
@@ -2260,6 +2397,7 @@ public sealed partial class QuickRedisClient
 
     // ---- Script ---------------------------------------------------------------------------
 
+    /// <summary>EVAL：执行 Lua 脚本</summary>
     public RedisValue Eval(string script, IReadOnlyList<string> keys, IReadOnlyList<string> arguments, CancellationToken cancellationToken = default)
     {
         var cmd = new List<string> { "EVAL", script, keys.Count.ToString(CultureInfo.InvariantCulture) };
@@ -2268,12 +2406,15 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync([.. cmd], keys.Count > 0 ? keys[0] : string.Empty, true, cancellationToken).AsValue();
     }
 
+    /// <summary>EVAL：执行 Lua 脚本</summary>
     public RedisValue Eval(string script, CancellationToken cancellationToken = default) =>
         Eval(script, [], [], cancellationToken);
 
+    /// <summary>预编码脚本字节的 EVAL（热路径只编码一次）</summary>
     public RedisResult EvalScript(byte[] script, string key, IReadOnlyList<RedisValueInput>? arguments = null, CancellationToken cancellationToken = default) =>
         Eval(script, key, arguments, cancellationToken);
 
+    /// <summary>EVALSHA：按脚本摘要执行</summary>
     public RedisValue EvalSha(string sha1, IReadOnlyList<string> keys, IReadOnlyList<string> arguments, CancellationToken cancellationToken = default)
     {
         var cmd = new List<string> { "EVALSHA", sha1, keys.Count.ToString(CultureInfo.InvariantCulture) };
@@ -2282,15 +2423,18 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync([.. cmd], keys.Count > 0 ? keys[0] : string.Empty, true, cancellationToken).AsValue();
     }
 
+    /// <summary>SCRIPT LOAD：把脚本载入服务器缓存，返回 sha1</summary>
     public RedisValue ScriptLoad(string script, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["SCRIPT", "LOAD", script], string.Empty, true, cancellationToken).AsValue();
 
+    /// <summary>SCRIPT EXISTS：查询脚本是否已在缓存</summary>
     public bool[] ScriptExists(params string[] sha1s)
     {
         RedisResult result = ExecuteResultSync(["SCRIPT", "EXISTS", .. sha1s], string.Empty);
         return result.IsArray ? result.AsArray().Select(x => x.AsValue().ToBoolean()).ToArray() : [];
     }
 
+    /// <summary>SCRIPT FLUSH：清空脚本缓存</summary>
     public bool ScriptFlush(CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["SCRIPT", "FLUSH"], string.Empty, true, cancellationToken).AsValue().ToBoolean();
 
@@ -2410,19 +2554,24 @@ public sealed partial class QuickRedisClient
 
     // ---- Server ---------------------------------------------------------------------------
 
+    /// <summary>PING：连通性探测</summary>
     public bool Ping(CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["PING"], string.Empty, cancellationToken: cancellationToken).AsValue().ToString()
             .Equals("PONG", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>INFO：服务器信息（分节返回，节点本地）</summary>
     public RedisValue Info(string section = "server", CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["INFO", section], string.Empty, cancellationToken: cancellationToken).AsValue();
 
+    /// <summary>DBSIZE：当前库键数（节点本地）</summary>
     public long DbSize(CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["DBSIZE"], string.Empty, cancellationToken: cancellationToken).AsValue().ToInt64();
 
+    /// <summary>FLUSHDB：清空当前库</summary>
     public void FlushDb(CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["FLUSHDB"], string.Empty, true, cancellationToken);
 
+    /// <summary>TIME：服务器 Unix 秒 + 微秒</summary>
     public (long Seconds, long Microseconds) Time(CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(["TIME"], string.Empty, cancellationToken: cancellationToken);
@@ -2430,6 +2579,7 @@ public sealed partial class QuickRedisClient
         return parts.Length >= 2 ? (parts[0].AsValue().ToInt64(), parts[1].AsValue().ToInt64()) : (0, 0);
     }
 
+    /// <summary>CONFIG GET：读服务器配置项</summary>
     public Dictionary<string, string> ConfigGet(string parameter, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(["CONFIG", "GET", parameter], string.Empty, cancellationToken: cancellationToken);
@@ -2443,26 +2593,33 @@ public sealed partial class QuickRedisClient
         return dict;
     }
 
+    /// <summary>CONFIG SET：改服务器配置项</summary>
     public bool ConfigSet(string parameter, string value, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["CONFIG", "SET", parameter, value], string.Empty, true, cancellationToken).AsValue().ToBoolean();
 
+    /// <summary>CLIENT SETNAME：给本连接命名</summary>
     public bool ClientSetName(string name, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["CLIENT", "SETNAME", name], string.Empty, true, cancellationToken).AsValue().ToBoolean();
 
+    /// <summary>CLIENT GETNAME：读本连接名</summary>
     public RedisValue ClientGetName(CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["CLIENT", "GETNAME"], string.Empty, cancellationToken: cancellationToken).AsValue();
 
+    /// <summary>CLUSTER INFO：集群状态（节点本地）</summary>
     public RedisValue ClusterInfo(CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["CLUSTER", "INFO"], string.Empty, cancellationToken: cancellationToken).AsValue();
 
+    /// <summary>CLUSTER NODES：节点表</summary>
     public RedisValue ClusterNodes(CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["CLUSTER", "NODES"], string.Empty, cancellationToken: cancellationToken).AsValue();
 
     // ---- Pub/Sub ---------------------------------------------------------------------------
 
+    /// <summary>PUBLISH：向频道投递消息，返回收到消息的订阅者数</summary>
     public long Publish(string channel, string message, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["PUBLISH", channel, message], channel, true, cancellationToken).AsValue().ToInt64();
 
+    /// <summary>PUBSUB CHANNELS：活跃频道（节点本地）</summary>
     public RedisValue[] PubSubChannels(string? pattern = null, CancellationToken cancellationToken = default)
     {
         string[] args = pattern is null ? ["PUBSUB", "CHANNELS"] : ["PUBSUB", "CHANNELS", pattern];
@@ -2470,6 +2627,7 @@ public sealed partial class QuickRedisClient
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
 
+    /// <summary>PUBSUB NUMSUB：频道的订阅者数</summary>
     public RedisValue[] PubSubNumSub(IEnumerable<string> channels, CancellationToken cancellationToken = default)
     {
         RedisResult result = ExecuteResultSync(["PUBSUB", "NUMSUB", .. channels], string.Empty, cancellationToken: cancellationToken);
@@ -2478,9 +2636,11 @@ public sealed partial class QuickRedisClient
 
     // ---- Transaction / Pipeline -------------------------------------------------------------
 
+    /// <summary>开启事务（独占连接，可选 WATCH）</summary>
     public QuickRedisTransactionSync BeginTransaction(CancellationToken cancellationToken = default) =>
         BeginTransaction([], cancellationToken);
 
+    /// <summary>开启事务（独占连接，可选 WATCH）</summary>
     public QuickRedisTransactionSync BeginTransaction(IEnumerable<string> watchKeys, CancellationToken cancellationToken = default)
     {
         string[] keys = watchKeys.ToArray();
@@ -2509,9 +2669,11 @@ public sealed partial class QuickRedisClient
         }
     }
 
+    /// <summary>管道：一次写出多条命令并按序读回</summary>
     public RedisResult[] Pipeline(IReadOnlyList<string[]> commands, CancellationToken cancellationToken = default) =>
         PipelineSync(commands, cancellationToken);
 
+    /// <summary>原始命令直通：保留完整回复结构</summary>
     public RedisResult Execute(string key, bool write, params string[] arguments) =>
         ExecuteResultSync(arguments, key, write);
 
@@ -2519,6 +2681,7 @@ public sealed partial class QuickRedisClient
     public RedisResult Execute(string key, bool write, CancellationToken cancellationToken, params string[] arguments) =>
         ExecuteResultSync(arguments, key, write, cancellationToken);
 
+    /// <summary>二进制安全的原始命令直通</summary>
     public RedisResult ExecuteInputs(string key, bool write, params RedisValueInput[] arguments) =>
         ExecuteInputsSync(key, write, CancellationToken.None, arguments);
 
@@ -2552,6 +2715,7 @@ public sealed class QuickRedisTransactionSync : IDisposable
         _pool = pool;
     }
 
+    /// <summary>把命令入队到已开启的事务</summary>
     public QuickRedisTransactionSync Queue(string[] arguments)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -2559,12 +2723,16 @@ public sealed class QuickRedisTransactionSync : IDisposable
         return this;
     }
 
+    /// <summary>入队 SET</summary>
     public QuickRedisTransactionSync QueueSet(string key, string value) => Queue(["SET", key, value]);
 
+    /// <summary>入队 INCR</summary>
     public QuickRedisTransactionSync QueueIncr(string key) => Queue(["INCR", key]);
 
+    /// <summary>入队 HSET</summary>
     public QuickRedisTransactionSync QueueHSet(string key, string field, string value) => Queue(["HSET", key, field, value]);
 
+    /// <summary>入队 DEL</summary>
     public QuickRedisTransactionSync QueueDel(params string[] keys) => Queue(["DEL", .. keys]);
 
     /// <summary>执行事务，返回每个入队命令的结果；被 WATCH 中止时返回 null。</summary>
@@ -2593,6 +2761,7 @@ public sealed class QuickRedisTransactionSync : IDisposable
         return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : null;
     }
 
+    /// <summary>DISCARD：放弃事务并归还连接</summary>
     public void Discard(CancellationToken cancellationToken = default)
     {
         _connection.SendResultSync(RespWriter.Encode("DISCARD"), cancellationToken);
@@ -2611,6 +2780,7 @@ public sealed class QuickRedisTransactionSync : IDisposable
         }
     }
 
+    /// <summary>未提交则 DISCARD，随后归还独占连接（同步）</summary>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)

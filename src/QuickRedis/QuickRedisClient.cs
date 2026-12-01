@@ -19,10 +19,13 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         _ownsRouter = ownsRouter;
     }
 
+    /// <summary>当前客户端的拓扑类型</summary>
     public RedisTopology Topology { get; private init; }
 
+    /// <summary>对象→字节的序列化委托</summary>
     public RedisSerializeDelegate Serialize { get; private init; } = DefaultRedisSerializer.Serialize;
 
+    /// <summary>字节→对象的反序列化委托</summary>
     public RedisDeserializeDelegate Deserialize { get; private init; } = DefaultRedisSerializer.Deserialize;
 
     /// <summary>断连时是否重发写命令（来自 <see cref="RedisOptions.RetryWritesOnDisconnect"/>）。</summary>
@@ -115,6 +118,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         throw new RedisException("Redis 请求重试次数已用尽");
     }
 
+    /// <summary>按 RedisOptions 构造客户端（四种拓扑的统一入口）</summary>
     public static QuickRedisClient Create(RedisOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -164,15 +168,19 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         };
     }
 
+    /// <summary>单机拓扑构造入口</summary>
     public static QuickRedisClient Standalone(string connectionString) =>
         Create(RedisOptions.Standalone(connectionString));
 
+    /// <summary>主从拓扑构造入口</summary>
     public static QuickRedisClient MasterReplica(string master, params string[] replicas) =>
         Create(RedisOptions.MasterReplica(master, replicas));
 
+    /// <summary>哨兵拓扑构造入口</summary>
     public static QuickRedisClient Sentinel(string masterName, params string[] sentinels) =>
         Create(RedisOptions.Sentinel(masterName, sentinels));
 
+    /// <summary>集群拓扑构造入口</summary>
     public static QuickRedisClient Cluster(params string[] nodes) =>
         Create(RedisOptions.Cluster(nodes));
 
@@ -569,6 +577,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
             && (endpoint = parts[2]).Length > 0;
     }
 
+    /// <summary>关闭本客户端持有的全部连接池（与 Dispose 幂等互斥）</summary>
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0 || !_ownsRouter)

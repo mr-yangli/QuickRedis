@@ -7,9 +7,13 @@ namespace QuickRedis;
 /// </summary>
 public enum RedisTopology
 {
+    /// <summary>单机拓扑构造入口</summary>
     Standalone,
+    /// <summary>哨兵：自动发现主从并在故障切换后刷新</summary>
     Sentinel,
+    /// <summary>集群：按 CRC16 槽位路由并跟随 MOVED/ASK</summary>
     Cluster,
+    /// <summary>主从：写主读从，副本轮询</summary>
     MasterReplica
 }
 
@@ -94,6 +98,7 @@ public sealed record RedisEndPoint(
     /// <summary>IPv6 主机自动加方括号，保证 HostAndPort 可直接对比与回连。</summary>
     public string HostAndPort => Host.Contains(':') ? $"[{Host}]:{Port}" : $"{Host}:{Port}";
 
+    /// <summary>解析连接串为端点配置</summary>
     public static RedisEndPoint Parse(string connectionString)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
@@ -204,14 +209,19 @@ public sealed record RedisEndPoint(
 /// </summary>
 public sealed class RedisOptions
 {
+    /// <summary>主节点（或哨兵发现前的模板）端点配置</summary>
     public RedisEndPoint Primary { get; set; } = new("127.0.0.1");
 
+    /// <summary>只读副本端点列表（主从拓扑）</summary>
     public IReadOnlyList<RedisEndPoint> Replicas { get; set; } = [];
 
+    /// <summary>哨兵节点连接串列表（哨兵拓扑）</summary>
     public IReadOnlyList<string> Sentinels { get; set; } = [];
 
+    /// <summary>要发现的哨兵主服务名</summary>
     public string? SentinelMasterName { get; set; }
 
+    /// <summary>拓扑类型；由所选工厂设定</summary>
     public RedisTopology Topology { get; set; } = RedisTopology.Standalone;
 
     /// <summary>
@@ -234,9 +244,11 @@ public sealed class RedisOptions
     /// </summary>
     public bool RetryWritesOnDisconnect { get; set; } = true;
 
+    /// <summary>单机拓扑选项</summary>
     public static RedisOptions Standalone(string connectionString) =>
         new() { Primary = RedisEndPoint.Parse(connectionString), Topology = RedisTopology.Standalone };
 
+    /// <summary>主从拓扑选项</summary>
     public static RedisOptions MasterReplica(string master, params string[] replicas) =>
         new()
         {
@@ -245,6 +257,7 @@ public sealed class RedisOptions
             Topology = RedisTopology.MasterReplica
         };
 
+    /// <summary>哨兵拓扑选项</summary>
     public static RedisOptions Sentinel(string masterName, params string[] sentinels) =>
         new()
         {
@@ -253,6 +266,7 @@ public sealed class RedisOptions
             Topology = RedisTopology.Sentinel
         };
 
+    /// <summary>集群拓扑选项</summary>
     public static RedisOptions Cluster(params string[] nodes)
     {
         if (nodes is null || nodes.Length == 0)

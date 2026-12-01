@@ -21,8 +21,10 @@ public delegate object? RedisDeserializeDelegate(ReadOnlyMemory<byte> payload, T
 /// </summary>
 public interface IRedisSerializationProvider
 {
+    /// <summary>对象→字节的序列化委托</summary>
     RedisSerializeDelegate Serialize { get; }
 
+    /// <summary>字节→对象的反序列化委托</summary>
     RedisDeserializeDelegate Deserialize { get; }
 }
 

@@ -65,6 +65,7 @@ public sealed class QuickRedisTransaction : IAsyncDisposable
         _pool = pool;
     }
 
+    /// <summary>把命令入队到已开启的事务</summary>
     public QuickRedisTransaction Queue(string[] arguments)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -72,15 +73,19 @@ public sealed class QuickRedisTransaction : IAsyncDisposable
         return this;
     }
 
+    /// <summary>入队 SET</summary>
     public QuickRedisTransaction QueueSet(string key, string value) =>
         Queue(["SET", key, value]);
 
+    /// <summary>入队 INCR</summary>
     public QuickRedisTransaction QueueIncr(string key) =>
         Queue(["INCR", key]);
 
+    /// <summary>入队 HSET</summary>
     public QuickRedisTransaction QueueHSet(string key, string field, string value) =>
         Queue(["HSET", key, field, value]);
 
+    /// <summary>入队 DEL</summary>
     public QuickRedisTransaction QueueDel(params string[] keys) =>
         Queue(["DEL", .. keys]);
 
@@ -112,6 +117,7 @@ public sealed class QuickRedisTransaction : IAsyncDisposable
         return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : null;
     }
 
+    /// <summary>DISCARD：放弃事务并归还连接</summary>
     public async ValueTask DiscardAsync(CancellationToken cancellationToken = default)
     {
         await _connection.SendResultAsync(RespWriter.Encode("DISCARD"), cancellationToken);
@@ -130,6 +136,7 @@ public sealed class QuickRedisTransaction : IAsyncDisposable
         }
     }
 
+    /// <summary>未提交则 DISCARD，随后归还独占连接</summary>
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
