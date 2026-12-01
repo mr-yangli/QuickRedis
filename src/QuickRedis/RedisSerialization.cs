@@ -73,7 +73,17 @@ internal static class DefaultRedisSerializer
             );
         }
 
-        if (IsPrimitiveLike(type) && value is IFormattable formattable)
+        // Nullable<T> 拆到底层类型处理：装箱后值本身就是底层类型，只需按有效类型选分支。
+        Type effective = Nullable.GetUnderlyingType(type) ?? type;
+
+        // 枚举按其底层整数编解码：IConvertible 是枚举的隐式接口，零反射零依赖。
+        // 用整数而不是名字，避免枚举重排/改名时把已存数据变成无效值——需要按名存储请自配委托。
+        if (effective.IsEnum && value is IConvertible convertibleEnum)
+        {
+            return Encoding.UTF8.GetBytes(convertibleEnum.ToInt64(null).ToString(CultureInfo.InvariantCulture));
+        }
+
+        if (IsPrimitiveLike(effective) && value is IFormattable formattable)
         {
             return Encoding.UTF8.GetBytes(formattable.ToString(null, CultureInfo.InvariantCulture));
         }
@@ -86,89 +96,103 @@ internal static class DefaultRedisSerializer
     internal static object? Deserialize(ReadOnlyMemory<byte> payload, Type type)
     {
         ReadOnlySpan<byte> span = payload.Span;
+        Type effective = Nullable.GetUnderlyingType(type) ?? type;
 
-        if (type == typeof(string))
+        // Redis 的 SET 无法区分 nil 与空 bulk（SET k "" 存的就是空 bulk），
+        // 因此约定空载荷视作"缺失"：null 能原样往返，代价是写入的空调和读回是 null。
+        // 需要严格区分空串与缺失的调用方请走非泛型的字节级 API 或自配委托。
+        if (span.IsEmpty)
+        {
+            return null;
+        }
+
+        if (effective.IsEnum)
+        {
+            return Utf8Parser.TryParse(span, out long enumValue, out _) ? Enum.ToObject(effective, enumValue) : null;
+        }
+
+        if (effective == typeof(string))
         {
             return Encoding.UTF8.GetString(span);
         }
 
-        if (type == typeof(byte[]))
+        if (effective == typeof(byte[]))
         {
             return payload.ToArray();
         }
 
-        if (type == typeof(bool))
+        if (effective == typeof(bool))
         {
             string booleanText = Encoding.UTF8.GetString(span);
             return booleanText is "1" or "true" or "True" or "TRUE" or "ok" or "OK";
         }
 
-        if (type == typeof(char))
+        if (effective == typeof(char))
         {
             return span.Length > 0 ? (char)span[0] : '\0';
         }
 
-        if (type == typeof(int))
+        if (effective == typeof(int))
         {
             return Utf8Parser.TryParse(span, out int value, out _) ? value : 0;
         }
 
-        if (type == typeof(long))
+        if (effective == typeof(long))
         {
             return Utf8Parser.TryParse(span, out long value, out _) ? value : 0L;
         }
 
-        if (type == typeof(short))
+        if (effective == typeof(short))
         {
             return Utf8Parser.TryParse(span, out short value, out _) ? value : (short)0;
         }
 
-        if (type == typeof(ushort))
+        if (effective == typeof(ushort))
         {
             return Utf8Parser.TryParse(span, out ushort value, out _) ? value : (ushort)0;
         }
 
-        if (type == typeof(byte))
+        if (effective == typeof(byte))
         {
             return Utf8Parser.TryParse(span, out byte value, out _) ? value : (byte)0;
         }
 
-        if (type == typeof(sbyte))
+        if (effective == typeof(sbyte))
         {
             return Utf8Parser.TryParse(span, out sbyte value, out _) ? value : (sbyte)0;
         }
 
-        if (type == typeof(uint))
+        if (effective == typeof(uint))
         {
             return Utf8Parser.TryParse(span, out uint value, out _) ? value : 0U;
         }
 
-        if (type == typeof(ulong))
+        if (effective == typeof(ulong))
         {
             return Utf8Parser.TryParse(span, out ulong value, out _) ? value : 0UL;
         }
 
-        if (type == typeof(float))
+        if (effective == typeof(float))
         {
             return Utf8Parser.TryParse(span, out float value, out _) ? value : 0F;
         }
 
-        if (type == typeof(double))
+        if (effective == typeof(double))
         {
             return Utf8Parser.TryParse(span, out double value, out _) ? value : 0D;
         }
 
-        if (type == typeof(decimal))
+        if (effective == typeof(decimal))
         {
             return Utf8Parser.TryParse(span, out decimal value, out _) ? value : 0M;
         }
 
-        if (type == typeof(Guid))
+        if (effective == typeof(Guid))
         {
             return Utf8Parser.TryParse(span, out Guid value, out _) ? value : Guid.Empty;
         }
 
-        if (type == typeof(DateTimeOffset))
+        if (effective == typeof(DateTimeOffset))
         {
             return DateTimeOffset.TryParse(
                 Encoding.UTF8.GetString(span),
@@ -180,7 +204,7 @@ internal static class DefaultRedisSerializer
                 : default;
         }
 
-        if (type == typeof(DateTime))
+        if (effective == typeof(DateTime))
         {
             return DateTime.TryParse(
                 Encoding.UTF8.GetString(span),
@@ -192,7 +216,7 @@ internal static class DefaultRedisSerializer
                 : default;
         }
 
-        if (type == typeof(TimeSpan))
+        if (effective == typeof(TimeSpan))
         {
             return TimeSpan.TryParse(
                 Encoding.UTF8.GetString(span),

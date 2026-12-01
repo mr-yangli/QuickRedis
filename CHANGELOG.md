@@ -12,6 +12,21 @@
 - 新增 `DisposalTests` 六例（双契约、同步/异步释放均关闭共享与独占连接、两个方向重复释放幂等、释放后命令报 `ObjectDisposedException`）。DI 实测口径：工厂 / keyed / 按具体类型注册在同步 `Dispose()` 下不再抛异常且连接池真被关闭；`AddSingleton<IRedisClient>(实例)` 仍不由容器负责释放，要继续用工厂注册。
 - **泛型序列化便利方法铺满高频命令**：`RedisSerializationExtensions` 在原有 `Get/Set/HGet/HSet`（异步 `*Async`、同步同名）之外补 `SetNx` / `SetEx` / `GetSet` / `GetDel` / `MGet` / `MSet` / `MSetNx` / `GetOrSet` 与 Hash 侧 `HSetNx` / `HMGet` / `HGetAll` / `HMSet`，同步异步成对共 24 个，全部复用 `RedisOptions.Serialize` / `Deserialize` 委托，键或字段缺失返回 `default(T)`。`GetOrSet` 是缓存旁路，非原子。
 - **接口变更（对自定义替身是破坏性的）**：`IRedisClient` 与 `ISyncRedisClient` 现在都继承 `IRedisSerializationProvider`，泛型扩展因此去掉运行时 `is` 判断与 `InvalidOperationException` 兜底。代价是自己实现这两个接口的测试替身必须补上 `Serialize` / `Deserialize` 两个属性（可直接用默认序列化器）；`QuickRedisClient` 的使用方无感。
+- **`Ttl` / `TtlAsync` 单位修正（破坏性行为变更）**：这两个方法此前发的是 `PTTL`，返回毫秒却叫 TTL，与 Redis 语义差 1000 倍（写 `EXPIRE` 条件用例时被断言暴露）。现改为发 `TTL`（秒），并新增 `PTtl` / `PTtlAsync` 提供毫秒口径。原先按毫秒读 `Ttl` 返回值的调用方需改用 `PTtl`。
+- **同步阻塞命令不再被 5s 掐断**：`TcpClient.ReceiveTimeout`（默认 5000ms）只作用于同步读，`Sync.BLPop(keys, 30)` 这类合法长阻塞会在 5.0s 抛 `IOException`（实测；异步对照 30.1s 正常）。`SendResultSync` 增加 `blocking` 通路，独占连接期间临时放开 socket 超时、读完恢复；`BLPOP/BRPOP/XREAD BLOCK/BLMOVE/BZPOPMIN/BZPOPMAX/BLMPOP` 均走该通路。
+- **默认序列化器补 enum 与 `Nullable<T>`**：此前 `DayOfWeek` 与 `int?` 都直接抛 `NotSupportedException`（`Type.IsPrimitive` 不含枚举，`Nullable<T>` 也不是基元类型），最常见的两种值类型不可用。现枚举按其**底层整数**编解码（`IConvertible` + `Enum.ToObject`，仍零反射零依赖，trim/AOT 分析器 0 警告），`Nullable<T>` 拆到底层类型；`long` 底层、负值与 `[Flags]` 组合均已覆盖。
+- **泛型读写的空载荷语义（行为变更）**：Redis 的 `SET` 无法区分 nil 与空 bulk（`SET k ""` 存的就是空 bulk），故约定**空载荷视作缺失**——`SetAsync<string?>(k, null)` 之后 `GetAsync<string>(k)` 返回 `null` 而不是 `""`。代价是写入的空调和读回是 null；需要严格区分空串与缺失的调用方请走非泛型字节级 API 或自配委托。
+- **命令面补齐（异步与同步成对，约 120 个新方法）**：
+  - 逃生口：`IRedisClient` 补 `ExecuteAsync` / `ExecuteInputsAsync`（此前原始直通只在同步面，`ExecuteAsync` 是私有的，持接口者跑不了未封装命令）；`ISyncRedisClient` 补 `Acquire`。
+  - 脚本/函数：`EvalSha` 带脚本原文的重写在 `NOSCRIPT` 时自动 `SCRIPT LOAD` 重试一次；`FUNCTION LOAD/DELETE/LIST/DUMP/RESTORE/FLUSH/STATS`、`FCALL/FCALL_RO`、`SCRIPT KILL`、带 ct 的 `ScriptExists`。
+  - 排序集：`ZAddFlags`（NX/XX/GT/LT/CH/INCR）与 `ZAddIncr`、`ZDiff/ZUnion/ZInter`、`ZDiffStore`、`ZRangeStore`、`ZRangeByLex/ZRevRangeByLex/ZLexCount/ZRemRangeByLex`、`BZPopMin/BZPopMax/BZMPOP`。
+  - 流：`StreamTrimOptions`（MAXLEN/MINID/~/LIMIT）+ `XAdd` 裁剪与 NOMKSTREAM、`XPending` 摘要与明细、`XClaim`、`XAutoClaim`、`XInfo Stream/Groups/Consumers`、`XGroup SetId/CreateConsumer/DelConsumer/Destroy`、`XSetId`——消费者组的运维与恢复能力此前完全缺失。
+  - 列表/集合：`LPop/RPop/SPop` 带 count、`LPosCount`（与单值 `LPos` 分开命名以避免重载歧义）、`BLMove`、`LMPop/BLMPop/ZMPop`。
+  - Geo/BITFIELD：`GeoSearchOptions`/`GeoSearchResult`/`BitFieldOperation`、`GeoSearch` 三种形状 + `GeoSearchStore`、`GeoRadius/GeoRadiusByMember/GeoRadiusStore`、`GEOADD` 的 NX/XX/CH、`BitField/BitFieldRo`、`BITCOUNT/BITPOS` 的 BIT|BYTE 单位。地理回复元素顺序实测固定为 成员→距离→geohash→坐标（与请求 `WITH*` 顺序无关）。
+  - 键/过期：`ExpireCondition`（NX/XX/GT/LT）+ 四个过期命令的条件重载、`SetOptions`（XX/EXAT/PXAT/KEEPTTL）、`SetGet`、`GetEx` 的 EXAT/PXAT、`Copy` 带 DB、`Object Encoding/IdleTime/RefCount/Freq`、`Memory Usage/Doctor/Stats`、`Sort` 与 `SortStore` 拆开（`SORT … STORE` 返回计数而非数组，混在一个返回类型里会丢结果）、`SortRo`、`Lcs`/`LcsIdx`、`Wait`、`FlushAll`、`SwapDb`。
+  - 集群与分片：`ScanKeys`/`ScanKeysAsync`（IAsyncEnumerable）按主节点扇出——既有 `ScanAsync` 是节点本地命令，集群下只能看到一个节点的键；`CLUSTER SLOTS/SHARDS/KEYSLOT/COUNTKEYSINSLOT/GETKEYSINSLOT/REPLICAS/MYID`，其中 COUNT/GET 走新增的按槽路由通路（节点本地命令按空键路由会随机落点、只返回该节点份额）；`SPublish`、`PUBSUB SHARDCHANNELS/SHARDNUMSUB/NUMPAT`。`SSUBSCRIBE` 需要按槽分布的常驻订阅连接，属订阅者改造，本轮未做。
+  - 管理面：`SLOWLOG GET/LEN/RESET`、`ACL WHOAMI/LIST/GETUSER/CAT`、`CLIENT LIST/ID/INFO/GETREDIR/UNBLOCK`、`COMMAND COUNT/INFO`、`LATENCY LATEST/HISTORY/RESET`。
+- **测试册新增 7 册**：ClusterTests、ScriptingTests、SortedSetTests、StreamTests、ListSetTests、GeoBitFieldTests、KeyAdminTests、AdminTests，加上既有各册共 314 例；本机 Windows 5.0.14 与 LAN 7.4.9 双靶验证，高版本命令按服务器版本动态跳过（本机 250 过 / 64 跳，7.4.9 全 157 过 0 跳）。
 
 ## 10.3.1
 

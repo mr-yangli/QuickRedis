@@ -10,6 +10,76 @@ public class SerializationTests
 {
     private sealed record User(int Id, string Name);
 
+    private enum BigKind : long
+    {
+        Negative = -5,
+        Large = 5_000_000_000L,
+    }
+
+    [Fact]
+    public async Task default_serializer_handles_enums_nullables_and_missing()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string e = K("def:enum"), e2 = K("def:enum2"), f = K("def:flags"), g = K("def:nint");
+        string h = K("def:ndto"), i = K("def:null"), j = K("def:bigenum");
+        try
+        {
+            // 枚举按底层整数存储（可跨语言/跨版本读）
+            Assert.True(await client.SetAsync(e, DayOfWeek.Wednesday));
+            Assert.Equal("3", (await client.GetAsync(e)).ToString());
+            Assert.Equal(DayOfWeek.Wednesday, await client.GetAsync<DayOfWeek>(e));
+            Assert.True(client.Sync.Set(e2, DayOfWeek.Sunday));
+            Assert.Equal(DayOfWeek.Sunday, client.Sync.Get<DayOfWeek>(e2));
+
+            // [Flags] 组合值
+            Assert.True(await client.SetAsync(f, System.IO.FileAttributes.ReadOnly | System.IO.FileAttributes.Hidden));
+            Assert.Equal(System.IO.FileAttributes.ReadOnly | System.IO.FileAttributes.Hidden, await client.GetAsync<System.IO.FileAttributes>(f));
+
+            // long 底层与负值
+            Assert.True(await client.SetAsync(j, BigKind.Large));
+            Assert.Equal(BigKind.Large, await client.GetAsync<BigKind>(j));
+            Assert.True(await client.SetAsync(j, BigKind.Negative));
+            Assert.Equal("-5", (await client.GetAsync(j)).ToString());
+            Assert.Equal(BigKind.Negative, client.Sync.Get<BigKind>(j));
+
+            // Nullable<T> 走底层类型
+            Assert.True(await client.SetAsync(g, 7));
+            Assert.Equal(7, await client.GetAsync<int?>(g));
+            Assert.Equal(7L, client.Sync.Get<long?>(g));
+            Assert.True(await client.SetAsync(h, new DateTimeOffset(2026, 12, 1, 10, 30, 0, TimeSpan.Zero)));
+            Assert.Equal(new DateTimeOffset(2026, 12, 1, 10, 30, 0, TimeSpan.Zero), await client.GetAsync<DateTimeOffset?>(h));
+
+            // null 往返：空 bulk 约定为缺失
+            Assert.True(await client.SetAsync<string?>(i, null));
+            Assert.Null(await client.GetAsync<string>(i));
+            Assert.Null(client.Sync.Get<string>(i));
+            Assert.Null(await client.GetAsync<int?>(i));
+
+            // 键不存在同样是 default(T)（值类型泛型的 T? 只是可空标注，实际返回默认值）
+            Assert.Equal(default, await client.GetAsync<DayOfWeek>(K("def:absent")));
+            Assert.Equal(default, client.Sync.Get<DayOfWeek>(K("def:absent")));
+        }
+        finally
+        {
+            await client.DelAsync(e, e2, f, g, h, i, j);
+        }
+    }
+
+    [Fact]
+    public void default_serializer_enum_and_nullable_are_reflection_free_on_the_wire()
+    {
+        // 直接验编解码层：枚举写整数、读回装箱为枚举本身（不是装箱整数），Nullable 走底层类型
+        byte[] enumBytes = DefaultRedisSerializer.Serialize(DayOfWeek.Thursday, typeof(DayOfWeek));
+        Assert.Equal("4", Encoding.UTF8.GetString(enumBytes));
+        Assert.Equal(DayOfWeek.Thursday, (DayOfWeek)DefaultRedisSerializer.Deserialize(enumBytes, typeof(DayOfWeek))!);
+
+        object? nullable = DefaultRedisSerializer.Deserialize("12"u8.ToArray(), typeof(int?));
+        Assert.Equal(12, (int)nullable!);
+        Assert.Empty(DefaultRedisSerializer.Serialize(null, typeof(int)));
+        Assert.Null(DefaultRedisSerializer.Deserialize(ReadOnlyMemory<byte>.Empty, typeof(int?)));
+    }
+
     private static readonly string Prefix = $"qr:ser:{Environment.ProcessId}:{Guid.NewGuid():N}:";
 
     private static string K(string name) => Prefix + name;
