@@ -140,12 +140,22 @@ public sealed partial class QuickRedisClient
         (await ExecuteAsync(["CONFIG", "SET", parameter, value], string.Empty, true, cancellationToken)).ToBoolean();
 
     /// <summary>CLIENT SETNAME：给本连接命名</summary>
-    public async ValueTask<bool> ClientSetNameAsync(string name, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["CLIENT", "SETNAME", name], string.Empty, true, cancellationToken)).ToBoolean();
+    /// <summary>
+    /// CLIENT SETNAME：设置**池级**连接名。它做两件事——给当前正在用的共享连接命名，
+    /// 并让此后**每条新建连接**在握手阶段自动带上该名字（覆盖哨兵/集群/主从下的全部连接池）。
+    /// 只命名某一条连接在池化客户端里没有意义（CLIENT LIST 只会看到一条带名字）；
+    /// 希望从第一条连接起就带名字，直接在连接串里写 <c>name=...</c>。
+    /// </summary>
+    public async ValueTask<bool> ClientSetNameAsync(string name, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        _router.SetClientName(name);
+        return (await ExecuteAsync(["CLIENT", "SETNAME", name], string.Empty, true, cancellationToken)).ToBoolean();
+    }
 
-    /// <summary>CLIENT GETNAME：读本连接名</summary>
+    /// <summary>CLIENT GETNAME：读一条独占连接的名字（即池级命名是否已对新建连接生效）。</summary>
     public async ValueTask<RedisValue> ClientGetNameAsync(CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["CLIENT", "GETNAME"], string.Empty, cancellationToken: cancellationToken);
+        (await ExecuteResultAsync(["CLIENT", "GETNAME"], string.Empty, false, true, cancellationToken)).AsValue();
 
     /// <summary>SCRIPT FLUSH：清空脚本缓存</summary>
     public async ValueTask<bool> ScriptFlushAsync(CancellationToken cancellationToken = default) =>

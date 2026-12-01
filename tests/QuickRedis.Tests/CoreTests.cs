@@ -73,6 +73,15 @@ public class CoreTests
         Assert.Throws<FormatException>(() => RedisEndPoint.Parse("127.0.0.1:notaport"));
         Assert.Throws<FormatException>(() => RedisEndPoint.Parse("127.0.0.1:6379,recivetimeout=3000"));
         Assert.Throws<FormatException>(() => RedisEndPoint.Parse("127.0.0.1:6379,nonsense"));
+
+        // minPoolSize=0 是合法配置（不预热），旧版本也接受，不能当成错误
+        Assert.Equal(0, RedisEndPoint.Parse("127.0.0.1:6379,minPoolSize=0").MinPoolSize);
+        Assert.Throws<ArgumentOutOfRangeException>(() => RedisEndPoint.Parse("127.0.0.1:6379,minPoolSize=-1"));
+
+        // 多主机串（StackExchange 风格）要指出去哪儿，而不是含糊一句"不是 key=value"
+        FormatException multiHost = Assert.Throws<FormatException>(
+            () => RedisEndPoint.Parse("127.0.0.1:6379,127.0.0.1:6380"));
+        Assert.Contains("Cluster", multiHost.Message, StringComparison.Ordinal);
     }
 
     [Fact]

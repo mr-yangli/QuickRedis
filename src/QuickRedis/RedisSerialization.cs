@@ -550,7 +550,7 @@ public static class RedisSerializationExtensions
         return result;
     }
 
-    /// <summary>序列化 + HMSET（整批写入字段）。</summary>
+    /// <summary>序列化 + HSET 批量（整批写入字段）。</summary>
     public static ValueTask HMSetAsync<T>(
         this IRedisClient client,
         string key,
@@ -709,7 +709,7 @@ public static class RedisSerializationExtensions
         return result;
     }
 
-    /// <summary>同步序列化 + HMSET。</summary>
+    /// <summary>同步序列化 + HSET 批量。</summary>
     public static void HMSet<T>(
         this ISyncRedisClient client,
         string key,

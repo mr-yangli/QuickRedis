@@ -297,6 +297,84 @@ public class ClusterTests
     }
 
     /// <summary>
+    /// 回归：EvalSha 的 NOSCRIPT 重载早先是用空键路由发 SCRIPT LOAD，会打到持有槽 0 的节点，
+    /// 而 NOSCRIPT 来自持有该键槽的节点——重载在集群里必然失败。现在改成直接 EVAL
+    /// （在应答节点执行并顺带缓存脚本），所以脚本必须出现在**该键所属节点**的缓存里。
+    /// </summary>
+    [Fact]
+    public async Task evalsha_noscript_reload_lands_on_the_node_that_answered()
+    {
+        await RedisClusterServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Cluster(RedisClusterServer.Nodes);
+
+        string key = KeyOutsideSlotZeroOwner(client);
+        string script = $"return 'cluster-reload' -- {Guid.NewGuid():N}";
+        string sha = Sha1Of(script);
+
+        try
+        {
+            // 该节点此刻没有这份脚本（新随机注释），第一次 EVALSHA 必回 NOSCRIPT
+            Assert.Equal("cluster-reload", (await client.EvalShaAsync(sha, script, [key], [])).ToString());
+
+            // 关键断言：脚本缓存落在**持有该键的节点**上（按 key 路由查询，而不是槽 0）
+            RedisResult exists = client.Sync.Execute(key, false, "SCRIPT", "EXISTS", sha);
+            Assert.Equal(1, exists.AsArray()[0].AsValue().ToInt64());
+
+            // 第二次按同一键路由，纯 EVALSHA 就命中该节点缓存（只给 sha1 的重载不做重载）
+            Assert.Equal("cluster-reload", (await client.EvalShaAsync(sha, [key], [])).ToString());
+        }
+        finally
+        {
+            await client.DelAsync(key);
+        }
+    }
+
+    private static string Sha1Of(string script) =>
+        Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(Encoding.UTF8.GetBytes(script))).ToLowerInvariant();
+
+    /// <summary>
+    /// 暴力找一个"归属节点 ≠ 槽 0 归属节点"的键，确保重载路由错误一定会暴露。
+    /// 槽位表只取一次（每候选键查一次 CLUSTER SLOTS 会是成千上万次往返）。
+    /// </summary>
+    private static string KeyOutsideSlotZeroOwner(QuickRedisClient client)
+    {
+        List<(int Start, int End, string Owner)> ranges = SlotRanges(client);
+        string ownerOfZero = OwnerOf(ranges, 0);
+
+        for (int i = 0; i < 100000; i++)
+        {
+            string candidate = K($"sha:{i}");
+            if (OwnerOf(ranges, SlotOf(candidate)) != ownerOfZero)
+            {
+                return candidate;
+            }
+        }
+
+        throw new InvalidOperationException("找不到跨节点的测试键");
+    }
+
+    private static List<(int Start, int End, string Owner)> SlotRanges(QuickRedisClient client)
+    {
+        var ranges = new List<(int, int, string)>();
+        foreach (RedisResult range in client.Execute(string.Empty, false, "CLUSTER", "SLOTS").AsArray())
+        {
+            RedisResult[] parts = range.AsArray();
+            if (parts.Length < 3)
+            {
+                continue;
+            }
+
+            RedisResult[] owner = parts[2].AsArray();
+            ranges.Add(((int)parts[0].AsValue().ToInt64(), (int)parts[1].AsValue().ToInt64(), $"{owner[0].AsValue()}:{owner[1].AsValue().ToInt64()}"));
+        }
+
+        return ranges;
+    }
+
+    private static string OwnerOf(List<(int Start, int End, string Owner)> ranges, int slot) =>
+        ranges.First(r => slot >= r.Start && slot <= r.End).Owner;
+
+    /// <summary>
     /// 从 CLUSTER SLOTS 找出不由种子节点持有的槽区间，再暴力搜一个落在该区间的键。
     /// 这样"单种子 +  foreign 槽"是构造出来的确定事实，不靠运气。
     /// </summary>

@@ -191,7 +191,7 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken
     ) => (await ExecuteInputsAsync(key, true, cancellationToken, "HSET", key, field, value)).AsValue().ToInt64();
 
-    /// <summary>HMSET：批量设置字段（服务器侧已并入 HSET）</summary>
+    /// <summary>HSET 批量：一次设置多个字段（发 HSET；HMSET 自 4.0 起废弃，两面统一）</summary>
     public async ValueTask HMSetAsync(
         string key,
         IReadOnlyDictionary<string, RedisValueInput> fields,
@@ -213,7 +213,7 @@ public sealed partial class QuickRedisClient
         await ExecuteInputsAsync(key, true, cancellationToken, [.. args]);
     }
 
-    /// <summary>HMSET：批量设置字段（服务器侧已并入 HSET）</summary>
+    /// <summary>HSET 批量：一次设置多个字段（发 HSET；HMSET 自 4.0 起废弃，两面统一）</summary>
     public ValueTask HMSetAsync(
         string key,
         IReadOnlyDictionary<string, string> fields,

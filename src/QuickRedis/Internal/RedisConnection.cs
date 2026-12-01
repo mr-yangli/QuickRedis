@@ -131,6 +131,12 @@ internal sealed class RedisConnection : IAsyncDisposable
             await SendCoreAsync(RespWriter.Encode("SELECT", _endPoint.Database.ToString()), cancellationToken);
         }
 
+        // 池级连接名：每条新连接自己命名，调用方无需（也无法）靠 CLIENT SETNAME 去追某一条池化连接
+        if (!string.IsNullOrEmpty(_endPoint.ClientName))
+        {
+            await SendCoreAsync(RespWriter.Encode("CLIENT", "SETNAME", _endPoint.ClientName), cancellationToken);
+        }
+
         if (_multiplexed)
         {
             _writerLoop = Task.Run(WriteLoopAsync);
@@ -197,6 +203,11 @@ internal sealed class RedisConnection : IAsyncDisposable
         if (_endPoint.Database != 0)
         {
             SendCoreSync(RespWriter.Encode("SELECT", _endPoint.Database.ToString()), cancellationToken);
+        }
+
+        if (!string.IsNullOrEmpty(_endPoint.ClientName))
+        {
+            SendCoreSync(RespWriter.Encode("CLIENT", "SETNAME", _endPoint.ClientName), cancellationToken);
         }
     }
 
@@ -1191,6 +1202,15 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 运行期连接名覆盖（由 CLIENT SETNAME 设置）：优先于端点里的 name=，
+    /// 且对**之后新建的每条连接**都生效——池化客户端只有在这里命名，才能让 CLIENT LIST 看到全部连接。
+    /// </summary>
+    internal string? ClientNameOverride;
+
+    private RedisEndPoint EffectiveEndPoint =>
+        ClientNameOverride is null ? EndPoint : EndPoint with { ClientName = ClientNameOverride };
+
     /// <summary>诊断：当前共享连接数（测试/运维观测用）。</summary>
     internal int SharedConnectionCount
     {
@@ -1325,7 +1345,7 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
                 }
             }
 
-            var connection = new RedisConnection(EndPoint, multiplexed: true);
+            var connection = new RedisConnection(EffectiveEndPoint, multiplexed: true);
             try
             {
                 await connection.ConnectAsync(cancellationToken);
@@ -1403,7 +1423,7 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
                 connection.DisposeSync();
             }
 
-            connection = new RedisConnection(EndPoint);
+            connection = new RedisConnection(EffectiveEndPoint);
             try
             {
                 connection.ConnectSync(cancellationToken);
@@ -1460,7 +1480,7 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
                 await connection.DisposeAsync();
             }
 
-            connection = new RedisConnection(EndPoint);
+            connection = new RedisConnection(EffectiveEndPoint);
             try
             {
                 await connection.ConnectAsync(cancellationToken);

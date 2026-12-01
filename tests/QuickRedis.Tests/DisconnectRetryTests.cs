@@ -37,6 +37,11 @@ public class DisconnectRetryTests
         /// <summary>服务器实际收到的命令条数（含被重发的那条）。</summary>
         public int Received => Volatile.Read(ref _received);
 
+        /// <summary>按到达顺序记录的命令首词（HSET/LPOP/…），用于断言"收到的是同一条写"而不只是"两帧"。</summary>
+        public string[] ReceivedVerbs => [.. _verbs];
+
+        private readonly System.Collections.Concurrent.ConcurrentQueue<string> _verbs = new();
+
         private async Task AcceptLoop()
         {
             while (!_stop.IsCancellationRequested)
@@ -69,6 +74,7 @@ public class DisconnectRetryTests
                     }
 
                     int index = Interlocked.Increment(ref _received);
+                    _verbs.Enqueue(command[0].ToUpperInvariant());
                     if (index == _dropAtCommandIndex)
                     {
                         // 关键：命令已被"执行"，但回复永远不到——客户端只能靠策略决定是否重发。
@@ -157,6 +163,8 @@ public class DisconnectRetryTests
         // 第一条命令的回复被吞掉 → 客户端换连接重发 → 服务器收到两次，写因此二次生效。
         Assert.True(await client.SetAsync("k", "v"));
         Assert.Equal(2, fake.Received);
+        // 不只是"两帧到达"，而是同一条写到了两次
+        Assert.Equal(new[] { "SET", "SET" }, fake.ReceivedVerbs);
     }
 
     [Fact]
@@ -173,6 +181,25 @@ public class DisconnectRetryTests
 
         // 没有第二次到达：至少一次的重复生效被策略挡掉了
         Assert.Equal(1, fake.Received);
+        Assert.Equal(new[] { "SET" }, fake.ReceivedVerbs);
+    }
+
+    /// <summary>
+    /// 两面统一发 HSET：HMSET 自 Redis 4.0 起废弃（精简发行版会移除），
+    /// 且同步面曾因发 HMSET 而拿不到"新增字段数"的回复形状。活库上两个命令字都可用，
+    /// 所以只能靠假服务器记录实际命令词来钉住这条。
+    /// </summary>
+    [Fact]
+    public async Task hmset_sends_hset_on_both_surfaces()
+    {
+        using FakeRedis fake = new(dropAtCommandIndex: -1);
+        await using var client = QuickRedisClient.Standalone(fake.ConnectionString);
+        var fields = new Dictionary<string, RedisValueInput> { ["f1"] = "v1", ["f2"] = "v2" };
+
+        await client.HMSetAsync("h", fields);
+        client.Sync.HMSet("h", new Dictionary<string, string> { ["f3"] = "v3" });
+
+        Assert.Equal(new[] { "HSET", "HSET" }, fake.ReceivedVerbs);
     }
 
     [Fact]
@@ -187,5 +214,6 @@ public class DisconnectRetryTests
         RedisValue value = await client.GetAsync("k");
         Assert.Equal("OK", value.ToString());
         Assert.Equal(2, fake.Received);
+        Assert.Equal(new[] { "GET", "GET" }, fake.ReceivedVerbs);
     }
 }

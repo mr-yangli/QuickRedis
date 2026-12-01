@@ -233,7 +233,7 @@ public sealed partial class QuickRedisClient
     public bool HSetNx(string key, string field, RedisValueInput value, CancellationToken cancellationToken = default) =>
         ExecuteInputsSync(key, true, cancellationToken, "HSETNX", key, field, value).AsValue().ToBoolean();
 
-    /// <summary>HMSET：批量设置字段（服务器侧已并入 HSET）</summary>
+    /// <summary>HSET 批量：一次设置多个字段（发 HSET；HMSET 自 4.0 起废弃，两面统一）</summary>
     public void HMSet(string key, IReadOnlyDictionary<string, RedisValueInput> fields, CancellationToken cancellationToken = default)
     {
         if (fields.Count == 0)
@@ -241,7 +241,9 @@ public sealed partial class QuickRedisClient
             return;
         }
 
-        var args = new List<RedisValueInput> { "HMSET", key };
+        // 与异步面一致发 HSET：HMSET 自 Redis 4.0 起废弃（精简发行版会移除），
+        // 且回复是 +OK 而非新增字段数，同名 API 两面发不同命令只会埋坑。
+        var args = new List<RedisValueInput> { "HSET", key };
         foreach (KeyValuePair<string, RedisValueInput> field in fields)
         {
             args.Add(field.Key);
@@ -251,7 +253,7 @@ public sealed partial class QuickRedisClient
         ExecuteInputsSync(key, true, cancellationToken, [.. args]);
     }
 
-    /// <summary>HMSET：批量设置字段（服务器侧已并入 HSET）</summary>
+    /// <summary>HSET 批量：一次设置多个字段（发 HSET；HMSET 自 4.0 起废弃，两面统一）</summary>
     public void HMSet(string key, IReadOnlyDictionary<string, string> fields, CancellationToken cancellationToken = default)
     {
         var converted = new Dictionary<string, RedisValueInput>(fields.Count, StringComparer.Ordinal);
@@ -2470,8 +2472,9 @@ public sealed partial class QuickRedisClient
         }
         catch (RedisServerException ex) when (ex.RedisMessage.StartsWith("NOSCRIPT", StringComparison.OrdinalIgnoreCase))
         {
-            ExecuteResultSync(["SCRIPT", "LOAD", script], string.Empty, true, cancellationToken);
-            return ExecuteResultSync(encoded, routeKey, true, cancellationToken).AsValue();
+            // 同异步面：直接 EVAL，在回 NOSCRIPT 的那台节点上执行并缓存脚本；
+            // SCRIPT LOAD 是节点本地状态，按空键路由会 LOAD 到别的节点，集群下重载必然失效。
+            return Eval(script, keys, arguments, cancellationToken);
         }
     }
 
@@ -2606,8 +2609,13 @@ public sealed partial class QuickRedisClient
         ExecuteResultSync(["CONFIG", "SET", parameter, value], string.Empty, true, cancellationToken).AsValue().ToBoolean();
 
     /// <summary>CLIENT SETNAME：给本连接命名</summary>
-    public bool ClientSetName(string name, CancellationToken cancellationToken = default) =>
-        ExecuteResultSync(["CLIENT", "SETNAME", name], string.Empty, true, cancellationToken).AsValue().ToBoolean();
+    /// <summary>CLIENT SETNAME：设置池级连接名（当前连接 + 此后每条新建连接），与异步面同义。</summary>
+    public bool ClientSetName(string name, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        _router.SetClientName(name);
+        return ExecuteResultSync(["CLIENT", "SETNAME", name], string.Empty, true, cancellationToken).AsValue().ToBoolean();
+    }
 
     /// <summary>CLIENT GETNAME：读本连接名</summary>
     public RedisValue ClientGetName(CancellationToken cancellationToken = default) =>

@@ -56,6 +56,53 @@ public class AdminTests
         Assert.Contains("addr=", client.Sync.ClientInfo().ToString(), StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// 连接作用域命令的语义修复：连接串 name= 让每条新连接在握手阶段自带名字；
+    /// ClientSetName 改成池级（当前连接 + 之后新建的连接）；CLIENT ID/GETNAME 走独占连接，
+    /// "本连接"才真的成立。CLIENT LIST 里能看到我们的名字，是这套语义唯一的外部证据。
+    /// </summary>
+    [Fact]
+    public async Task client_naming_is_pool_level_and_visible_in_client_list()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        string name = $"qr-probe-{Environment.ProcessId}";
+
+        // 1) 连接串 name=：新连接自带名字
+        await using (var named = QuickRedisClient.Standalone(RedisTestServer.With($"name={name}")))
+        {
+            Assert.Equal(name, (await named.ClientGetNameAsync()).ToString());
+            Assert.Equal(name, named.Sync.ClientGetName().ToString());
+            Assert.True(await named.ClientIdAsync() > 0);
+        }
+
+        // 2) 运行期 ClientSetName 提升为池级：此后新建的连接也带名字
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        Assert.True(await client.ClientSetNameAsync($"{name}-runtime"));
+        Assert.Equal($"{name}-runtime", (await client.ClientGetNameAsync()).ToString());
+        Assert.Equal($"{name}-runtime", client.Sync.ClientGetName().ToString());
+
+        // 3) 服务端视角：CLIENT LIST（节点级命令）能看到带名字的连接
+        string list = (await client.ClientListAsync()).ToString();
+        Assert.Contains($"{name}-runtime", list, StringComparison.Ordinal);
+
+        await using (var unnamed = QuickRedisClient.Standalone(RedisTestServer.Connection))
+        {
+            Assert.True(string.IsNullOrEmpty((await unnamed.ClientGetNameAsync()).ToString()));
+        }
+    }
+
+    [Fact]
+    public async Task connection_scoped_id_is_stable_on_its_own_connection()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+
+        // 独占连接上取 id：同一次调用返回的是那条连接自己的 id，且为正
+        long id = await client.ClientIdAsync();
+        Assert.True(id > 0);
+        Assert.Contains($"id={id}", (await client.ClientListAsync()).ToString(), StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task command_count_and_info_describe_server()
     {

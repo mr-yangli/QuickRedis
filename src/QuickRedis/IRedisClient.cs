@@ -116,10 +116,10 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
     /// <summary>HSETNX：字段已存在时不覆盖</summary>
     ValueTask<bool> HSetNxAsync(string key, string field, RedisValueInput value, CancellationToken cancellationToken = default);
 
-    /// <summary>HMSET：批量设置字段（服务器侧已并入 HSET）</summary>
+    /// <summary>HSET 批量：一次设置多个字段（发 HSET；HMSET 自 4.0 起废弃，两面统一）</summary>
     ValueTask HMSetAsync(string key, IReadOnlyDictionary<string, RedisValueInput> fields, CancellationToken cancellationToken = default);
 
-    /// <summary>HMSET：批量设置字段（服务器侧已并入 HSET）</summary>
+    /// <summary>HSET 批量：一次设置多个字段（发 HSET；HMSET 自 4.0 起废弃，两面统一）</summary>
     ValueTask HMSetAsync(string key, IReadOnlyDictionary<string, string> fields, CancellationToken cancellationToken = default);
 
     /// <summary>HMGET：批量取字段，缺失为 nil</summary>

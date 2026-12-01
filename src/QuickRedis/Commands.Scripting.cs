@@ -30,8 +30,11 @@ public sealed partial class QuickRedisClient
         }
         catch (RedisServerException ex) when (IsNoScript(ex.RedisMessage))
         {
-            await ExecuteResultAsync(["SCRIPT", "LOAD", script], string.Empty, true, false, cancellationToken);
-            return (await ExecuteResultAsync(cmd, routeKey, true, false, cancellationToken)).AsValue();
+            // 直接发 EVAL：它在**回 NOSCRIPT 的那台节点**上执行，并顺带把脚本写进它的缓存，
+            // 一次往返且与拓扑无关。不用 SCRIPT LOAD + 重试 EVALSHA——SCRIPT LOAD 是节点本地状态，
+            // 按空键路由会 LOAD 到槽 0 的节点，而 NOSCRIPT 来自持有该键槽的节点，
+            // 重载会恰好在其最有价值的集群场景里失效（集群用例做过反向验证：改回旧写法必报 NOSCRIPT）。
+            return await EvalAsync(script, keys, arguments, cancellationToken);
         }
     }
 

@@ -27,7 +27,7 @@ public sealed partial class QuickRedisClient
 
     /// <summary>ACL WHOAMI：当前连接的用户名。</summary>
     public async ValueTask<RedisValue> AclWhoAmIAsync(CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["ACL", "WHOAMI"], string.Empty, cancellationToken: cancellationToken);
+        (await ExecuteResultAsync(["ACL", "WHOAMI"], string.Empty, false, true, cancellationToken)).AsValue();
 
     /// <summary>ACL LIST：全部用户规则（每行一条）。</summary>
     public async ValueTask<RedisValue[]> AclListAsync(CancellationToken cancellationToken = default)
@@ -54,17 +54,19 @@ public sealed partial class QuickRedisClient
     public async ValueTask<RedisValue> ClientListAsync(CancellationToken cancellationToken = default) =>
         await ExecuteAsync(["CLIENT", "LIST"], string.Empty, cancellationToken: cancellationToken);
 
-    /// <summary>CLIENT ID：本连接 ID。</summary>
+    /// <summary>
+    /// CLIENT ID：本连接 ID。走独占连接——在共享连接池上它只会随机命中某条池化连接，"本连接"无从谈起。
+    /// </summary>
     public async ValueTask<long> ClientIdAsync(CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["CLIENT", "ID"], string.Empty, cancellationToken: cancellationToken)).ToInt64();
+        (await ExecuteResultAsync(["CLIENT", "ID"], string.Empty, false, true, cancellationToken)).AsValue().ToInt64();
 
-    /// <summary>CLIENT INFO：本连接信息。</summary>
+    /// <summary>CLIENT INFO：本连接信息（独占连接）。</summary>
     public async ValueTask<RedisValue> ClientInfoAsync(CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["CLIENT", "INFO"], string.Empty, cancellationToken: cancellationToken);
+        (await ExecuteResultAsync(["CLIENT", "INFO"], string.Empty, false, true, cancellationToken)).AsValue();
 
-    /// <summary>CLIENT GETREDIR：当前连接的重定向目标 ID（-1 表示未开启跟踪）。</summary>
+    /// <summary>CLIENT GETREDIR：当前连接的重定向目标 ID（-1 表示未开启跟踪）。独占连接。</summary>
     public async ValueTask<long> ClientGetRedirAsync(CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["CLIENT", "GETREDIR"], string.Empty, cancellationToken: cancellationToken)).ToInt64();
+        (await ExecuteResultAsync(["CLIENT", "GETREDIR"], string.Empty, false, true, cancellationToken)).AsValue().ToInt64();
 
     /// <summary>CLIENT UNBLOCK：解除某连接的阻塞（timeout=true 按超时处理，否则按错误处理）。</summary>
     public async ValueTask<bool> ClientUnblockAsync(long clientId, bool timeout = false, CancellationToken cancellationToken = default) =>

@@ -5,7 +5,7 @@
 兼容 FreeRedis / StackExchange.Redis 的常见写法：
 
 ```
-host:port,password=...,user=...,defaultDatabase=12,minPoolSize=1,maxPoolSize=32,connectTimeout=5000,receiveTimeout=5000,ssl=false,idleseconds=300
+host:port,password=...,user=...,defaultDatabase=12,minPoolSize=1,maxPoolSize=32,connectTimeout=5000,receiveTimeout=5000,ssl=false,idleseconds=300,name=myapp
 ```
 
 IPv6 用方括号：`[::1]:6379`（`HostAndPort` 也会带方括号回显，便于直接对比与回连）。
@@ -21,6 +21,8 @@ IPv6 用方括号：`[::1]:6379`（`HostAndPort` 也会带方括号回显，便�
 - `connectTimeout` 生效于 TCP 连接与 TLS 握手；`receiveTimeout` 是**同步读**的 socket 超时。异步路径不受它限制；同步面的阻塞命令（`BLPop`/`BZPopMin`/`BLMove`/`XRead BLOCK` 等）在独占连接上等待期间会临时放开该超时、读完恢复，因此合法的长阻塞不会被 5 秒掐断（此前 `Sync.BLPop(keys, 30)` 会在 5.0s 抛 `IOException`）。
 - `minPoolSize` 在首次使用时后台补齐多路复用连接；`maxPoolSize` 是多路复用连接与独占连接各自的上限。
 - `idleseconds`（默认 300，0 关闭）：空闲连接逐出。突发期撑起的连接超过该时长无使用后由后台清扫逐出（共享逐出到 `minPoolSize` 下限，独占空闲全逐出——突发资源重连成本低），回收 socket 与每连接缓冲（读 4KB + 写缓冲 ≤16KB）；在用与刚被选中的连接不会误逐（Pick 预留即 Touch）。突发型应用保持默认，常驻高吞吐应用可设 0 关闭以免重连抖动。
+- `name=`（别名 `clientname=`）：**池级连接名**。每条新建连接在握手阶段自动 `CLIENT SETNAME`，因此 `CLIENT LIST` 里能看到自己的全部连接——这是让连接可识别的正确做法。运行期的 `ClientSetName` 等价（命名当前连接 + 之后每条新连接），但它无法追认已经建好的连接，所以启动时就带上 `name=` 最可靠。
+- **连接作用域命令（`CLIENT ID` / `CLIENT INFO` / `CLIENT GETREDIR` / `CLIENT GETNAME` / `ACL WHOAMI`）走独占连接**：在池化的共享连接上，这类命令只会随机命中某一条连接，"本连接"的说法无从谈起；它们本身是低频诊断调用，独占租用的成本可忽略。节点级命令（`CLIENT LIST`、`INFO`、`CONFIG`、`SLOWLOG`、`MEMORY`、`COMMAND`）仍在共享连接上执行。
 - `RetryWritesOnDisconnect`（默认 true）：断连时是否重发**写**命令，见"错误语义"。
 
 ## 连接模型
@@ -329,7 +331,7 @@ builder.Services.AddSingleton<IRedisClient>(sp =>
 发版前如实列出，避免踩到时才发现：
 
 - **写命令默认是"至少一次"**。连接在收到响应前断开时，客户端会换连接重发——命令可能已在服务器生效而响应没读到，`INCR` / `LPUSH` / 整批管道因此可能被执行两次。要改成"宁可不重发"，设 `RedisOptions.RetryWritesOnDisconnect = false`：写命令遇断连直接抛 `RedisException` 交回调用方决定（读命令始终重试，重发无副作用）。两种行为都用进程内假服务器做过故障注入验证（默认策略下服务器收到两次同一写；关掉后只收到一次并抛错）。
-- **协议为 RESP2**。握手只发 `AUTH` / `SELECT`，不发 `HELLO`；服务器若以 RESP3 推送（`%` `~` `>` `=` `#` `,` 标记）会抛 `InvalidDataException`。因此不支持客户端侧缓存与 `CLIENT TRACKING` 失效推送。
+- **协议为 RESP2**。握手按顺序发 `AUTH`（有口令时）、`SELECT`（`defaultDatabase != 0` 时）、`CLIENT SETNAME`（`name=` 设置时），不发 `HELLO`；服务器若以 RESP3 推送（`%` `~` `>` `=` `#` `,` 标记）会抛 `InvalidDataException`。因此不支持客户端侧缓存与 `CLIENT TRACKING` 失效推送。
 - **集群下多命令是节点本地语义**：`ScanAsync` / `KeysAsync` / `DbSizeAsync` / `InfoAsync` / `RandomKeyAsync` / `ConfigGetAsync` 只反映路由到的那一个节点。全键空间请用 `ScanKeysAsync`；`CLUSTER COUNTKEYSINSLOT` / `GETKEYSINSLOT` 已按槽路由到持有节点。
 - **集群只支持 db0**：Redis 集群节点直接拒绝 `SELECT`，因此 `Cluster(...)` / `Create(options)` 在拓扑为集群且任一节点 `defaultDatabase != 0` 时入口即抛 `ArgumentException`。
 - **`FUNCTION` / `SCRIPT LOAD` 是节点本地状态**：集群下需自行对每个主节点执行（可用 `ScanKeys` 之外的 `Execute` 逐节点下发），客户端不自动广播。

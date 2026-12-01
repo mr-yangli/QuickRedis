@@ -31,7 +31,8 @@ public sealed record RedisEndPoint(
     int ReceiveTimeoutMs = 5000,
     int MinPoolSize = 1,
     int MaxPoolSize = 32,
-    int IdleSeconds = 300)
+    int IdleSeconds = 300,
+    string? ClientName = null)
 {
     /// <summary>
     /// 取值校验：连接串解析与 <see cref="QuickRedisClient.Create"/> 两个真实入口都会调用，
@@ -68,9 +69,10 @@ public sealed record RedisEndPoint(
             throw new ArgumentOutOfRangeException(nameof(Database), Database, $"数据库序号不能为负（集群模式必须为 0）{at}");
         }
 
-        if (MinPoolSize < 1)
+        if (MinPoolSize < 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(MinPoolSize), MinPoolSize, $"minPoolSize 至少为 1{at}");
+            // 0 是合法取值（= 不预热，首次用时再建连），旧版本也接受；这里只拦负数
+            throw new ArgumentOutOfRangeException(nameof(MinPoolSize), MinPoolSize, $"minPoolSize 不能为负{at}");
         }
 
         if (MaxPoolSize < MinPoolSize)
@@ -106,7 +108,7 @@ public sealed record RedisEndPoint(
         string[] segments = connectionString.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         (string host, int port) = ParseHostPort(segments[0]);
 
-        string? password = null, user = null;
+        string? password = null, user = null, clientName = null;
         int database = 0, connectTimeout = 5000, receiveTimeout = 5000, minPool = 1, maxPool = 32, idleSeconds = 300;
         bool ssl = false;
 
@@ -115,7 +117,12 @@ public sealed record RedisEndPoint(
             int eq = segment.IndexOf('=');
             if (eq <= 0)
             {
-                throw new FormatException($"连接串片段 \"{segment}\" 不是 key=value 形式");
+                // 旧版会静默跳过这种片段，于是多主机串（SE.Redis 风格）只连第一台还看不出来
+                throw new FormatException(
+                    segment.Contains(':', StringComparison.Ordinal)
+                        ? $"连接片段 \"{segment}\" 看起来是另一个节点：本工程一个连接串只描述一个端点，"
+                            + "多节点请用 QuickRedisClient.Cluster(nodes…) / MasterReplica(master, replicas…)"
+                        : $"连接串片段 \"{segment}\" 不是 key=value 形式");
             }
 
             string key = segment[..eq].Trim();
@@ -156,13 +163,19 @@ public sealed record RedisEndPoint(
                     }
 
                     break;
+                case "name":
+                case "clientname":
+                    // 池级连接名：每条新连接在握手阶段发 CLIENT SETNAME，
+                    // 这才是"让自己的连接在 CLIENT LIST 里认得出来"的正确做法
+                    clientName = value;
+                    break;
                 default:
                     // 静默跳过会让 recivetimeout=3000 这类拼写错误无声失效
                     throw new FormatException($"未知的连接串选项 \"{key}\"");
             }
         }
 
-        RedisEndPoint endpoint = new(host, port, password, database, user, ssl, connectTimeout, receiveTimeout, minPool, maxPool, idleSeconds);
+        RedisEndPoint endpoint = new(host, port, password, database, user, ssl, connectTimeout, receiveTimeout, minPool, maxPool, idleSeconds, clientName);
         // 只标注来源、不回显整串：连接串里可能带口令
         endpoint.Validate("来自连接串");
         return endpoint;

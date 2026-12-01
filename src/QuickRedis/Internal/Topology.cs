@@ -34,6 +34,12 @@ internal interface ITopologyRouter : IAsyncDisposable
     /// 供只识别 IDisposable 的释放路径使用，例如显式调用 ServiceProvider.Dispose() 的框架（Furion）。
     /// </summary>
     void DisposeSync();
+
+    /// <summary>
+    /// 为拓扑下全部连接池设置运行期连接名：新建的每条连接都会在握手阶段带上它。
+    /// 池化客户端只有在这里命名，CLIENT LIST 才能看到自己的全部连接。
+    /// </summary>
+    void SetClientName(string? name);
 }
 
 internal sealed class StandaloneRouter(RedisConnectionPool pool) : ITopologyRouter
@@ -64,6 +70,8 @@ internal sealed class StandaloneRouter(RedisConnectionPool pool) : ITopologyRout
     public ValueTask DisposeAsync() => pool.DisposeAsync();
 
     public void DisposeSync() => pool.DisposeSync();
+
+    public void SetClientName(string? name) => pool.ClientNameOverride = name;
 }
 
 /// <summary>
@@ -125,6 +133,15 @@ internal sealed class MasterReplicaRouter(RedisConnectionPool primary, IReadOnly
         foreach (RedisConnectionPool replica in replicas)
         {
             replica.DisposeSync();
+        }
+    }
+
+    public void SetClientName(string? name)
+    {
+        primary.ClientNameOverride = name;
+        foreach (RedisConnectionPool replica in replicas)
+        {
+            replica.ClientNameOverride = name;
         }
     }
 }
@@ -397,6 +414,22 @@ internal sealed class SentinelRouter : ITopologyRouter
         }
     }
 
+    public void SetClientName(string? name)
+    {
+        lock (_stateLock)
+        {
+            if (_primary is not null)
+            {
+                _primary.ClientNameOverride = name;
+            }
+
+            foreach (RedisConnectionPool replica in _replicas)
+            {
+                replica.ClientNameOverride = name;
+            }
+        }
+    }
+
     private static Dictionary<string, string> ParseFlatArray(RedisResult result)
     {
         var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -604,10 +637,15 @@ internal sealed class ClusterRouter : ITopologyRouter
         }
     }
 
+    /// <summary>
+    /// 解析 MOVED/ASK 与 ASKING 直连给出的端点。复用 <see cref="RedisEndPoint.Parse"/>：
+    /// 它认 IPv6 方括号（旧实现 Split(':', 2) 会把 "[::1]:7001" 解析成主机 "[" + 回落端口 6379，
+    /// 于是重定向连向一个不存在的端点），并对端口/主机做同一套校验，不再各处各写一遍。
+    /// </summary>
     private static (string Host, int Port) ParseEndPoint(string endpoint)
     {
-        string[] parts = endpoint.Split(':', 2);
-        return (parts[0], parts.Length == 2 && int.TryParse(parts[1], out int port) ? port : 6379);
+        RedisEndPoint parsed = RedisEndPoint.Parse(endpoint);
+        return (parsed.Host, parsed.Port);
     }
 
     public async ValueTask DisposeAsync()
@@ -639,6 +677,17 @@ internal sealed class ClusterRouter : ITopologyRouter
         foreach (RedisConnectionPool pool in pools)
         {
             pool.DisposeSync();
+        }
+    }
+
+    public void SetClientName(string? name)
+    {
+        lock (_stateLock)
+        {
+            foreach (RedisConnectionPool pool in _pools.Values)
+            {
+                pool.ClientNameOverride = name;
+            }
         }
     }
 }
