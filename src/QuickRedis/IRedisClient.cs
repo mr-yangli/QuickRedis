@@ -167,6 +167,78 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
 
     ValueTask<bool> RestoreAsync(string key, long ttlMilliseconds, RedisValueInput payload, bool replace = false, CancellationToken cancellationToken = default);
 
+    /// <summary>EXPIRE 带条件（Redis 7.0+）：NX/XX/GT/LT。</summary>
+    ValueTask<bool> ExpireAsync(string key, TimeSpan expiry, ExpireCondition condition, CancellationToken cancellationToken = default);
+
+    /// <summary>PEXPIRE（毫秒）带条件（Redis 7.0+）。</summary>
+    ValueTask<bool> PExpireAsync(string key, long milliseconds, ExpireCondition condition = ExpireCondition.None, CancellationToken cancellationToken = default);
+
+    /// <summary>EXPIREAT 带条件（Redis 7.0+）。</summary>
+    ValueTask<bool> ExpireAtAsync(string key, DateTimeOffset when, ExpireCondition condition, CancellationToken cancellationToken = default);
+
+    /// <summary>PEXPIREAT（Unix 毫秒）带条件（Redis 7.0+）。</summary>
+    ValueTask<bool> PExpireAtAsync(string key, long unixMilliseconds, ExpireCondition condition = ExpireCondition.None, CancellationToken cancellationToken = default);
+
+    /// <summary>SET 扩展选项：XX / EXAT / PXAT / KEEPTTL。</summary>
+    ValueTask<bool> SetAsync(string key, RedisValueInput value, SetOptions options, CancellationToken cancellationToken = default);
+
+    /// <summary>SET … GET（Redis 6.2+）：写入并返回旧值（原本不存在时为 nil）。</summary>
+    ValueTask<RedisValue> SetGetAsync(string key, RedisValueInput value, TimeSpan? expiry = null, bool onlyIfNotExists = false, bool onlyIfExists = false, CancellationToken cancellationToken = default);
+
+    /// <summary>GETEX … EXAT（Unix 秒）。</summary>
+    ValueTask<RedisValue> GetExAsync(string key, DateTimeOffset expireAt, CancellationToken cancellationToken = default);
+
+    /// <summary>GETEX … PXAT（Unix 毫秒）。</summary>
+    ValueTask<RedisValue> GetExAsync(string key, long expireAtUnixMilliseconds, CancellationToken cancellationToken = default);
+
+    /// <summary>COPY 到指定 db（集群不支持跨 db）。</summary>
+    ValueTask<bool> CopyAsync(string source, string destination, int database, bool replace = false, CancellationToken cancellationToken = default);
+
+    /// <summary>OBJECT ENCODING：内部编码。</summary>
+    ValueTask<RedisValue> ObjectEncodingAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<long> ObjectIdleTimeAsync(string key, CancellationToken cancellationToken = default);
+
+    ValueTask<long> ObjectRefCountAsync(string key, CancellationToken cancellationToken = default);
+
+    /// <summary>OBJECT FREQ：需 maxmemory-policy 为 LFU。</summary>
+    ValueTask<long> ObjectFreqAsync(string key, CancellationToken cancellationToken = default);
+
+    /// <summary>MEMORY USAGE：键占用字节数，键不存在时 null。</summary>
+    ValueTask<long?> MemoryUsageAsync(string key, long? samples = null, CancellationToken cancellationToken = default);
+
+    ValueTask<RedisValue> MemoryDoctorAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>MEMORY STATS：扁平 map 数组。</summary>
+    ValueTask<RedisResult> MemoryStatsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>SORT：写入目标键请用 SortStoreAsync；集群下涉及的键需同槽。</summary>
+    ValueTask<RedisValue[]> SortAsync(string key, string? by = null, IReadOnlyList<string>? get = null, long? offset = null, long? count = null, bool alpha = false, bool desc = false, CancellationToken cancellationToken = default);
+
+    /// <summary>SORT … STORE：排序结果写入 destination，返回元素数。</summary>
+    ValueTask<long> SortStoreAsync(string key, string destination, string? by = null, IReadOnlyList<string>? get = null, long? offset = null, long? count = null, bool alpha = false, bool desc = false, CancellationToken cancellationToken = default);
+
+    /// <summary>PTTL：剩余毫秒（-1 无过期，-2 键不存在）。</summary>
+    ValueTask<long> PTtlAsync(string key, CancellationToken cancellationToken = default);
+
+    /// <summary>SORT_RO（Redis 7.0+）：只读版，不支持 STORE。</summary>
+    ValueTask<RedisValue[]> SortRoAsync(string key, string? by = null, IReadOnlyList<string>? get = null, long? offset = null, long? count = null, bool alpha = false, bool desc = false, CancellationToken cancellationToken = default);
+
+    /// <summary>LCS（Redis 7.0+）：最长公共子序列字符串。</summary>
+    ValueTask<RedisValue> LcsAsync(string key1, string key2, CancellationToken cancellationToken = default);
+
+    /// <summary>LCS IDX（Redis 7.0+）：匹配区间结构。</summary>
+    ValueTask<RedisResult> LcsIdxAsync(string key1, string key2, long? minMatchLen = null, bool withMatchLen = false, CancellationToken cancellationToken = default);
+
+    /// <summary>WAIT：等待副本确认此前写入，返回已确认副本数。</summary>
+    ValueTask<long> WaitAsync(long numReplicas, TimeSpan timeout, CancellationToken cancellationToken = default);
+
+    /// <summary>FLUSHALL：清空所有库。</summary>
+    ValueTask<bool> FlushAllAsync(bool async = false, CancellationToken cancellationToken = default);
+
+    /// <summary>SWAPDB：交换两个库。</summary>
+    ValueTask<bool> SwapDbAsync(int database1, int database2, CancellationToken cancellationToken = default);
+
     // ---- List --------------------------------------------------------------------------
 
     ValueTask<long> LPushAsync(string key, params string[] values);

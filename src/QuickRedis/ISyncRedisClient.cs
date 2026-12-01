@@ -158,6 +158,77 @@ public interface ISyncRedisClient : IRedisSerializationProvider
 
     bool Restore(string key, long ttlMilliseconds, RedisValueInput payload, bool replace = false, CancellationToken cancellationToken = default);
 
+    /// <summary>EXPIRE 带条件（Redis 7.0+）。</summary>
+    bool Expire(string key, TimeSpan expiry, ExpireCondition condition, CancellationToken cancellationToken = default);
+
+    /// <summary>PEXPIRE（毫秒）带条件（Redis 7.0+）。</summary>
+    bool PExpire(string key, long milliseconds, ExpireCondition condition = ExpireCondition.None, CancellationToken cancellationToken = default);
+
+    /// <summary>EXPIREAT 带条件（Redis 7.0+）。</summary>
+    bool ExpireAt(string key, DateTimeOffset when, ExpireCondition condition, CancellationToken cancellationToken = default);
+
+    /// <summary>PEXPIREAT（Unix 毫秒）带条件（Redis 7.0+）。</summary>
+    bool PExpireAt(string key, long unixMilliseconds, ExpireCondition condition = ExpireCondition.None, CancellationToken cancellationToken = default);
+
+    /// <summary>SET 扩展选项：XX / EXAT / PXAT / KEEPTTL。</summary>
+    bool Set(string key, RedisValueInput value, SetOptions options, CancellationToken cancellationToken = default);
+
+    /// <summary>SET … GET（Redis 6.2+）：写入并返回旧值。</summary>
+    RedisValue SetGet(string key, RedisValueInput value, TimeSpan? expiry = null, bool onlyIfNotExists = false, bool onlyIfExists = false, CancellationToken cancellationToken = default);
+
+    /// <summary>GETEX … EXAT（Unix 秒）。</summary>
+    RedisValue GetEx(string key, DateTimeOffset expireAt, CancellationToken cancellationToken = default);
+
+    /// <summary>GETEX … PXAT（Unix 毫秒）。</summary>
+    RedisValue GetEx(string key, long expireAtUnixMilliseconds, CancellationToken cancellationToken = default);
+
+    /// <summary>COPY 到指定 db。</summary>
+    bool Copy(string source, string destination, int database, bool replace = false, CancellationToken cancellationToken = default);
+
+    /// <summary>OBJECT ENCODING。</summary>
+    RedisValue ObjectEncoding(string key, CancellationToken cancellationToken = default);
+
+    long ObjectIdleTime(string key, CancellationToken cancellationToken = default);
+
+    long ObjectRefCount(string key, CancellationToken cancellationToken = default);
+
+    /// <summary>OBJECT FREQ：需 LFU 策略。</summary>
+    long ObjectFreq(string key, CancellationToken cancellationToken = default);
+
+    /// <summary>MEMORY USAGE：键不存在时 null。</summary>
+    long? MemoryUsage(string key, long? samples = null, CancellationToken cancellationToken = default);
+
+    RedisValue MemoryDoctor(CancellationToken cancellationToken = default);
+
+    RedisResult MemoryStats(CancellationToken cancellationToken = default);
+
+    /// <summary>SORT：写入目标键请用 SortStore。</summary>
+    RedisValue[] Sort(string key, string? by = null, IReadOnlyList<string>? get = null, long? offset = null, long? count = null, bool alpha = false, bool desc = false, CancellationToken cancellationToken = default);
+
+    /// <summary>SORT … STORE：返回写入元素数。</summary>
+    long SortStore(string key, string destination, string? by = null, IReadOnlyList<string>? get = null, long? offset = null, long? count = null, bool alpha = false, bool desc = false, CancellationToken cancellationToken = default);
+
+    /// <summary>PTTL：剩余毫秒。</summary>
+    long PTtl(string key, CancellationToken cancellationToken = default);
+
+    /// <summary>SORT_RO（Redis 7.0+）。</summary>
+    RedisValue[] SortRo(string key, string? by = null, IReadOnlyList<string>? get = null, long? offset = null, long? count = null, bool alpha = false, bool desc = false, CancellationToken cancellationToken = default);
+
+    /// <summary>LCS（Redis 7.0+）。</summary>
+    RedisValue Lcs(string key1, string key2, CancellationToken cancellationToken = default);
+
+    /// <summary>LCS IDX（Redis 7.0+）。</summary>
+    RedisResult LcsIdx(string key1, string key2, long? minMatchLen = null, bool withMatchLen = false, CancellationToken cancellationToken = default);
+
+    /// <summary>WAIT：返回已确认副本数。</summary>
+    long Wait(long numReplicas, TimeSpan timeout, CancellationToken cancellationToken = default);
+
+    /// <summary>FLUSHALL。</summary>
+    bool FlushAll(bool async = false, CancellationToken cancellationToken = default);
+
+    /// <summary>SWAPDB。</summary>
+    bool SwapDb(int database1, int database2, CancellationToken cancellationToken = default);
+
     // ---- List --------------------------------------------------------------------------
 
     long LPush(string key, params string[] values);

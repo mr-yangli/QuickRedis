@@ -1,0 +1,257 @@
+using QuickRedis;
+
+namespace QuickRedis.Tests;
+
+/// <summary>
+/// 键/过期扩展选项与 OBJECT/MEMORY/SORT/LCS/WAIT。
+/// EXPIRE 条件与 SORT_RO/LCS 需 7.0+，SET EXAT/PXAT/GET、GETEX EXAT/PXAT、COPY 需 6.2+。
+/// 不做 FLUSHALL/SWAPDB 的活库断言：共享靶上属破坏性操作，只保证 API 存在与参数构造正确。
+/// </summary>
+public class KeyAdminTests
+{
+    private static readonly string Prefix = $"qr:ka:{Environment.ProcessId}:{Guid.NewGuid():N}:";
+
+    private static string K(string name) => Prefix + name;
+
+    [Fact]
+    public async Task expire_conditions_nx_xx_gt_lt()
+    {
+        await RedisTestServer.SkipUnlessVersionAsync("7.0");
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string key = K("exp");
+        try
+        {
+            await client.SetAsync(key, "v");
+            // 无 TTL 时 NX 成功、XX 失败
+            Assert.True(await client.ExpireAsync(key, TimeSpan.FromSeconds(100), ExpireCondition.OnlyIfNoTtl));
+            Assert.False(await client.ExpireAsync(key, TimeSpan.FromSeconds(200), ExpireCondition.OnlyIfNoTtl));
+            // 已有 TTL：GT 只接受更晚，LT 只接受更早
+            Assert.True(await client.ExpireAsync(key, TimeSpan.FromSeconds(300), ExpireCondition.GreaterThan));
+            Assert.False(await client.ExpireAsync(key, TimeSpan.FromSeconds(50), ExpireCondition.GreaterThan));
+            Assert.True(await client.ExpireAsync(key, TimeSpan.FromSeconds(50), ExpireCondition.LessThan));
+            Assert.False(await client.ExpireAsync(key, TimeSpan.FromSeconds(500), ExpireCondition.LessThan));
+            Assert.True(client.Sync.Expire(key, TimeSpan.FromSeconds(60), ExpireCondition.OnlyIfHasTtl));
+
+            long ttl = await client.TtlAsync(key);
+            Assert.True(ttl is > 0 and <= 60, $"TTL 应约 60s，实际 {ttl}");
+
+            // PEXPIRE / PEXPIREAT 毫秒口径
+            Assert.True(await client.PExpireAsync(key, 90_000));
+            Assert.True((await client.PTtlAsync(key)) is > 0 and <= 90_000);
+            Assert.True(client.Sync.PExpireAt(key, DateTimeOffset.UtcNow.AddSeconds(120).ToUnixTimeMilliseconds()));
+            Assert.True(await client.ExpireAtAsync(key, DateTimeOffset.UtcNow.AddSeconds(150), ExpireCondition.GreaterThan));
+        }
+        finally
+        {
+            await client.DelAsync(key);
+        }
+    }
+
+    [Fact]
+    public async Task set_options_and_set_get()
+    {
+        await RedisTestServer.SkipUnlessVersionAsync("6.2");
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string key = K("setopt");
+        try
+        {
+            // XX：键不存在时不写
+            Assert.False(await client.SetAsync(key, "v", new SetOptions(OnlyIfExists: true)));
+            Assert.False(await client.ExistsAsync(key));
+
+            await client.SetAsync(key, "v");
+            Assert.True(await client.SetAsync(key, "v2", new SetOptions(OnlyIfExists: true)));
+
+            // EXAT / PXAT
+            Assert.True(await client.SetAsync(key, "v3", new SetOptions(ExpireAt: DateTimeOffset.UtcNow.AddSeconds(100))));
+            Assert.True(await client.TtlAsync(key) > 0);
+            Assert.True(client.Sync.Set(key, "v4", new SetOptions(ExpireAtMs: DateTimeOffset.UtcNow.AddSeconds(100).ToUnixTimeMilliseconds())));
+            Assert.True(await client.TtlAsync(key) > 0);
+
+            // KEEPTTL：改值不动过期
+            long before = await client.TtlAsync(key);
+            Assert.True(await client.SetAsync(key, "v5", new SetOptions(KeepTtl: true)));
+            Assert.True(await client.TtlAsync(key) > 0);
+            Assert.True(before > 0);
+
+            // SET … GET 返回旧值
+            Assert.Equal("v5", (await client.SetGetAsync(key, "v6")).ToString());
+            Assert.Equal("v6", (await client.GetAsync(key)).ToString());
+            Assert.Equal("v6", client.Sync.SetGet(key, "v7").ToString());
+            Assert.True((await client.SetGetAsync(K("setopt-new"), "first")).IsNull);
+
+            await Assert.ThrowsAsync<ArgumentException>(async () =>
+                await client.SetAsync(key, "x", new SetOptions(ExpireAt: DateTimeOffset.UtcNow, ExpireAtMs: 1)));
+        }
+        finally
+        {
+            await client.DelAsync(key);
+            await client.DelAsync(K("setopt-new"));
+        }
+    }
+
+    [Fact]
+    public async Task getex_exat_pxat_and_copy_to_other_db()
+    {
+        await RedisTestServer.SkipUnlessVersionAsync("6.2");
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string key = K("getex"), copied = K("copied");
+        try
+        {
+            await client.SetAsync(key, "v");
+            Assert.Equal("v", (await client.GetExAsync(key, DateTimeOffset.UtcNow.AddSeconds(100))).ToString());
+            Assert.True(await client.TtlAsync(key) > 0);
+            Assert.Equal("v", client.Sync.GetEx(key, DateTimeOffset.UtcNow.AddSeconds(200).ToUnixTimeMilliseconds()).ToString());
+
+            // COPY 到另一个 db（测试靶用 db12，这里用 db13 并清理）
+            string otherCs = RedisTestServer.Connection.Replace("defaultDatabase=12", "defaultDatabase=13");
+            await using var other = QuickRedisClient.Standalone(otherCs);
+            await other.DelAsync(copied);
+            Assert.True(await client.CopyAsync(key, copied, 13, replace: true));
+            Assert.Equal("v", (await other.GetAsync(copied)).ToString());
+            Assert.True(client.Sync.Copy(key, copied, 13, replace: true));
+            await other.DelAsync(copied);
+        }
+        finally
+        {
+            await client.DelAsync(key);
+        }
+    }
+
+    [Fact]
+    public async Task object_and_memory_introspection()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string key = K("obj");
+        try
+        {
+            await client.SetAsync(key, "v");
+            Assert.False((await client.ObjectEncodingAsync(key)).IsNull);
+            Assert.True(await client.ObjectRefCountAsync(key) >= 1);
+            Assert.True(await client.ObjectIdleTimeAsync(key) >= 0);
+            Assert.False(client.Sync.ObjectEncoding(key).IsNull);
+
+            long? usage = await client.MemoryUsageAsync(key);
+            Assert.True(usage > 0);
+            Assert.True(client.Sync.MemoryUsage(key) > 0);
+            Assert.Null(await client.MemoryUsageAsync(K("obj-missing")));
+            Assert.False((await client.MemoryDoctorAsync()).IsNull);
+            Assert.True((await client.MemoryStatsAsync()).IsArray);
+            Assert.True(client.Sync.MemoryStats().IsArray);
+        }
+        finally
+        {
+            await client.DelAsync(key);
+        }
+    }
+
+    [Fact]
+    public async Task sort_with_by_get_limit_alpha_desc_and_store()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string key = K("sort"), dest = K("sortdst");
+        try
+        {
+            await client.RPushAsync(key, "3", "1", "2");
+            Assert.Equal(["1", "2", "3"], (await client.SortAsync(key)).Select(v => v.ToString()).ToArray());
+            Assert.Equal(["3", "2", "1"], (await client.SortAsync(key, desc: true)).Select(v => v.ToString()).ToArray());
+            Assert.Equal(["1", "2"], (await client.SortAsync(key, offset: 0, count: 2)).Select(v => v.ToString()).ToArray());
+            Assert.Equal(["1", "2", "3"], client.Sync.Sort(key).Select(v => v.ToString()).ToArray());
+
+            // BY 的权重键必须是数值；GET 取另一组模式
+            await client.SetAsync(K("w_1"), "30");
+            await client.SetAsync(K("w_2"), "10");
+            await client.SetAsync(K("w_3"), "20");
+            await client.SetAsync(K("v_1"), "a");
+            await client.SetAsync(K("v_2"), "b");
+            await client.SetAsync(K("v_3"), "c");
+            RedisValue[] byWeight = await client.SortAsync(key, by: K("w_*"), get: new[] { K("v_*") });
+            Assert.Equal(["b", "c", "a"], byWeight.Select(v => v.ToString()).ToArray());
+
+            Assert.Equal(3, await client.SortStoreAsync(key, dest));
+            Assert.Equal(3, await client.LLenAsync(dest));
+            Assert.Equal(3, client.Sync.SortStore(key, dest));
+
+            await Assert.ThrowsAsync<ArgumentException>(async () => await client.SortAsync(key, offset: 0));
+        }
+        finally
+        {
+            await client.DelAsync(key);
+            await client.DelAsync(dest);
+            await client.DelAsync(K("w_1"));
+            await client.DelAsync(K("w_2"));
+            await client.DelAsync(K("w_3"));
+            await client.DelAsync(K("v_1"));
+            await client.DelAsync(K("v_2"));
+            await client.DelAsync(K("v_3"));
+        }
+    }
+
+    /// <summary>
+    /// 回归：TtlAsync/Ttl 曾发 PTTL，返回毫秒却叫 TTL（差 1000 倍）。
+    /// TTL 必须是秒、PTTL 必须是毫秒，两者比值约 1000。
+    /// </summary>
+    [Fact]
+    public async Task ttl_is_seconds_and_pttl_is_milliseconds()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string key = K("unit");
+        try
+        {
+            await client.SetAsync(key, "v", TimeSpan.FromSeconds(100));
+            long seconds = await client.TtlAsync(key);
+            long millis = await client.PTtlAsync(key);
+            Assert.True(seconds is > 90 and <= 100, $"TTL 应为秒（约 100），实际 {seconds}");
+            Assert.True(millis is > 90_000 and <= 100_000, $"PTTL 应为毫秒（约 100000），实际 {millis}");
+            Assert.True(client.Sync.Ttl(key) is > 90 and <= 100);
+            Assert.True(client.Sync.PTtl(key) is > 90_000 and <= 100_000);
+
+            // 无过期 -1、键不存在 -2（两种单位口径一致）
+            await client.PersistAsync(key);
+            Assert.Equal(-1, await client.TtlAsync(key));
+            Assert.Equal(-1, await client.PTtlAsync(key));
+            await client.DelAsync(key);
+            Assert.Equal(-2, await client.TtlAsync(key));
+            Assert.Equal(-2, await client.PTtlAsync(key));
+        }
+        finally
+        {
+            await client.DelAsync(key);
+        }
+    }
+
+    [Fact]
+    public async Task sort_ro_lcs_and_wait()
+    {
+        await RedisTestServer.SkipUnlessVersionAsync("7.0");
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string key = K("sro"), a = K("lcsa"), b = K("lcsb");
+        try
+        {
+            await client.RPushAsync(key, "3", "1", "2");
+            Assert.Equal(["1", "2", "3"], (await client.SortRoAsync(key)).Select(v => v.ToString()).ToArray());
+            Assert.Equal(["3", "2", "1"], client.Sync.SortRo(key, desc: true).Select(v => v.ToString()).ToArray());
+
+            await client.SetAsync(a, "ohmytext");
+            await client.SetAsync(b, "mynewtext");
+            Assert.Equal("mytext", (await client.LcsAsync(a, b)).ToString());
+            Assert.Equal("mytext", client.Sync.Lcs(a, b).ToString());
+            RedisResult idx = await client.LcsIdxAsync(a, b, withMatchLen: true);
+            Assert.True(idx.IsArray);
+            Assert.True(client.Sync.LcsIdx(a, b).IsArray);
+
+            // 单机无副本：WAIT 0 立即返回 0
+            Assert.Equal(0, await client.WaitAsync(0, TimeSpan.FromMilliseconds(100)));
+            Assert.Equal(0, client.Sync.Wait(0, TimeSpan.FromMilliseconds(100)));
+        }
+        finally
+        {
+            await client.DelAsync(key);
+            await client.DelAsync(a);
+            await client.DelAsync(b);
+        }
+    }
+}

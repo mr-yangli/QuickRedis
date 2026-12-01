@@ -408,7 +408,7 @@ public sealed partial class QuickRedisClient
     public async ValueTask<long> TtlAsync(
         string key,
         CancellationToken cancellationToken = default
-    ) => (await ExecuteAsync(["PTTL", key], key, cancellationToken: cancellationToken)).ToInt64();
+    ) => (await ExecuteAsync(["TTL", key], key, cancellationToken: cancellationToken)).ToInt64();
 
     public async ValueTask<bool> PersistAsync(
         string key,

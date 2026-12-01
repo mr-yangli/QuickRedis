@@ -402,7 +402,7 @@ public sealed partial class QuickRedisClient
         ExecuteResultSync(["PERSIST", key], key, true, cancellationToken).AsValue().ToBoolean();
 
     public long Ttl(string key, CancellationToken cancellationToken = default) =>
-        ExecuteResultSync(["PTTL", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+        ExecuteResultSync(["TTL", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
 
     public RedisValue Type(string key, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["TYPE", key], key, cancellationToken: cancellationToken).AsValue();
@@ -1523,6 +1523,226 @@ public sealed partial class QuickRedisClient
         args.Add(maxLen.ToString(CultureInfo.InvariantCulture));
         return ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToInt64();
     }
+
+    // ---- Key / 过期 / OBJECT / MEMORY / SORT 补充 -------------------------------------------
+
+    /// <summary>EXPIRE 带条件（Redis 7.0+）。</summary>
+    public bool Expire(string key, TimeSpan expiry, ExpireCondition condition, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(
+            ["EXPIRE", key, ((long)expiry.TotalSeconds).ToString(CultureInfo.InvariantCulture), .. QuickRedisClient.ConditionArgs(condition)],
+            key,
+            true,
+            cancellationToken).AsValue().ToBoolean();
+
+    /// <summary>PEXPIRE（毫秒）带条件（Redis 7.0+）。</summary>
+    public bool PExpire(string key, long milliseconds, ExpireCondition condition = ExpireCondition.None, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(
+            ["PEXPIRE", key, milliseconds.ToString(CultureInfo.InvariantCulture), .. QuickRedisClient.ConditionArgs(condition)],
+            key,
+            true,
+            cancellationToken).AsValue().ToBoolean();
+
+    /// <summary>EXPIREAT 带条件（Redis 7.0+）。</summary>
+    public bool ExpireAt(string key, DateTimeOffset when, ExpireCondition condition, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(
+            ["EXPIREAT", key, when.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), .. QuickRedisClient.ConditionArgs(condition)],
+            key,
+            true,
+            cancellationToken).AsValue().ToBoolean();
+
+    /// <summary>PEXPIREAT（Unix 毫秒）带条件（Redis 7.0+）。</summary>
+    public bool PExpireAt(string key, long unixMilliseconds, ExpireCondition condition = ExpireCondition.None, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(
+            ["PEXPIREAT", key, unixMilliseconds.ToString(CultureInfo.InvariantCulture), .. QuickRedisClient.ConditionArgs(condition)],
+            key,
+            true,
+            cancellationToken).AsValue().ToBoolean();
+
+    /// <summary>SET 扩展选项：XX / EXAT / PXAT / KEEPTTL。</summary>
+    public bool Set(string key, RedisValueInput value, SetOptions options, CancellationToken cancellationToken = default)
+    {
+        if (options.ExpireAt.HasValue && options.ExpireAtMs.HasValue)
+        {
+            throw new ArgumentException("EXAT 与 PXAT 不能同时使用", nameof(options));
+        }
+
+        var args = new List<RedisValueInput> { "SET", key, value };
+        if (options.OnlyIfExists)
+        {
+            args.Add("XX");
+        }
+
+        if (options.ExpireAt.HasValue)
+        {
+            args.Add("EXAT");
+            args.Add(options.ExpireAt.Value.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture));
+        }
+        else if (options.ExpireAtMs.HasValue)
+        {
+            args.Add("PXAT");
+            args.Add(options.ExpireAtMs.Value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        if (options.KeepTtl)
+        {
+            args.Add("KEEPTTL");
+        }
+
+        return ExecuteInputsSync(key, true, cancellationToken, [.. args]).AsValue().ToBoolean();
+    }
+
+    /// <summary>SET … GET（Redis 6.2+）：写入并返回旧值。</summary>
+    public RedisValue SetGet(string key, RedisValueInput value, TimeSpan? expiry = null, bool onlyIfNotExists = false, bool onlyIfExists = false, CancellationToken cancellationToken = default)
+    {
+        var args = new List<RedisValueInput> { "SET", key, value };
+        if (expiry.HasValue)
+        {
+            args.Add("PX");
+            args.Add(((long)expiry.Value.TotalMilliseconds).ToString(CultureInfo.InvariantCulture));
+        }
+
+        if (onlyIfNotExists)
+        {
+            args.Add("NX");
+        }
+
+        if (onlyIfExists)
+        {
+            args.Add("XX");
+        }
+
+        args.Add("GET");
+        return ExecuteInputsSync(key, true, cancellationToken, [.. args]).AsValue();
+    }
+
+    /// <summary>GETEX … EXAT（Unix 秒）。</summary>
+    public RedisValue GetEx(string key, DateTimeOffset expireAt, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["GETEX", key, "EXAT", expireAt.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture)], key, true, cancellationToken).AsValue();
+
+    /// <summary>GETEX … PXAT（Unix 毫秒）。</summary>
+    public RedisValue GetEx(string key, long expireAtUnixMilliseconds, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["GETEX", key, "PXAT", expireAtUnixMilliseconds.ToString(CultureInfo.InvariantCulture)], key, true, cancellationToken).AsValue();
+
+    /// <summary>COPY 到指定 db。</summary>
+    public bool Copy(string source, string destination, int database, bool replace = false, CancellationToken cancellationToken = default)
+    {
+        var args = new List<string> { "COPY", source, destination, "DB", database.ToString(CultureInfo.InvariantCulture) };
+        if (replace)
+        {
+            args.Add("REPLACE");
+        }
+
+        return ExecuteResultSync([.. args], source, true, cancellationToken).AsValue().ToBoolean();
+    }
+
+    /// <summary>OBJECT ENCODING。</summary>
+    public RedisValue ObjectEncoding(string key, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["OBJECT", "ENCODING", key], key, cancellationToken: cancellationToken).AsValue();
+
+    /// <summary>OBJECT IDLETIME。</summary>
+    public long ObjectIdleTime(string key, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["OBJECT", "IDLETIME", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+
+    /// <summary>OBJECT REFCOUNT。</summary>
+    public long ObjectRefCount(string key, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["OBJECT", "REFCOUNT", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+
+    /// <summary>OBJECT FREQ（需 LFU 策略）。</summary>
+    public long ObjectFreq(string key, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["OBJECT", "FREQ", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+
+    /// <summary>MEMORY USAGE：键不存在时返回 null。</summary>
+    public long? MemoryUsage(string key, long? samples = null, CancellationToken cancellationToken = default)
+    {
+        string[] args = samples.HasValue
+            ? ["MEMORY", "USAGE", key, "SAMPLES", samples.Value.ToString(CultureInfo.InvariantCulture)]
+            : ["MEMORY", "USAGE", key];
+        RedisValue value = ExecuteResultSync(args, key, cancellationToken: cancellationToken).AsValue();
+        return value.IsNull ? null : value.ToInt64();
+    }
+
+    /// <summary>MEMORY DOCTOR。</summary>
+    public RedisValue MemoryDoctor(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["MEMORY", "DOCTOR"], string.Empty, cancellationToken: cancellationToken).AsValue();
+
+    /// <summary>MEMORY STATS。</summary>
+    public RedisResult MemoryStats(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["MEMORY", "STATS"], string.Empty, false, cancellationToken);
+
+    /// <summary>SORT：写入目标键请用 SortStore。</summary>
+    public RedisValue[] Sort(string key, string? by = null, IReadOnlyList<string>? get = null, long? offset = null, long? count = null, bool alpha = false, bool desc = false, CancellationToken cancellationToken = default)
+    {
+        RedisResult result = ExecuteResultSync(
+            QuickRedisClient.BuildSortArgs("SORT", key, by, get, offset, count, alpha, desc, null),
+            key,
+            false,
+            cancellationToken);
+        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+    }
+
+    /// <summary>SORT … STORE：返回写入元素数。</summary>
+    public long SortStore(string key, string destination, string? by = null, IReadOnlyList<string>? get = null, long? offset = null, long? count = null, bool alpha = false, bool desc = false, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(
+            QuickRedisClient.BuildSortArgs("SORT", key, by, get, offset, count, alpha, desc, destination),
+            key,
+            true,
+            cancellationToken).AsValue().ToInt64();
+
+    /// <summary>PTTL：剩余毫秒（-1 无过期，-2 键不存在）。</summary>
+    public long PTtl(string key, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["PTTL", key], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+
+    /// <summary>SORT_RO（Redis 7.0+）。</summary>
+    public RedisValue[] SortRo(string key, string? by = null, IReadOnlyList<string>? get = null, long? offset = null, long? count = null, bool alpha = false, bool desc = false, CancellationToken cancellationToken = default)
+    {
+        RedisResult result = ExecuteResultSync(
+            QuickRedisClient.BuildSortArgs("SORT_RO", key, by, get, offset, count, alpha, desc, null),
+            key,
+            false,
+            cancellationToken);
+        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+    }
+
+    /// <summary>LCS（Redis 7.0+）。</summary>
+    public RedisValue Lcs(string key1, string key2, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["LCS", key1, key2], key1, cancellationToken: cancellationToken).AsValue();
+
+    /// <summary>LCS IDX（Redis 7.0+）。</summary>
+    public RedisResult LcsIdx(string key1, string key2, long? minMatchLen = null, bool withMatchLen = false, CancellationToken cancellationToken = default)
+    {
+        var args = new List<string> { "LCS", key1, key2, "IDX" };
+        if (minMatchLen.HasValue)
+        {
+            args.Add("MINMATCHLEN");
+            args.Add(minMatchLen.Value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        if (withMatchLen)
+        {
+            args.Add("WITHMATCHLEN");
+        }
+
+        return ExecuteResultSync([.. args], key1, false, cancellationToken);
+    }
+
+    /// <summary>WAIT：返回已确认副本数。</summary>
+    public long Wait(long numReplicas, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(
+            ["WAIT", numReplicas.ToString(CultureInfo.InvariantCulture), ((long)timeout.TotalMilliseconds).ToString(CultureInfo.InvariantCulture)],
+            string.Empty,
+            cancellationToken: cancellationToken).AsValue().ToInt64();
+
+    /// <summary>FLUSHALL。</summary>
+    public bool FlushAll(bool async = false, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(async ? ["FLUSHALL", "ASYNC"] : ["FLUSHALL"], string.Empty, true, cancellationToken).AsValue().ToBoolean();
+
+    /// <summary>SWAPDB。</summary>
+    public bool SwapDb(int database1, int database2, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(
+            ["SWAPDB", database1.ToString(CultureInfo.InvariantCulture), database2.ToString(CultureInfo.InvariantCulture)],
+            string.Empty,
+            true,
+            cancellationToken).AsValue().ToBoolean();
 
     // ---- Geo / BITFIELD 补充 ---------------------------------------------------------------
 
