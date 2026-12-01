@@ -112,7 +112,7 @@ for (int i = 0; i < keys.Length; i += 100)
 ```bash
 dotnet build QuickRedis.slnx -c Release
 
-# 测试（双 TFM；本机 358 例：290 通过 / 68 跳过版本门控，默认本机 127.0.0.1:6379 db12）
+# 测试（双 TFM；本机 362 例：290 通过 / 72 跳过版本门控与演练靶门控，默认本机 127.0.0.1:6379 db12）
 ./tests/QuickRedis.Tests/bin/Release/net11.0/QuickRedis.Tests.exe
 
 # 指向其它服务器（高版本命令按服务器版本自动跳过，低版本不会误报）
@@ -126,6 +126,9 @@ QUICKREDIS_TEST_CONNECTION="<host>:6379,defaultDatabase=12" \
 # 哨兵/主从册（需主节点已在 6379 运行；一键起副本 6380 + 哨兵 26379 并跑两册；-Stop 关闭副本与哨兵）
 ./scripts/run-sentinel-tests.ps1
 
+# 哨兵真故障切换演练（另起两组一次性 主/副本/哨兵 靶，逐组跑完即拆；演练会降级/关停节点，故不碰 6379）
+./scripts/run-sentinel-tests.ps1 -Drill
+
 # 基准（需 Redis，默认 127.0.0.1:6379 db12；QuickRedis/FreeRedis 用 QUICKREDIS_BENCH_CONNECTION，SharpRedis 用 SHARPREDIS_BENCH_CONNECTION）
 dotnet run -c Release -f net11.0 --project benchmarks/QuickRedis.Benchmarks -- --filter "*"
 
@@ -133,7 +136,7 @@ dotnet run -c Release -f net11.0 --project benchmarks/QuickRedis.Benchmarks -- -
 ./scripts/run-aot-smoke.ps1
 ```
 
-测试覆盖核心编解码、并发正确性、全命令族、多路复用、事务/订阅、释放与逐出、序列化、集群路由与扇出，以及业务场景（分布式锁、CAS、批量插入、大 value）；分 22 册（含一条文档口径防漂移用例），详见使用文档"测试覆盖"与"已知限制"。基准内置 QuickRedis / SharpRedis 1.0.1 / FreeRedis 1.5.5 / StackExchange.Redis 3.4.35 / NewLife.Redis 7.0.2026.1024 五方对比、PING canary 与 EVAL 预编码 A/B（NewLife 显式管道读需 `FullPipeline=true`），数据以本机实测为准（见使用文档"性能实测"），未实测的性能结论不写入文档。
+测试覆盖核心编解码、并发正确性、全命令族、多路复用、事务/订阅、释放与逐出、序列化、集群路由与扇出，以及业务场景（分布式锁、CAS、批量插入、大 value）；分 23 册（含一条文档口径防漂移用例），详见使用文档"测试覆盖"与"已知限制"。基准内置 QuickRedis / SharpRedis 1.0.1 / FreeRedis 1.5.5 / StackExchange.Redis 3.4.35 / NewLife.Redis 7.0.2026.1024 五方对比、PING canary 与 EVAL 预编码 A/B（NewLife 显式管道读需 `FullPipeline=true`），数据以本机实测为准（见使用文档"性能实测"），未实测的性能结论不写入文档。
 
 ## 文档
 

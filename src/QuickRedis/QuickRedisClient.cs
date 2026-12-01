@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net.Sockets;
 using System.Text;
 using QuickRedis.Internal;
 
@@ -44,6 +45,45 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
 
     /// <summary>诊断：拓扑路由器（内部测试观测连接池状态用）。</summary>
     internal ITopologyRouter RouterForDiagnostics => _router;
+
+    /// <summary>
+    /// 故障切换自愈的最小刷新间隔（毫秒）。切换风暴里成百上千条失败写不能各自去问哨兵，
+    /// 但一次刷新只是一条连接加两三条命令，150ms 的间隔足以让紧随其后的命令直接落到新主。
+    /// </summary>
+    private const int FailoverRefreshThrottleMs = 150;
+
+    private long _lastFailoverRefreshMs;
+
+    /// <summary>
+    /// 哨兵/集群把主切走之后，我们手里的拓扑还是旧的：写打到刚被降级的旧主就会得
+    /// <c>-READONLY You can't write against a read only replica.</c>。这条错误一定意味着
+    /// **命令没有生效**，所以刷新拓扑后重试是安全的。
+    /// </summary>
+    private static bool IsFailoverReadOnlyError(string message) =>
+        message.StartsWith("READONLY", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 故障切换自愈：强制刷新一次拓扑，返回是否真的刷新了（被节流或不适用则返回 false）。
+    /// 只靠时效窗自愈的话，实测在哨兵已经报出新主之后仍会连写上百次失败、6–8 秒才通。
+    /// </summary>
+    private async ValueTask<bool> TryRefreshAfterFailoverAsync(CancellationToken cancellationToken)
+    {
+        if (_router is not (SentinelRouter or ClusterRouter))
+        {
+            return false;
+        }
+
+        long now = Environment.TickCount64;
+        if (Interlocked.Read(ref _lastFailoverRefreshMs) is long last && last != 0 && now - last < FailoverRefreshThrottleMs)
+        {
+            return false;
+        }
+
+        // 先占时间戳再刷新：并发失败的命令据此跳过，不会一起涌向哨兵
+        Interlocked.Exchange(ref _lastFailoverRefreshMs, now);
+        await _router.RefreshAsync(cancellationToken);
+        return true;
+    }
 
     /// <summary>同步命令视图（独占连接真同步 I/O，共用连接池）。</summary>
     public ISyncRedisClient Sync => this;
@@ -260,6 +300,11 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                 // 重定向涉及拓扑刷新/ASK 批量，交给异步路径统一处理。
                 return ExecuteEncodedFallback(command, key, write, cancellationToken, blocking);
             }
+            catch (RedisServerException ex) when (write && IsFailoverReadOnlyError(ex.RedisMessage))
+            {
+                // 打到刚被降级的旧主（命令未生效）：同步路径不做异步拓扑刷新，交给回退路径按新主重试。
+                return ExecuteEncodedFallback(command, key, write, cancellationToken, blocking);
+            }
             catch (RedisServerException)
             {
                 throw;
@@ -270,6 +315,12 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                 if (!MayResendOnDisconnect(write))
                 {
                     throw WriteRetrySuppressed(new EndOfStreamException());
+                }
+
+                if (_router is SentinelRouter)
+                {
+                    // 主节点崩溃：旧池里的连接整批断开，回退路径会刷新拓扑并按新主重试。
+                    return ExecuteEncodedFallback(command, key, write, cancellationToken, blocking);
                 }
 
                 continue;
@@ -330,6 +381,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     )
     {
         int slot = ComputeSlot(key);
+        bool failoverRetried = false;
         for (int attempt = 0; attempt < 4; attempt++)
         {
             RedisConnectionPool pool = await _router.ResolveAsync(write, slot, cancellationToken);
@@ -354,6 +406,17 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                     return await SendAskingAsync(endpoint, command, cancellationToken);
                 }
             }
+            catch (RedisServerException ex) when (write && !failoverRetried && IsFailoverReadOnlyError(ex.RedisMessage))
+            {
+                // 打到刚被降级的旧主：命令没生效，刷新拓扑后按新主重试一次（只一次，避免哨兵还没切换时来回打转）。
+                if (!await TryRefreshAfterFailoverAsync(cancellationToken))
+                {
+                    throw;
+                }
+
+                failoverRetried = true;
+                continue;
+            }
             catch (RedisServerException)
             {
                 // 普通服务端错误：读循环按命令归属抛回，连接不受影响。
@@ -367,6 +430,19 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                     throw WriteRetrySuppressed(new EndOfStreamException());
                 }
 
+                // 主节点崩溃时旧池里的连接会整批断开：顺手刷新，下一次解析才可能落到新主。
+                await TryRefreshAfterFailoverAsync(cancellationToken);
+                continue;
+            }
+            catch (SocketException) when (write && !failoverRetried && _router is SentinelRouter)
+            {
+                // 旧主端口已无人监听：连接阶段就失败（没有 EOS 可依据），刷新拓扑再试一次。
+                if (!await TryRefreshAfterFailoverAsync(cancellationToken))
+                {
+                    throw;
+                }
+
+                failoverRetried = true;
                 continue;
             }
         }
@@ -387,6 +463,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     )
     {
         int slot = ComputeSlot(key);
+        bool failoverRetried = false;
 
         for (int attempt = 0; attempt < 4; attempt++)
         {
@@ -410,6 +487,16 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                     {
                         return await SendAskingAsync(endpoint, command, cancellationToken);
                     }
+                }
+                catch (RedisServerException ex) when (write && !failoverRetried && IsFailoverReadOnlyError(ex.RedisMessage))
+                {
+                    if (!await TryRefreshAfterFailoverAsync(cancellationToken))
+                    {
+                        throw;
+                    }
+
+                    failoverRetried = true;
+                    continue;
                 }
                 catch (RedisServerException)
                 {
@@ -455,6 +542,16 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                     return await SendAskingAsync(endpoint, command, cancellationToken);
                 }
             }
+            catch (RedisServerException ex) when (write && !failoverRetried && IsFailoverReadOnlyError(ex.RedisMessage))
+            {
+                if (!await TryRefreshAfterFailoverAsync(cancellationToken))
+                {
+                    throw;
+                }
+
+                failoverRetried = true;
+                continue;
+            }
             catch (RedisServerException)
             {
                 // 普通服务端错误：读循环按命令归属抛回，连接不受影响。
@@ -468,6 +565,17 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                     throw WriteRetrySuppressed(new EndOfStreamException());
                 }
 
+                await TryRefreshAfterFailoverAsync(cancellationToken);
+                continue;
+            }
+            catch (SocketException) when (write && !failoverRetried && _router is SentinelRouter)
+            {
+                if (!await TryRefreshAfterFailoverAsync(cancellationToken))
+                {
+                    throw;
+                }
+
+                failoverRetried = true;
                 continue;
             }
         }

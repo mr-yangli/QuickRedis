@@ -34,7 +34,7 @@ IPv6 用方括号：`[::1]:6379`（`HostAndPort` 也会带方括号回显，便�
 
 - **Standalone**：单节点池。
 - **MasterReplica**：写命令走主；读命令在副本间轮询；无副本时读写都走主。
-- **Sentinel**：向哨兵查询 `SENTINEL get-master-addr-by-name` 与 `SENTINEL slaves`，结果缓存 10 秒；故障切换或缓存过期时重新发现。
+- **Sentinel**：向哨兵查询 `SENTINEL get-master-addr-by-name` 与 `SENTINEL slaves`，结果缓存 10 秒；缓存过期时重新发现，**切换期间不等缓存过期**——写命令打到刚降级的旧主（`-READONLY`）或已崩溃的旧主（连接失败）时立即刷新拓扑并按新主重试一次（150ms 节流）。演练实测：切换后新写落地从 7.9 s / 5.9 s 缩到 14 ms / 约 1.8 s，剩下的差距来自切换前就已发出、回复未回的在途命令（它们仍要等自己那条超时链）。
 - **Cluster**：CRC16/XMODEM 计算槽位（支持 `{hash-tag}`），`CLUSTER SLOTS` 建槽位映射并缓存 1 分钟；MOVED 更新映射并重试；ASK 仅本次请求带 `ASKING` 发往迁移目标节点（不改槽位映射）。最多重试 4 次。
 
 多 key 命令（MGET/MSET/DEL/SUNIONSTORE/事务等）按第一个 key 路由；集群下请用 `{hash-tag}` 保证同槽。
@@ -273,7 +273,7 @@ BenchmarkDotNet 0.16 InProcess，5 预热 + 10 迭代；数字为单次操作均
 
 ## 测试覆盖
 
-共 179 个测试方法（xunit.v3，双 TFM 跑满 358 例），分 22 册 + AOT 冒烟 + 集群/哨兵一键靶：
+共 181 个测试方法（xunit.v3，双 TFM 跑满 362 例），分 23 册 + AOT 冒烟 + 集群/哨兵一键靶：
 
 | 册 | 内容 |
 |---|---|
@@ -293,8 +293,9 @@ BenchmarkDotNet 0.16 InProcess，5 预热 + 10 迭代；数字为单次操作均
 | MasterReplicaTests | 写落主池、读轮询到副本池（副本上可见复制后的值）、无副本时读回退主池、多键命令 |
 | DisconnectRetryTests | 进程内假 RESP 服务器做故障注入：写已生效而回复丢失时按 `RetryWritesOnDisconnect` 决定重发/抛出，并断言服务器收到的命令词序列（同一条 SET 到两次 / 只有一次 / 读重发的是 GET） |
 | DocConsistencyTests | 文档口径防漂移：测试数量与册数对账反射发现数、写死地址的用例必须标注「靶无关」 |
+| SentinelFailoverTests | **真故障切换演练**（只在 `run-sentinel-tests.ps1 -Drill` 的一次性靶上跑）：人工提升副本与主节点 SHUTDOWN 两种切换，全程并发持续写，断言"哨兵报出新主之后多久有写成功落地"——实测修复后 14 ms / 约 1.8 s（修复前 7.9 s 与 5.9 s） |
 
-6.2+/7.0 才有的命令按服务器版本动态跳过，不在低版本上误报：本机 Windows 5.0.14 跑满全部用例（跳过的都是版本门控），一台内网 Redis 7.4.9（`QUICKREDIS_TEST_CONNECTION=<host>:6379,...`，host 换成你自己的测试机）上零跳过全绿。测试目标用 `QUICKREDIS_TEST_CONNECTION` 覆盖（默认 `127.0.0.1:6379,defaultDatabase=12`），集群靶用 `QUICKREDIS_CLUSTER_NODES` 覆盖，或直接 `./scripts/run-cluster-tests.ps1` 一键起三主集群并跑集群册；哨兵/主从用 `QUICKREDIS_SENTINEL_NODES` / `QUICKREDIS_REPLICA_NODES` 覆盖，或 `./scripts/run-sentinel-tests.ps1` 一键起副本 + 哨兵并跑这两册。两个脚本都用 `-Stop` 关闭自己拉起的节点（不会动主节点），副本与哨兵的配置、数据、日志都在 `.scratch/` 下。注意本机 Redis 服务需要管理员权限启动；非管理员场景可直接跑 `redis-server.exe redis.windows-service.conf --save ""`——Windows 版的伪 fork 在内存紧张时会 BGSAVE 失败，进而让服务器进入 `-MISCONF` 拒写状态。真实故障切换演练（关停主节点看是否自动提升副本）会影响同靶其它用例，未纳入常规册。
+6.2+/7.0 才有的命令按服务器版本动态跳过，不在低版本上误报：本机 Windows 5.0.14 跑满全部用例（跳过的都是版本门控），一台内网 Redis 7.4.9（`QUICKREDIS_TEST_CONNECTION=<host>:6379,...`，host 换成你自己的测试机）上零跳过全绿。测试目标用 `QUICKREDIS_TEST_CONNECTION` 覆盖（默认 `127.0.0.1:6379,defaultDatabase=12`），集群靶用 `QUICKREDIS_CLUSTER_NODES` 覆盖，或直接 `./scripts/run-cluster-tests.ps1` 一键起三主集群并跑集群册；哨兵/主从用 `QUICKREDIS_SENTINEL_NODES` / `QUICKREDIS_REPLICA_NODES` 覆盖，或 `./scripts/run-sentinel-tests.ps1` 一键起副本 + 哨兵并跑这两册。两个脚本都用 `-Stop` 关闭自己拉起的节点（不会动主节点），副本与哨兵的配置、数据、日志都在 `.scratch/` 下。注意本机 Redis 服务需要管理员权限启动；非管理员场景可直接跑 `redis-server.exe redis.windows-service.conf --save ""`——Windows 版的伪 fork 在内存紧张时会 BGSAVE 失败，进而让服务器进入 `-MISCONF` 拒写状态。真实故障切换演练放在独立的一次性靶上：`./scripts/run-sentinel-tests.ps1 -Drill` 会起两组"主 6391/副本 6392/哨兵 26391"与"主 6395/副本 6396/哨兵 26395"（`down-after 3000`），逐组跑完即拆——演练要真的降级/关停节点，绝不能碰共享的 6379/6380/26379。逐组串行、只跑一个 TFM，有两个原因：两个 runner 进程会抢同一组靶，而 Windows 版 redis-server 在系统提交内存不足时会整个进程自杀（实测报 `Out Of Memory allocating 3267 bytes`）。这两册在常规靶上按跳过计。
 
 ## 依赖注入与抽象
 
@@ -339,8 +340,8 @@ builder.Services.AddSingleton<IRedisClient>(sp =>
 - **集群只支持 db0**：Redis 集群节点直接拒绝 `SELECT`，因此 `Cluster(...)` / `Create(options)` 在拓扑为集群且任一节点 `defaultDatabase != 0` 时入口即抛 `ArgumentException`。
 - **`FUNCTION` / `SCRIPT LOAD` 是节点本地状态**：集群下需对每个主节点各下发一次，用 `ScriptLoadAllMasters` / `FunctionLoadAllMasters`（异步同步成对，返回各节点一致的 sha1 / 库名，不一致即抛）。`EvalSha(script…)` 那个带原文的重载只会补上"回 NOSCRIPT 的那一台"，不能替代预加载。
 - **分片 Pub/Sub 已通到订阅侧**：`SPublish` / `ShardSubscribe`（SSUBSCRIBE）/ `SUnsubscribe` / `PUBSUB SHARDCHANNELS|SHARDNUMSUB|NUMPAT` 齐备。分片频道由持有其槽的节点服务，`ShardSubscribe` 按频道名（含 hashtag 规则）定槽并在**主节点**上建立常驻订阅连接；因此**一个订阅连接只服务一个分片**，跨分片订阅需每个分片各建一个订阅者——这是 Redis 自身的分片语义，不是客户端限制。
-- **哨兵刷新期间的连接池复用**：副本池按端点复用，端点没变时沿用同一个池（此前每轮刷新都会 new 新池、把旧池连同连接与清扫定时器整体泄漏）；主节点池同样复用。真实故障切换（主被踢、副本提升）已在本机靶上跑通过一次非计划演练：客户端跟随哨兵的新主继续读写。
+- **哨兵刷新期间的连接池复用**：副本池按端点复用，端点没变时沿用同一个池（此前每轮刷新都会 new 新池、把旧池连同连接与清扫定时器整体泄漏）；主节点池同样复用。真实故障切换由 `SentinelFailoverTests` 常规演练覆盖：人工提升副本与主节点崩溃两种路径下，客户端都跟随哨兵的新主继续读写。
 - **同步面在需要拓扑发现/重定向时会回退异步**：哨兵/集群的首次发现与 MOVED/ASK 处理走 `Task.Run` + 异步路径，此时不是纯同步 I/O（这是为了避免阻塞多路复用读循环造成自等待的有意取舍）。回退时 `blocking` 属性会一并透传，因此同步阻塞命令在这条路径上仍然走独占连接，不会把共享连接的读循环扣住（有回归用例断言阻塞期间的共享连接数为 0）。
 - **`maxPoolSize` 对共享连接与独占连接分别生效**：一条同步/阻塞/事务/订阅命令会占住一个独占额度，`BLPOP key 0` 这类无限阻塞会长期占用（默认 32，请按并发形状显式设置）。
-- **TLS 与哨兵/集群故障切换演练未在真机验证**：`ssl=true` 走 SslStream 但没有活 TLS 服务端的回归覆盖；故障切换只覆盖到"读不到时换节点重试"，未做真实 promote 演练。
+- **TLS 未在真机验证**：`ssl=true` 走 SslStream，但手上没有开 TLS 端口的服务端可做回归覆盖。哨兵/集群的真实故障切换已改为常规演练（`run-sentinel-tests.ps1 -Drill`，见"测试覆盖"），演练量出的 6–8 秒写不通窗口已在 10.4.0 修掉。
 - **默认序列化器的边界**：复杂对象必须自配 `Serialize` / `Deserialize` 委托（核心零反射、零依赖）；枚举按底层整数编解码；空 bulk 一律视作缺失（Redis 无法区分 nil 与 `""`），需要严格区分请用非泛型字节级 API。

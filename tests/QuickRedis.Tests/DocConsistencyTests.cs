@@ -19,6 +19,15 @@ public class DocConsistencyTests
     private static readonly Regex ReadmeRun = new(@"本机 (\d+) 例：(\d+) 通过 / (\d+) 跳过", RegexOptions.Compiled);
     private static readonly Regex ChangelogCounts = new(@"加上既有各册共 (\d+) 例.*?本机 (\d+) 过 / (\d+) 跳，7\.4\.9 全 (\d+) 过", RegexOptions.Compiled | RegexOptions.Singleline);
 
+    /// <summary>
+    /// 哨兵故障切换演练册要关停节点，只在 run-sentinel-tests.ps1 -Drill 的一次性靶上运行；
+    /// 常规靶（本机 / 7.4.9）必然跳过它，文档口径要按这个规则对账。
+    /// </summary>
+    private static int DrillOnlyMethods() =>
+        typeof(SentinelFailoverTests).Assembly.GetTypes()
+            .Where(type => type == typeof(SentinelFailoverTests))
+            .Sum(type => TestMethods(type).Count());
+
     [Fact]
     public void documented_test_counts_match_discovery()
     {
@@ -56,8 +65,8 @@ public class DocConsistencyTests
         Assert.Equal(executed, int.Parse(logMatch.Groups[1].Value, CultureInfo.InvariantCulture));
         Assert.Equal(passed, int.Parse(logMatch.Groups[2].Value, CultureInfo.InvariantCulture));
         Assert.Equal(skipped, int.Parse(logMatch.Groups[3].Value, CultureInfo.InvariantCulture));
-        // 7.4.9 靶无版本门控，故"全 N 过"就是方法数
-        Assert.Equal(methods, int.Parse(logMatch.Groups[4].Value, CultureInfo.InvariantCulture));
+        // 7.4.9 靶无版本门控，故"全 N 过"= 方法数减去只在 -Drill 一次性靶上运行的演练册
+        Assert.Equal(methods - DrillOnlyMethods(), int.Parse(logMatch.Groups[4].Value, CultureInfo.InvariantCulture));
     }
 
     private static readonly Regex Construction = new(
