@@ -247,7 +247,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         {
             if (!_router.TryResolveSync(write, slot, cancellationToken, out RedisConnectionPool? pool))
             {
-                return ExecuteEncodedFallback(command, key, write, cancellationToken);
+                return ExecuteEncodedFallback(command, key, write, cancellationToken, blocking);
             }
 
             RedisConnection connection = pool!.RentSync(cancellationToken);
@@ -258,7 +258,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
             catch (RedisServerException ex) when (TryParseRedirect(ex.RedisMessage, out _, out _, out _))
             {
                 // 重定向涉及拓扑刷新/ASK 批量，交给异步路径统一处理。
-                return ExecuteEncodedFallback(command, key, write, cancellationToken);
+                return ExecuteEncodedFallback(command, key, write, cancellationToken, blocking);
             }
             catch (RedisServerException)
             {
@@ -292,11 +292,15 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         byte[] command,
         string key,
         bool write,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        bool blocking = false
     ) => Task.Run(async () =>
         {
             SynchronizationContext.SetSynchronizationContext(null);
-            return await ExecuteEncodedAsync(command, key, write,false, cancellationToken).ConfigureAwait(false);
+            // blocking 必须一起传下去：哨兵/集群的 TryResolveSync 在时效窗过期后一律返回 false，
+            // 同步阻塞命令几乎总会走这条回退路；丢掉它就会被塞进共享多路复用连接，
+            // 把该连接的读循环卡住整个阻塞时长（timeout 0 即永久）。
+            return await ExecuteEncodedAsync(command, key, write, blocking, cancellationToken).ConfigureAwait(false);
         })
         .GetAwaiter()
         .GetResult();

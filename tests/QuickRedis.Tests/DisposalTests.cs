@@ -10,7 +10,7 @@ namespace QuickRedis.Tests;
 public class DisposalTests
 {
     private static string ConnectionString(string extra = "") =>
-        $"127.0.0.1:6379,defaultDatabase=12,maxPoolSize=4{(extra.Length == 0 ? "" : "," + extra)}";
+        RedisTestServer.With($"maxPoolSize=4{(extra.Length == 0 ? string.Empty : "," + extra)}");
 
     private static RedisConnectionPool SharedPool(QuickRedisClient client) =>
         ((StandaloneRouter)client.RouterForDiagnostics).Pool;

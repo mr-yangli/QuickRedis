@@ -125,12 +125,17 @@ public class ScriptingTests
             Assert.True(listed.IsArray);
             Assert.Contains(library, listed.AsArray()[0].AsArray()[1].AsValue().ToString(), StringComparison.Ordinal);
 
-            // DUMP → DELETE → RESTORE：函数库可迁移恢复。用 APPEND 而非 FLUSH，
-            // 免得把服务器上别人的函数库一起清掉（共享测试靶）。
+            // DUMP 是只读的，可以安全验证；RESTORE 不在共享靶上跑：
+            // FUNCTION DUMP 导出的是**整台服务器所有库**的载荷，RESTORE APPEND 会因为别人的库已存在而报错，
+            // RESTORE REPLACE 又会把别人的函数库一起覆盖掉。要真验 RESTORE 得用自管的空服务器。
             RedisValue dump = await client.FunctionDumpAsync();
             Assert.False(dump.IsNull);
+            Assert.True(dump.ToArray()!.Length > 0);
+            Assert.True(client.Sync.FunctionDump().ToArray()!.Length > 0);
+
+            // 删掉后按源码重载：这是等价且无副作用的恢复路径
             Assert.True(await client.FunctionDeleteAsync(library));
-            Assert.True(await client.FunctionRestoreAsync(dump.ToArray()!, "APPEND"));
+            Assert.Equal(library, (await client.FunctionLoadAsync(code)).ToString());
             Assert.Equal("hello", (await client.FcallAsync($"{library}_echo", [], ["hello"])).AsValue().ToString());
 
             RedisResult stats = await client.FunctionStatsAsync();

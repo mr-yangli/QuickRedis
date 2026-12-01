@@ -290,7 +290,7 @@ BenchmarkDotNet 0.16 InProcess，5 预热 + 10 迭代；数字为单次操作均
 | SentinelTests | 哨兵主节点发现、写入落到真主（直连同库核对）、副本被发现、同步面走通；缺 masterName 或哨兵节点时构造期报错 |
 | MasterReplicaTests | 写落主池、读轮询到副本池（副本上可见复制后的值）、无副本时读回退主池、多键命令 |
 
-6.2+/7.0 才有的命令按服务器版本动态跳过，不在低版本上误报：本机 Windows 5.0.14 跑 322 例（258 过 / 64 跳），192.168.0.228 的 Redis 7.4.9 跑满 161 例 0 跳。测试目标用 `QUICKREDIS_TEST_CONNECTION` 覆盖（默认 `127.0.0.1:6379,defaultDatabase=12`），集群靶用 `QUICKREDIS_CLUSTER_NODES` 覆盖，或直接 `./scripts/run-cluster-tests.ps1` 一键起三主集群并跑集群册；哨兵/主从用 `QUICKREDIS_SENTINEL_NODES` / `QUICKREDIS_REPLICA_NODES` 覆盖，或 `./scripts/run-sentinel-tests.ps1` 一键起副本 + 哨兵并跑这两册。两个脚本都用 `-Stop` 关闭自己拉起的节点（不会动主节点），副本与哨兵的配置、数据、日志都在 `.scratch/` 下。注意本机 Redis 服务需要管理员权限启动；非管理员场景可直接跑 `redis-server.exe redis.windows-service.conf --save ""`——Windows 版的伪 fork 在内存紧张时会 BGSAVE 失败，进而让服务器进入 `-MISCONF` 拒写状态。真实故障切换演练（关停主节点看是否自动提升副本）会影响同靶其它用例，未纳入常规册。
+6.2+/7.0 才有的命令按服务器版本动态跳过，不在低版本上误报：本机 Windows 5.0.14 跑满全部用例（跳过的都是版本门控），一台内网 Redis 7.4.9（`QUICKREDIS_TEST_CONNECTION=<host>:6379,...`，host 换成你自己的测试机）上零跳过全绿。测试目标用 `QUICKREDIS_TEST_CONNECTION` 覆盖（默认 `127.0.0.1:6379,defaultDatabase=12`），集群靶用 `QUICKREDIS_CLUSTER_NODES` 覆盖，或直接 `./scripts/run-cluster-tests.ps1` 一键起三主集群并跑集群册；哨兵/主从用 `QUICKREDIS_SENTINEL_NODES` / `QUICKREDIS_REPLICA_NODES` 覆盖，或 `./scripts/run-sentinel-tests.ps1` 一键起副本 + 哨兵并跑这两册。两个脚本都用 `-Stop` 关闭自己拉起的节点（不会动主节点），副本与哨兵的配置、数据、日志都在 `.scratch/` 下。注意本机 Redis 服务需要管理员权限启动；非管理员场景可直接跑 `redis-server.exe redis.windows-service.conf --save ""`——Windows 版的伪 fork 在内存紧张时会 BGSAVE 失败，进而让服务器进入 `-MISCONF` 拒写状态。真实故障切换演练（关停主节点看是否自动提升副本）会影响同靶其它用例，未纳入常规册。
 
 ## 依赖注入与抽象
 
@@ -335,7 +335,7 @@ builder.Services.AddSingleton<IRedisClient>(sp =>
 - **`FUNCTION` / `SCRIPT LOAD` 是节点本地状态**：集群下需自行对每个主节点执行（可用 `ScanKeys` 之外的 `Execute` 逐节点下发），客户端不自动广播。
 - **分片 Pub/Sub 只到发布侧**：`SPublish` / `PUBSUB SHARDCHANNELS|SHARDNUMSUB` 已提供，`SSUBSCRIBE` 需要按槽分布的常驻订阅连接，尚未实现。
 - **哨兵刷新期间的连接池复用**：副本池按端点复用，端点没变时沿用同一个池（此前每轮刷新都会 new 新池、把旧池连同连接与清扫定时器整体泄漏）；主节点池同样复用。真实故障切换（主被踢、副本提升）已在本机靶上跑通过一次非计划演练：客户端跟随哨兵的新主继续读写。
-- **同步面在需要拓扑发现/重定向时会回退异步**：哨兵/集群的首次发现与 MOVED/ASK 处理走 `Task.Run` + 异步路径，此时不是纯同步 I/O（这是为了避免阻塞多路复用读循环造成自等待的有意取舍）。
+- **同步面在需要拓扑发现/重定向时会回退异步**：哨兵/集群的首次发现与 MOVED/ASK 处理走 `Task.Run` + 异步路径，此时不是纯同步 I/O（这是为了避免阻塞多路复用读循环造成自等待的有意取舍）。回退时 `blocking` 属性会一并透传，因此同步阻塞命令在这条路径上仍然走独占连接，不会把共享连接的读循环扣住（有回归用例断言阻塞期间的共享连接数为 0）。
 - **`maxPoolSize` 对共享连接与独占连接分别生效**：一条同步/阻塞/事务/订阅命令会占住一个独占额度，`BLPOP key 0` 这类无限阻塞会长期占用（默认 32，请按并发形状显式设置）。
 - **TLS 与哨兵/集群故障切换演练未在真机验证**：`ssl=true` 走 SslStream 但没有活 TLS 服务端的回归覆盖；故障切换只覆盖到"读不到时换节点重试"，未做真实 promote 演练。
 - **默认序列化器的边界**：复杂对象必须自配 `Serialize` / `Deserialize` 委托（核心零反射、零依赖）；枚举按底层整数编解码；空 bulk 一律视作缺失（Redis 无法区分 nil 与 `""`），需要严格区分请用非泛型字节级 API。

@@ -95,6 +95,11 @@ public class KeyAdminTests
     {
         await RedisTestServer.SkipUnlessVersionAsync("6.2");
         await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        // COPY 的目标库号从测试靶连接串推导，不用字符串替换 defaultDatabase=12——
+        // 那样一旦 QUICKREDIS_TEST_CONNECTION 不含这段字面量，目标库和读回库就会分叉。
+        int db = RedisEndPoint.Parse(RedisTestServer.Connection).Database;
+        int peerDb = db >= 15 ? db - 1 : db + 1;
+        await using var other = QuickRedisClient.Standalone(RedisTestServer.With($"defaultDatabase={peerDb}"));
         string key = K("getex"), copied = K("copied");
         try
         {
@@ -103,18 +108,16 @@ public class KeyAdminTests
             Assert.True(await client.TtlAsync(key) > 0);
             Assert.Equal("v", client.Sync.GetEx(key, DateTimeOffset.UtcNow.AddSeconds(200).ToUnixTimeMilliseconds()).ToString());
 
-            // COPY 到另一个 db（测试靶用 db12，这里用 db13 并清理）
-            string otherCs = RedisTestServer.Connection.Replace("defaultDatabase=12", "defaultDatabase=13");
-            await using var other = QuickRedisClient.Standalone(otherCs);
             await other.DelAsync(copied);
-            Assert.True(await client.CopyAsync(key, copied, 13, replace: true));
+            Assert.True(await client.CopyAsync(key, copied, peerDb, replace: true));
             Assert.Equal("v", (await other.GetAsync(copied)).ToString());
-            Assert.True(client.Sync.Copy(key, copied, 13, replace: true));
-            await other.DelAsync(copied);
+            Assert.True(client.Sync.Copy(key, copied, peerDb, replace: true));
         }
         finally
         {
+            // 断言中途失败也要清干净，别在共享靶上留垃圾键
             await client.DelAsync(key);
+            await other.DelAsync(copied);
         }
     }
 
@@ -243,9 +246,10 @@ public class KeyAdminTests
             Assert.True(idx.IsArray);
             Assert.True(client.Sync.LcsIdx(a, b).IsArray);
 
-            // 单机无副本：WAIT 0 立即返回 0
-            Assert.Equal(0, await client.WaitAsync(0, TimeSpan.FromMilliseconds(100)));
-            Assert.Equal(0, client.Sync.Wait(0, TimeSpan.FromMilliseconds(100)));
+            // WAIT 的返回值等于"已确认该写入的副本数"，取决于靶上此刻有没有副本：
+            // 只断言可移植的部分（不抛、返回非负），并把连接作用域的行为钉住。
+            Assert.True(await client.WaitAsync(0, TimeSpan.FromMilliseconds(100)) >= 0);
+            Assert.True(client.Sync.Wait(0, TimeSpan.FromMilliseconds(100)) >= 0);
         }
         finally
         {

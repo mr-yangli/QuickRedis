@@ -9,7 +9,7 @@ namespace QuickRedis.Tests;
 public class SyncTests
 {
     private static readonly string Prefix = $"qr:sync:{Environment.ProcessId}:{Guid.NewGuid():N}:";
-    private const string Connection = "127.0.0.1:6379,defaultDatabase=12,maxPoolSize=8";
+    private static readonly string Connection = RedisTestServer.With("maxPoolSize=8");
 
     private static string K(string name) => Prefix + name;
 
@@ -203,7 +203,7 @@ public class SyncTests
     {
         await RedisTestServer.SkipUnlessAvailableAsync();
         // 并发同步操作各占独占连接：每个 GET 必须拿到自己的值（回复配对正确性）。
-        await using var client = QuickRedisClient.Standalone(ConnectionString());
+        await using var client = QuickRedisClient.Standalone(Connection);
         ISyncRedisClient sync = client.Sync;
         var keys = Enumerable.Range(0, 50).Select(i => K($"c{i}")).ToArray();
         foreach (var (key, i) in keys.Select((k, i) => (k, i)))
@@ -223,6 +223,4 @@ public class SyncTests
 
         sync.Del(keys);
     }
-
-    private static string ConnectionString() => $"127.0.0.1:6379,defaultDatabase=12,maxPoolSize=8";
 }

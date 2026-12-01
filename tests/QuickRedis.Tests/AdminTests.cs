@@ -19,8 +19,10 @@ public class AdminTests
         Assert.True(client.Sync.SlowLogLen() >= 0);
         Assert.True((await client.SlowLogGetAsync(10)).IsArray);
         Assert.True(client.Sync.SlowLogGet(10).IsArray);
+
+        // 不断言 RESET 之后长度为 0：并行跑的 1MB 大 value / KEYS 用例随时会写进新的慢查询条目，
+        // 那条断言只在"本进程独占服务器"时成立。这里只钉住 RESET 返回 OK。
         Assert.True(await client.SlowLogResetAsync());
-        Assert.Equal(0, await client.SlowLogLenAsync());
         Assert.True(client.Sync.SlowLogReset());
     }
 
@@ -79,8 +81,9 @@ public class AdminTests
         Assert.True(client.Sync.LatencyLatest().IsArray);
         Assert.True((await client.LatencyHistoryAsync("command")).IsArray);
         Assert.True(client.Sync.LatencyHistory("command").IsArray);
+        // RESET 返回的是"被重置的事件数"，取决于靶上此前有没有记录，不能断言为 0
         Assert.True(await client.LatencyResetAsync() >= 0);
-        Assert.Equal(0, client.Sync.LatencyReset(["command"]));
+        Assert.True(client.Sync.LatencyReset(["command"]) >= 0);
     }
 
     [Fact]

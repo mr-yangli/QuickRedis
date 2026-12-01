@@ -224,9 +224,11 @@ public class ClusterTests
             // 同步面同样扇出
             Assert.Equal(keys.Length, client.Sync.ScanKeys(match: Prefix + "fan:*").Length);
 
-            // 既有 ScanAsync 只打到一个节点：单节点结果应少于全量（否则用例本身没在测扇出）
+            // 既有 ScanAsync 只打到一个节点：单节点结果必须**少于**全量，否则这条用例根本没在证扇出
             (long _, RedisValue[] singleNode) = await client.ScanAsync(0, Prefix + "fan:", 1000);
-            Assert.True(singleNode.Length <= keys.Length);
+            Assert.True(
+                singleNode.Length < keys.Length,
+                $"单节点 SCAN 拿到 {singleNode.Length} 个、扇出拿到 {scanned.Length} 个——若相等则扇出没被验证");
 
             // TYPE 过滤（Redis 7.0+ 才有 SCAN TYPE；低版本会忽略还是报错依服务器而定，这里只在 7.0+ 断言）
             if (await ClusterIsAtLeast7Async(client))
@@ -262,7 +264,9 @@ public class ClusterTests
         Assert.True(await client.ClusterCountKeysInSlotAsync(slot) >= 1);
         Assert.Contains(key, (await client.ClusterGetKeysInSlotAsync(slot, 100)).Select(v => v.ToString()).ToArray());
         Assert.Contains(key, client.Sync.ClusterGetKeysInSlot(slot, 100).Select(v => v.ToString()).ToArray());
-        Assert.Empty(client.Sync.ClusterGetKeysInSlot(SlotOf(K("nobody-here-xyz")), 10));
+        // 断言"没写过的键不在该槽"，而不是断言整个槽为空——共享靶上随机槽很可能有别人的键
+        int emptySlot = SlotOf(K("nobody-here-xyz"));
+        Assert.DoesNotContain(K("nobody-here-xyz"), client.Sync.ClusterGetKeysInSlot(emptySlot, 200).Select(v => v.ToString()).ToArray());
         await client.DelAsync(key);
 
         if (await ClusterIsAtLeast7Async(client))

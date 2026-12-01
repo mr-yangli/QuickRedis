@@ -373,11 +373,13 @@ public sealed partial class QuickRedisClient
             args.Add(stream.Value);
         }
 
+        // XREADGROUP 在服务器侧记为 write（它会推进组的 PEL），标成读会被路由到副本并报 READONLY。
         RedisResult result = await ExecuteResultAsync(
             [.. args],
             streamArray[0].Key,
-            cancellationToken: cancellationToken,
-            blocking: blockMs.HasValue
+            command == "XREADGROUP",
+            blockMs.HasValue,
+            cancellationToken
         );
         return result.IsArray ? result.AsArray() : [];
     }

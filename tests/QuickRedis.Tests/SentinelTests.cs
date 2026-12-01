@@ -24,7 +24,8 @@ public class SentinelTests
     [Fact]
     public async Task sentinel_discovers_master_and_replicas()
     {
-        await RedisSentinelServer.SkipUnlessAvailableAsync();
+        // 需要副本在场：ReplicaPools.Count 断言依赖它，只门控哨兵会让"有哨兵无副本"变成硬失败
+        await RedisSentinelServer.SkipUnlessReplicaAsync();
         await using var client = CreateSentinelClient();
         Assert.Equal(RedisTopology.Sentinel, client.Topology);
 
@@ -33,11 +34,13 @@ public class SentinelTests
         {
             Assert.True(await client.PingAsync());
             Assert.True(await client.SetAsync(key, "from-sentinel"));
-            Assert.Equal("from-sentinel", (await client.GetAsync(key)).ToString());
 
-            // 哨兵发现的主必须就是 6379 这台真主：直连同一 db 应看到同一个键
-            await using var direct = QuickRedisClient.Standalone("127.0.0.1:6379,defaultDatabase=12");
+            // 主库直连必须立刻可见（这是"写真的落到哨兵指定的主"的严格证据）；
+            // 而客户端自己的读会被轮询到副本——Redis 复制是异步的，只能断言最终一致。
+            // 地址取自 MasterTemplate，脚本换 -MasterPort 时不会失效。
+            await using var direct = QuickRedisClient.Standalone(RedisSentinelServer.MasterTemplate);
             Assert.Equal("from-sentinel", (await direct.GetAsync(key)).ToString());
+            Assert.Equal("from-sentinel", await RedisTestServer.EventuallyReadAsync(client, key, "from-sentinel"));
 
             var router = (SentinelRouter)client.RouterForDiagnostics;
             Assert.NotNull(router.PrimaryPool);
@@ -45,13 +48,42 @@ public class SentinelTests
 
             // 同步面（缓存就绪后走真同步 I/O）
             Assert.True(client.Sync.Set(key, "from-sync"));
-            Assert.Equal("from-sync", client.Sync.Get(key).ToString());
             Assert.Equal("from-sync", (await direct.GetAsync(key)).ToString());
+            Assert.Equal("from-sync", RedisTestServer.EventuallyReadSync(client.Sync, key, "from-sync"));
         }
         finally
         {
             await client.DelAsync(key);
         }
+    }
+
+    /// <summary>
+    /// 回归：哨兵拓扑下同步命令**第一次一定走异步回退**（新客户端还没发现主节点，TryResolveSync 返回 false）。
+    /// 回退路径此前把 blocking 位写死成 false，于是 BLPOP 被塞进共享多路复用连接，
+    /// 整条连接的读循环会被阻塞命令扣住整个超时时长。现在必须走独占连接：共享连接数保持 0。
+    /// </summary>
+    [Fact]
+    public async Task sentinel_sync_blocking_command_does_not_occupy_shared_connection()
+    {
+        await RedisSentinelServer.SkipUnlessReplicaAsync();
+        await using var client = CreateSentinelClient();
+        string key = K("wedge");
+
+        Task<string?> pop = Task.Run(() =>
+        {
+            (string Key, RedisValue Value)? got = client.Sync.BLPop([key], 6);
+            return got is null ? null : got.Value.Value.ToString();
+        });
+
+        // 等它把连接落定，再查共享池：修复前这里是 1（BLPOP 占了共享连接）
+        await Task.Delay(1200);
+        var router = (SentinelRouter)client.RouterForDiagnostics;
+        Assert.Equal(0, router.PrimaryPool?.SharedConnectionCount ?? 0);
+
+        // 收尾：喂一个值让阻塞立即返回，别把测试线程吊在 6 秒上
+        Assert.True(await client.SetAsync($"{key}:fill", "x"));
+        await client.DelAsync($"{key}:fill");
+        Assert.Null(await pop);
     }
 
     [Fact]
@@ -81,7 +113,8 @@ public class SentinelTests
     [Fact]
     public async Task sentinel_refresh_reuses_pools_instead_of_leaking_them()
     {
-        await RedisSentinelServer.SkipUnlessAvailableAsync();
+        // 断言依赖"至少发现一个副本"，故必须连副本一起门控
+        await RedisSentinelServer.SkipUnlessReplicaAsync();
         await using var client = CreateSentinelClient();
         Assert.True(await client.PingAsync());
 

@@ -32,7 +32,8 @@ public class MasterReplicaTests
         try
         {
             Assert.True(await client.SetAsync(key, "written-on-master"));
-            Assert.Equal("written-on-master", (await client.GetAsync(key)).ToString());
+            // 读会轮询到副本，复制是异步的 → 只能断言最终一致
+            Assert.Equal("written-on-master", await RedisTestServer.EventuallyReadAsync(client, key, "written-on-master"));
 
             // 副本上应能读到复制后的值（本机复制，毫秒级；轮询到出现为止）
             await using var replica = QuickRedisClient.Standalone(ReplicaCs[0]);
@@ -64,7 +65,7 @@ public class MasterReplicaTests
 
             // 同步面同样可用
             Assert.True(client.Sync.Set(key, "sync-written"));
-            Assert.Equal("sync-written", client.Sync.Get(key).ToString());
+            Assert.Equal("sync-written", RedisTestServer.EventuallyReadSync(client.Sync, key, "sync-written"));
             Assert.True(await client.ExistsAsync(key));
 
             // 多键命令按第一个键路由，不应抛 CROSSSLOT（非集群拓扑本就没有槽概念）

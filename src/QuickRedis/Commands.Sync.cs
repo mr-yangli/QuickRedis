@@ -1628,7 +1628,13 @@ public sealed partial class QuickRedisClient
             args.Add(stream.Value);
         }
 
-        RedisResult result = ExecuteResultSync([.. args], streamArray[0].Key, cancellationToken: cancellationToken, blocking: blockMs.HasValue);
+        // XREADGROUP 在服务器侧记为 write（会推进组的 PEL），标成读会被路由到副本并报 READONLY。
+        RedisResult result = ExecuteResultSync(
+            [.. args],
+            streamArray[0].Key,
+            command == "XREADGROUP",
+            cancellationToken,
+            blocking: blockMs.HasValue);
         return result.IsArray ? result.AsArray() : [];
     }
 
@@ -1866,12 +1872,14 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync([.. args], key1, false, cancellationToken);
     }
 
-    /// <summary>WAIT：返回已确认副本数。</summary>
+    /// <summary>WAIT：返回已确认副本数（连接作用域，走独占连接并放开 socket 超时）。</summary>
     public long Wait(long numReplicas, TimeSpan timeout, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(
             ["WAIT", numReplicas.ToString(CultureInfo.InvariantCulture), ((long)timeout.TotalMilliseconds).ToString(CultureInfo.InvariantCulture)],
             string.Empty,
-            cancellationToken: cancellationToken).AsValue().ToInt64();
+            true,
+            cancellationToken,
+            blocking: true).AsValue().ToInt64();
 
     /// <summary>FLUSHALL。</summary>
     public bool FlushAll(bool async = false, CancellationToken cancellationToken = default) =>

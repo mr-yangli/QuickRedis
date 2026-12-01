@@ -48,7 +48,7 @@ var masterReplica= QuickRedisClient.MasterReplica("master:6379", "replica1:6379"
 - **多路复用连接**：普通命令共享连接——空闲时调用方直写（单发零额外调度），并发时写循环合并成一次 write、单读循环按序分发；在途命令用 `IValueTaskSource` 承载完成（零 Task 分配）。事务/订阅/阻塞命令走独占连接；失败连接直接丢弃，TLS（`ssl=true`）与连接超时生效。
 - **接口抽象**：`IRedisClient` 覆盖全部命令面，依赖注入与测试替身直接依赖接口（`AddSingleton<IRedisClient>(sp => QuickRedisClient.Standalone(cs))`）。
 - **异步优先**：全链路 `ValueTask` + `CancellationToken`，同步场景可直接使用同一 API。
-- **同步命令面**：`redis.Sync` 上每个命令都是真同步 I/O（独占连接直接读写 socket，零 `Task.Run`/状态机），覆盖异步面的全部命令含分布式锁 `Acquire`；哨兵/集群需要发现或重定向时安全回退异步路径，不会阻塞当前多路复用读循环造成自等待。阻塞命令（`BLPop`/`BZPopMin`/`XRead BLOCK`/`BLMove` 等）在等待期间不受 `ReceiveTimeout` 干扰，长阻塞合法。
+- **同步命令面**：`redis.Sync` 上每个命令都是真同步 I/O（独占连接直接读写 socket，零 `Task.Run`/状态机），覆盖异步面的全部命令含分布式锁 `Acquire`；哨兵/集群需要发现或重定向时回退到异步路径（`blocking` 属性一并透传，阻塞命令仍占独占连接，不会扣住共享连接的读循环）。阻塞命令（`BLPop`/`BZPopMin`/`XRead BLOCK`/`BLMove`/`WAIT` 等）在等待期间不受 `ReceiveTimeout` 干扰，长阻塞合法。
 
 ## 常用场景
 
@@ -116,8 +116,8 @@ dotnet build QuickRedis.slnx -c Release
 ./tests/QuickRedis.Tests/bin/Release/net11.0/QuickRedis.Tests.exe
 
 # 指向其它服务器（高版本命令按服务器版本自动跳过，低版本不会误报）
-# 192.168.0.228 的 Redis 7.4.9 跑满 157 个用例、0 跳过
-QUICKREDIS_TEST_CONNECTION="192.168.0.228:6379,defaultDatabase=12" \
+# 内网另一台 Redis 7.4.9 上跑满全部用例、0 跳过（把 <host> 换成你自己的测试机地址）
+QUICKREDIS_TEST_CONNECTION="<host>:6379,defaultDatabase=12" \
   ./tests/QuickRedis.Tests/bin/Release/net11.0/QuickRedis.Tests.exe
 
 # 集群册（一键起本机三主集群 7001-7003、组建槽位并只跑 ClusterTests；-Stop 关闭节点）

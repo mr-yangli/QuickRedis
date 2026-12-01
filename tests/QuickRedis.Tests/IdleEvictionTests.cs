@@ -10,7 +10,7 @@ namespace QuickRedis.Tests;
 public class IdleEvictionTests
 {
     private static string ConnectionString(string extra) =>
-        $"127.0.0.1:6379,defaultDatabase=12,maxPoolSize=8,minPoolSize=1,{extra}";
+        RedisTestServer.With($"maxPoolSize=8,minPoolSize=1,{extra}");
 
     private static RedisConnectionPool SharedPool(QuickRedisClient client) =>
         ((StandaloneRouter)client.RouterForDiagnostics).Pool;

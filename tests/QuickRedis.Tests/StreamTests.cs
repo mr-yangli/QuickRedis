@@ -107,9 +107,13 @@ public class StreamTests
             Assert.Equal(1, trimmed);
             Assert.Equal(2, await client.XLenAsync(key));
 
+            // ~ 近似裁剪只按整节点回收，小流上可能一条都不裁，所以这里只钉住"不超过上限+裕度"，
+            // 真正可复现的断言交给紧随其后的精确裁剪分支。
             await client.XAddAsync(key, Entry("i", "3"), null, new StreamTrimOptions(MaxLen: 2, Limit: 100));
-            Assert.True(await client.XLenAsync(key) <= 3);
-            Assert.Equal(1, client.Sync.XTrim(key, new StreamTrimOptions(MaxLen: 2, Approximate: false)));
+            long afterApprox = await client.XLenAsync(key);
+            Assert.InRange(afterApprox, 2, 4);
+            Assert.Equal(afterApprox - 2, client.Sync.XTrim(key, new StreamTrimOptions(MaxLen: 2, Approximate: false)));
+            Assert.Equal(2, await client.XLenAsync(key));
         }
         finally
         {

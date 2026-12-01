@@ -2,6 +2,16 @@
 
 ## 10.4.0
 
+- **修复同步阻塞命令在回退路径上丢 `blocking`（本轮修复的修复）**：`ExecuteEncodedSync` 走 `ExecuteEncodedFallback` 时把 `blocking` 写死为 `false`，而哨兵/集群拓扑下**同步命令的第一次调用一定走这条回退**（新客户端尚未发现主节点 / 槽位表为空），导致 10.4.0 早先那次"同步阻塞不再被 5s 掐断"的修复在这两种拓扑里等于没生效——`Sync.BLPop` 会被塞进共享多路复用连接，把该连接的读循环扣住整个阻塞时长（`timeout 0` 即永久），同连接上所有其他调用方一起冻结。现在 `blocking` 逐层透传，并新增 `sentinel_sync_blocking_command_does_not_occupy_shared_connection` 断言阻塞期间的共享连接数为 0（反向验证：把修复摘掉后该用例稳定报 `Expected 0, Actual 1`）。
+- **`WAIT` 改为独占连接 + 写标记**：此前它被标成读、走共享连接。`WAIT` 是连接作用域命令——它会扣住回复直到副本确认，放在共享连接上会冻住同连接的其他调用方；且它等待的是**该连接**此前的写入，池化下返回的计数没有意义；标成读还会在主从拓扑落到副本（副本上恒为 0）。异步同步两面同时修正，并在 XML 注释里写明"池化下通常返回 0"。
+- **`XREADGROUP` 标记为写命令**：它会在服务器侧推进消费者组的 PEL，Redis 把它记为 `write`；此前两面都标成读，主从/集群下会被路由到副本并报 `READONLY`，带 `BLOCK` 时还会阻塞在副本上。
+- **测试靶收敛**：`SyncTests` / `DisposalTests` / `IdleEvictionTests` / `SentinelTests` / `KeyAdminTests` 此前硬编码 `127.0.0.1:6379`，而跳过判断读的是 `QUICKREDIS_TEST_CONNECTION`——把测试指向别的服务器时，一部分用例其实仍在打本机，版本门控与被测服务器脱钩。现统一经新增的 `RedisTestServer.With(overrides)` 派生；`MultiplexTests` 里同名的死常量删除。仅构造客户端、不发任何请求的参数校验用例保留字面地址（它们与靶无关）。
+- **哨兵/主从用例改按异步复制契约断言**：`Sentinel`/`MasterReplica` 拓扑下读会轮询到副本，而 Redis 复制是异步的——原先写完后立即断言客户端读到值，会间歇性失败（实测复现过一次 `Expected "from-sentinel", Actual ""`）。现拆成两种口径：主库直连做即时断言，副本可见性用新增的 `RedisTestServer.EventuallyReadAsync/EventuallyReadSync` 做最终一致断言。两轮全量连续跑均 0 失败。
+- **不再在共享靶上制造全局副作用**：去掉 `SCRIPT FLUSH`（它会清掉整台服务器的脚本缓存，并与并行运行的 `ScriptingTests` 互相打断）改为用"从未加载过的 sha 必为 false"覆盖同一断言面；`FUNCTION DUMP → RESTORE` 的往返移除（DUMP 导出的是整台服务器所有函数库，APPEND 会因别人的库存在而报错、REPLACE 会覆盖别人的库），保留 DUMP 只读断言 + 按源码重载这条等价恢复路径，并在注释里写明 RESTORE 需要自管空服务器；`SLOWLOG RESET` 后不再断言长度为 0（并行的 1MB 大 value / KEYS 用例随时会写入新的慢查询条目），`LATENCY RESET` 不再断言返回 0（取决于靶上此前有无事件）。
+- **修掉测试自身的数据泄漏与恒真断言**：`MultiplexTests` 曾写入 1280 个键只删 1 个，且前缀含每次运行的 GUID，导致后续任何运行都无法清理——现全量删除并断言清干净；`ClusterTests` 的"单节点 SCAN ≤ 扇出结果"是恒真式，改为严格小于（否则扇出根本没被验证）；"随机槽必为空"改为断言指定键不在结果里（共享靶上随机槽很可能有别人的键）；`StreamTests` 的 `XLen <= 3` 恒真式改为按观测长度推导精确裁剪数。
+- **测试目标推导与清理补全**：`COPY 跨库`用例此前用字符串替换 `defaultDatabase=12`，任何不含该片面量靶配置都会让"写入目标库"与"读回库"分叉，现改为从解析出的端点推导邻库号，并把副本清理放进 `finally`；哨兵用例的门控从"哨兵可用"收紧为"副本也在"（否则 `ReplicaPools.Count >= 1` 是硬失败）。
+- **内网地址出包**：`192.168.0.228` 原先写在 `docs/quickredis-usage.md` 里，而该文件是 `PackageReadmeFile`、会被打进发布的 nupkg——现统一换成 `<host>` 占位。
+
 - **公开成员 XML 注释补全，并摘掉 `CS1591` 屏蔽**：库工程此前用 `<NoWarn>CS1591</NoWarn>` 压掉"缺少 XML 注释"，而 `GenerateDocumentationFile` 是开着的——等于产出的包没有 IntelliSense 文档。现在 794 处缺注释的公开成员全部补齐（两个接口各 ~190、同步实现面 ~170，其余为值类型/联合类型成员、枚举值、构造与隐式转换运算符、释放方法），根 `Directory.Build.props` 不再屏蔽 `CS1591`，改由 `tests/` 与 `benchmarks/` 自己的 props 关闭（测试类不需要文档）。描述按 Redis 命令语义写，带版本门槛（如 `ZDIFF（6.2+）`）与坑位提示（如 `RedisValueInput` 的 span 构造会拷贝、`Keys`/`Scan` 是节点本地）。今后新增公开成员不写注释会直接编译失败。
 
 - **连接串与端点校验（破坏性：非法配置从此报错而非静默接受）**：`RedisEndPoint.Parse` 此前把 `"password=secret"` 解析成主机名 `password=secret`、`port=99999`/`defaultDatabase=-1`/`maxPoolSize=0` 全部照收（后者拖到 `SemaphoreSlim` 构造才抛无上下文异常）、`int.Parse`/`bool.Parse` 抛裸 `FormatException`、未知选项静默跳过（拼错 `receiveTimeout` 等于没配）。现在：主机段为空/含空格逗号`=` 拒绝，端口 1-65535，数据库非负，`minPoolSize ≥ 1` 且 `maxPoolSize ≥ minPoolSize`，超时与 `idleseconds` 非负，数值/布尔解析失败与未知选项抛 `FormatException` 并指名该项；错误只标注来源不回显整串（避免口令进日志）。新增 IPv6 支持：`[::1]:6379`，`HostAndPort` 对方括号形式回显一致。校验由 `Parse` 与 `QuickRedisClient.Create` 两个入口调用（记录类的 `with` 复制不经过构造函数，故不能放进构造体）。
@@ -97,7 +107,7 @@
 - SET 的 KEEPTTL 与过期/NX 冲突、GETEX 过期与 PERSIST 冲突等客户端校验（ArgumentException）。
 - 补齐命令：String（DecrBy/IncrByFloat/GetDel/GetEx/GetRange/SetRange/SetEx/MSetNx）、Hash（HSetNx/HIncrByFloat/HStrLen/HRandField/HScan）、List（LInsert/LPushX/RPushX/LMove/RPopLPush/LPos/BLPop/BRPop）、Set（SMIsMember/SMove/存储型并交差/SInterCard/SScan）、SortedSet（ZCount/按分数区间/弹出/ ZMScore/ZRevRank/ZRandMember/存储型并交/ZScan）、Key（Unlink/Keys/Scan/RandomKey/RenameNx/Touch/ExpireTime/Copy/Dump/Restore/ExistsMany）、Bitmap（BitPos/BitOp/区间 BitCount）、PfMerge、GeoPos/GeoHash、Stream（XRange/XRevRange/XRead/XReadGroup/XGroupCreate/XAck/XDel/XTrim）、Server（Time/ConfigGet/ConfigSet/ClientSetName/ClientGetName/ScriptFlush）。
 - `HMSetAsync` 增加 `IReadOnlyDictionary<string, string>` 便捷重载。
-- 测试扩至 60 个：新增常用场景册 `ScenarioTests`（分布式锁互斥/属主释放/过期/续期、事务原子转账与 WATCH CAS 重试、Hash 日常 CRUD+HScan 分页、5000 字段 Hash / 2000 成员 Set / 2000 项 List / 500 键管道批量插入、1MB 二进制大 value 往返、限流计数器）；并借此发现修复了 RESP 读行跨 4KB 缓冲边界的漏判（`\r` 在上一块末尾、`\n` 在本块开头时误报协议错误）。本机 5.0.14 动态跳过 6 个 6.2+/7.0 命令，192.168.0.228 的 Redis 7.4.9 上 60 个全绿；测试目标可用 `QUICKREDIS_TEST_CONNECTION` 覆盖。修复 README 快速上手示例。
+- 测试扩至 60 个：新增常用场景册 `ScenarioTests`（分布式锁互斥/属主释放/过期/续期、事务原子转账与 WATCH CAS 重试、Hash 日常 CRUD+HScan 分页、5000 字段 Hash / 2000 成员 Set / 2000 项 List / 500 键管道批量插入、1MB 二进制大 value 往返、限流计数器）；并借此发现修复了 RESP 读行跨 4KB 缓冲边界的漏判（`\r` 在上一块末尾、`\n` 在本块开头时误报协议错误）。本机 5.0.14 动态跳过 6 个 6.2+/7.0 命令，内网一台 Redis 7.4.9 测试机上 60 个全绿；测试目标可用 `QUICKREDIS_TEST_CONNECTION` 覆盖。修复 README 快速上手示例。
 - 新增 `IRedisClient` 接口：覆盖全部命令面（含 `Topology`，继承 `IAsyncDisposable`），`QuickRedisClient` 隐式实现，签名零改动；DI 推荐 `AddSingleton<IRedisClient>(sp => QuickRedisClient.Standalone(cs))`（工厂注册，容器负责 DisposeAsync），文档补"依赖注入与抽象"一节。
 - 连接层多路复用：普通命令共享连接——空闲直写，并发积压由写循环合并写（突发感知 + 写前自旋探测），单读循环按序分发；在途命令用 `IValueTaskSource` 承载完成（零 Task/TCS 分配）。事务/订阅/阻塞命令走独占连接。取消不破坏共享连接，服务端错误按命令隔离。
 - 管道批量编码 `RespWriter.EncodeBatch`：N 条命令写进同一块缓冲、单次复制（原来每命令一个 byte[]）；RESP 读行改为缓冲内整段扫描 CRLF（原来逐字节）。

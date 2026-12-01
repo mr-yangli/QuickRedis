@@ -282,12 +282,19 @@ public sealed partial class QuickRedisClient
         return ExecuteResultAsync([.. args], key1, false, false, cancellationToken);
     }
 
-    /// <summary>WAIT：等待至少 numReplicas 个副本确认此前写入，返回已确认副本数。</summary>
+    /// <summary>
+    /// WAIT：等待至少 numReplicas 个副本确认此前写入，返回已确认副本数。
+    /// 它是连接作用域且会扣住回复，因此必须走独占连接并标阻塞——放进共享多路复用连接会把同连接
+    /// 上其它调用方一起冻住，且确认的是"该连接此前的写入"，池化下计数没有意义。
+    /// 注意它等的是**当前连接**发出的写，池化环境下通常返回 0；需要严格等待请用独占连接（事务/管道）。
+    /// </summary>
     public async ValueTask<long> WaitAsync(long numReplicas, TimeSpan timeout, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(
+        (await ExecuteResultAsync(
             ["WAIT", numReplicas.ToString(CultureInfo.InvariantCulture), ((long)timeout.TotalMilliseconds).ToString(CultureInfo.InvariantCulture)],
             string.Empty,
-            cancellationToken: cancellationToken)).ToInt64();
+            true,
+            true,
+            cancellationToken)).AsValue().ToInt64();
 
     /// <summary>FLUSHALL：清空所有库；async=true 后台回收。</summary>
     public async ValueTask<bool> FlushAllAsync(bool async = false, CancellationToken cancellationToken = default) =>

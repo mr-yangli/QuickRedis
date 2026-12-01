@@ -9,7 +9,6 @@ namespace QuickRedis.Tests;
 /// </summary>
 public class MultiplexTests
 {
-    private const string SingleConnection = "127.0.0.1:6379,defaultDatabase=12,maxPoolSize=1";
     private static readonly string Prefix = $"qr:mux:{Environment.ProcessId}:{Guid.NewGuid():N}:";
 
     private static string K(string name) => Prefix + name;
@@ -22,19 +21,35 @@ public class MultiplexTests
 
         const int workers = 64;
         const int iterations = 20;
-        await Task.WhenAll(Enumerable.Range(0, workers).Select(async worker =>
+        string[] allKeys =
+        [
+            .. Enumerable.Range(0, workers).SelectMany(w =>
+                Enumerable.Range(0, iterations).Select(i => $"{Prefix}w{w}:{i}")),
+        ];
+        try
         {
-            for (int i = 0; i < iterations; i++)
+            await Task.WhenAll(Enumerable.Range(0, workers).Select(async worker =>
             {
-                string key = $"{Prefix}w{worker}:{i}";
-                string value = $"{worker}-{i}";
-                await client.SetAsync(key, value);
-                string? actual = (await client.GetAsync(key)).ToNullableString();
-                Assert.Equal(value, actual);
+                for (int i = 0; i < iterations; i++)
+                {
+                    string key = $"{Prefix}w{worker}:{i}";
+                    string value = $"{worker}-{i}";
+                    await client.SetAsync(key, value);
+                    string? actual = (await client.GetAsync(key)).ToNullableString();
+                    Assert.Equal(value, actual);
+                }
+            }));
+        }
+        finally
+        {
+            // 1280 个键必须全清：Prefix 带每次运行的 GUID，留着就没有任何后续运行能删掉它
+            foreach (string batch in allKeys.Chunk(200).Select(chunk => string.Join(',', chunk)))
+            {
+                await client.DelAsync([.. batch.Split(',')]);
             }
-        }));
 
-        await client.DelAsync($"{Prefix}w13:7");
+            Assert.Equal(0, await client.ExistsManyAsync(allKeys));
+        }
     }
 
     [Fact]

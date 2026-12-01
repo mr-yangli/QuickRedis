@@ -538,8 +538,13 @@ public class CommandTests
         string script = "return 1";
         RedisValue sha = await client.ScriptLoadAsync(script);
         Assert.True((await client.ScriptExistsAsync(sha.ToString()))[0]);
-        Assert.True(await client.ScriptFlushAsync());
-        Assert.False((await client.ScriptExistsAsync(sha.ToString()))[0]);
+
+        // 不做 SCRIPT FLUSH：它会清掉共享服务器上所有人的脚本缓存，
+        // 并与并行运行的 ScriptingTests 互相打断。用"从未加载过的 sha 必为 false"覆盖同一断言面。
+        string neverLoaded = new('a', 40);
+        Assert.False((await client.ScriptExistsAsync(neverLoaded))[0]);
+        bool[] both = await client.ScriptExistsAsync(CancellationToken.None, sha.ToString(), neverLoaded);
+        Assert.Equal(new[] { true, false }, both);
     }
 
     [Fact]
