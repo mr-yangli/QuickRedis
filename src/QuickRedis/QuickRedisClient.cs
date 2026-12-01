@@ -183,15 +183,16 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         string[] arguments,
         string key,
         bool write = false,
-        CancellationToken cancellationToken = default
-    ) => ExecuteEncodedSync(RespWriter.Encode(arguments), key, write, cancellationToken);
+        CancellationToken cancellationToken = default,
+        bool blocking = false
+    ) => ExecuteEncodedSync(RespWriter.Encode(arguments), key, write, blocking, cancellationToken);
 
     internal RedisResult ExecuteInputsSync(
         string key,
         bool write,
         CancellationToken cancellationToken,
         params RedisValueInput[] arguments
-    ) => ExecuteEncodedSync(RespWriter.EncodeInputs(arguments), key, write, cancellationToken);
+    ) => ExecuteEncodedSync(RespWriter.EncodeInputs(arguments), key, write,false, cancellationToken);
 
     /// <summary>
     /// 同步命令：缓存就绪的拓扑走独占连接同步 I/O（零 Task.Run）；
@@ -201,6 +202,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         byte[] command,
         string key,
         bool write = false,
+        bool blocking = false,
         CancellationToken cancellationToken = default
     )
     {
@@ -215,7 +217,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
             RedisConnection connection = pool!.RentSync(cancellationToken);
             try
             {
-                return connection.SendResultSync(command, cancellationToken);
+                return connection.SendResultSync(command, cancellationToken, blocking);
             }
             catch (RedisServerException ex) when (TryParseRedirect(ex.RedisMessage, out _, out _, out _))
             {
@@ -493,7 +495,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         CancellationToken cancellationToken = default
     )
     {
-        RedisResult result = await ExecuteResultAsync(arguments, key, write, cancellationToken);
+        RedisResult result = await ExecuteResultAsync(arguments, key, write,false, cancellationToken);
         return result.AsValue();
     }
 

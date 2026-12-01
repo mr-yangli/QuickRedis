@@ -276,6 +276,46 @@ public interface ISyncRedisClient : IRedisSerializationProvider
 
     (long Cursor, RedisValue[] Items) ZScan(string key, long cursor = 0, string? match = null, long? count = null, CancellationToken cancellationToken = default);
 
+    /// <summary>带修饰符的 ZADD（NX/XX/GT/LT/CH）；GT/LT 需 Redis 6.2+，INCR 请用 ZAddIncr。</summary>
+    long ZAdd(string key, IEnumerable<KeyValuePair<double, string>> members, ZAddFlags flags, CancellationToken cancellationToken = default);
+
+    /// <summary>ZADD INCR：累加单个成员分数；NX/XX 条件不满足时返回 nil。</summary>
+    RedisValue ZAddIncr(string key, double increment, string member, ZAddFlags flags = ZAddFlags.None, CancellationToken cancellationToken = default);
+
+    /// <summary>ZDIFF（Redis 6.2+）。</summary>
+    RedisValue[] ZDiff(IReadOnlyList<string> keys, bool withScores = false, CancellationToken cancellationToken = default);
+
+    /// <summary>ZUNION（Redis 6.2+）。</summary>
+    RedisValue[] ZUnion(IReadOnlyList<string> keys, IReadOnlyList<double>? weights = null, string? aggregate = null, bool withScores = false, CancellationToken cancellationToken = default);
+
+    /// <summary>ZINTER（Redis 6.2+）。</summary>
+    RedisValue[] ZInter(IReadOnlyList<string> keys, IReadOnlyList<double>? weights = null, string? aggregate = null, bool withScores = false, CancellationToken cancellationToken = default);
+
+    /// <summary>ZDIFFSTORE（Redis 6.2+）。</summary>
+    long ZDiffStore(string destination, IReadOnlyList<string> keys, CancellationToken cancellationToken = default);
+
+    /// <summary>ZRANGESTORE（Redis 6.2+）：LIMIT 只在 byScore=true 时有效且需成对给出。</summary>
+    long ZRangeStore(string destination, string source, string start, string stop, bool byScore = false, bool rev = false, long? offset = null, long? count = null, CancellationToken cancellationToken = default);
+
+    /// <summary>ZRANGEBYLEX：字典序区间（要求成员分数相同）。</summary>
+    RedisValue[] ZRangeByLex(string key, string min, string max, long? offset = null, long? count = null, CancellationToken cancellationToken = default);
+
+    /// <summary>ZREVRANGEBYLEX：字典序反向（max 在前）。</summary>
+    RedisValue[] ZRevRangeByLex(string key, string max, string min, long? offset = null, long? count = null, CancellationToken cancellationToken = default);
+
+    long ZLexCount(string key, string min, string max, CancellationToken cancellationToken = default);
+
+    long ZRemRangeByLex(string key, string min, string max, CancellationToken cancellationToken = default);
+
+    /// <summary>BZPOPMIN：阻塞弹出最小成员，超时返回 null。</summary>
+    (string Key, string Member, double Score)? BZPopMin(IEnumerable<string> keys, double timeoutSeconds, CancellationToken cancellationToken = default);
+
+    /// <summary>BZPOPMAX：阻塞弹出最大成员，超时返回 null。</summary>
+    (string Key, string Member, double Score)? BZPopMax(IEnumerable<string> keys, double timeoutSeconds, CancellationToken cancellationToken = default);
+
+    /// <summary>BZMPOP（Redis 7.0+）：从第一个非空集合阻塞弹出 count 个成员。</summary>
+    (string Key, (string Member, double Score)[] Items)? BZMPOP(double timeoutSeconds, IEnumerable<string> keys, bool min, int count = 1, CancellationToken cancellationToken = default);
+
     // ---- Bitmap / HyperLogLog / Geo -------------------------------------------------------
 
     bool SetBit(string key, long offset, bool value, CancellationToken cancellationToken = default);

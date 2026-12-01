@@ -514,7 +514,8 @@ public sealed partial class QuickRedisClient
             [command, .. keyArray, timeoutSeconds.ToString("R", CultureInfo.InvariantCulture)],
             keyArray[0],
             true,
-            cancellationToken
+            cancellationToken,
+            blocking: true
         );
         if (!result.IsArray)
         {
@@ -877,6 +878,280 @@ public sealed partial class QuickRedisClient
         return QuickRedisClient.ParseScanReply(result);
     }
 
+    // ---- Sorted Set 补充 ------------------------------------------------------------------
+
+    /// <summary>带修饰符的 ZADD（NX/XX/GT/LT/CH）；GT/LT 需 Redis 6.2+。</summary>
+    public long ZAdd(string key, IEnumerable<KeyValuePair<double, string>> members, ZAddFlags flags, CancellationToken cancellationToken = default)
+    {
+        if ((flags & ZAddFlags.Increment) != 0)
+        {
+            throw new ArgumentException("INCR 请用 ZAddIncr（返回值是分数而非计数）", nameof(flags));
+        }
+
+        var args = new List<string> { "ZADD", key };
+        AppendZAddFlagsSync(args, flags);
+        int header = args.Count;
+        foreach (KeyValuePair<double, string> member in members)
+        {
+            args.Add(member.Key.ToString("R", CultureInfo.InvariantCulture));
+            args.Add(member.Value);
+        }
+
+        return args.Count == header ? 0 : ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToInt64();
+    }
+
+    /// <summary>ZADD INCR：累加单个成员分数；NX/XX 条件不满足时返回 nil。</summary>
+    public RedisValue ZAddIncr(string key, double increment, string member, ZAddFlags flags = ZAddFlags.None, CancellationToken cancellationToken = default)
+    {
+        var args = new List<string> { "ZADD", key };
+        AppendZAddFlagsSync(args, flags | ZAddFlags.Increment);
+        args.Add(increment.ToString("R", CultureInfo.InvariantCulture));
+        args.Add(member);
+        return ExecuteResultSync([.. args], key, true, cancellationToken).AsValue();
+    }
+
+    /// <summary>ZDIFF（Redis 6.2+）。</summary>
+    public RedisValue[] ZDiff(IReadOnlyList<string> keys, bool withScores = false, CancellationToken cancellationToken = default) =>
+        ZReadSetOp("ZDIFF", keys, null, null, withScores, cancellationToken);
+
+    /// <summary>ZUNION（Redis 6.2+）。</summary>
+    public RedisValue[] ZUnion(IReadOnlyList<string> keys, IReadOnlyList<double>? weights = null, string? aggregate = null, bool withScores = false, CancellationToken cancellationToken = default) =>
+        ZReadSetOp("ZUNION", keys, weights, aggregate, withScores, cancellationToken);
+
+    /// <summary>ZINTER（Redis 6.2+）。</summary>
+    public RedisValue[] ZInter(IReadOnlyList<string> keys, IReadOnlyList<double>? weights = null, string? aggregate = null, bool withScores = false, CancellationToken cancellationToken = default) =>
+        ZReadSetOp("ZINTER", keys, weights, aggregate, withScores, cancellationToken);
+
+    /// <summary>ZDIFFSTORE（Redis 6.2+）。</summary>
+    public long ZDiffStore(string destination, IReadOnlyList<string> keys, CancellationToken cancellationToken = default)
+    {
+        if (keys.Count == 0)
+        {
+            throw new ArgumentException("至少需要一个源 key", nameof(keys));
+        }
+
+        return ExecuteResultSync(
+            ["ZDIFFSTORE", destination, keys.Count.ToString(CultureInfo.InvariantCulture), .. keys],
+            destination,
+            true,
+            cancellationToken).AsValue().ToInt64();
+    }
+
+    /// <summary>ZRANGESTORE（Redis 6.2+）：LIMIT 只在 byScore 时有效且需成对给出。</summary>
+    public long ZRangeStore(string destination, string source, string start, string stop, bool byScore = false, bool rev = false, long? offset = null, long? count = null, CancellationToken cancellationToken = default)
+    {
+        if ((offset.HasValue || count.HasValue) && (!byScore || !offset.HasValue || !count.HasValue))
+        {
+            throw new ArgumentException("LIMIT 需要 byScore=true 且 offset/count 同时给出");
+        }
+
+        var args = new List<string> { "ZRANGESTORE", destination, source, start, stop };
+        if (byScore)
+        {
+            args.Add("BYSCORE");
+        }
+
+        if (rev)
+        {
+            args.Add("REV");
+        }
+
+        if (offset.HasValue)
+        {
+            args.Add("LIMIT");
+            args.Add(offset.Value.ToString(CultureInfo.InvariantCulture));
+            args.Add(count!.Value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        return ExecuteResultSync([.. args], destination, true, cancellationToken).AsValue().ToInt64();
+    }
+
+    /// <summary>ZRANGEBYLEX：字典序区间（要求成员分数相同）。</summary>
+    public RedisValue[] ZRangeByLex(string key, string min, string max, long? offset = null, long? count = null, CancellationToken cancellationToken = default) =>
+        ZLexRange("ZRANGEBYLEX", key, min, max, offset, count, cancellationToken);
+
+    /// <summary>ZREVRANGEBYLEX：字典序反向（max 在前）。</summary>
+    public RedisValue[] ZRevRangeByLex(string key, string max, string min, long? offset = null, long? count = null, CancellationToken cancellationToken = default) =>
+        ZLexRange("ZREVRANGEBYLEX", key, max, min, offset, count, cancellationToken);
+
+    /// <summary>ZLEXCOUNT。</summary>
+    public long ZLexCount(string key, string min, string max, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["ZLEXCOUNT", key, min, max], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+
+    /// <summary>ZREMRANGEBYLEX。</summary>
+    public long ZRemRangeByLex(string key, string min, string max, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["ZREMRANGEBYLEX", key, min, max], key, true, cancellationToken).AsValue().ToInt64();
+
+    /// <summary>BZPOPMIN：阻塞弹出最小成员，超时返回 null。</summary>
+    public (string Key, string Member, double Score)? BZPopMin(IEnumerable<string> keys, double timeoutSeconds, CancellationToken cancellationToken = default) =>
+        BlockingZPop("BZPOPMIN", keys, timeoutSeconds, cancellationToken);
+
+    /// <summary>BZPOPMAX：阻塞弹出最大成员，超时返回 null。</summary>
+    public (string Key, string Member, double Score)? BZPopMax(IEnumerable<string> keys, double timeoutSeconds, CancellationToken cancellationToken = default) =>
+        BlockingZPop("BZPOPMAX", keys, timeoutSeconds, cancellationToken);
+
+    /// <summary>BZMPOP（Redis 7.0+）：从第一个非空集合阻塞弹出 count 个成员。</summary>
+    public (string Key, (string Member, double Score)[] Items)? BZMPOP(double timeoutSeconds, IEnumerable<string> keys, bool min, int count = 1, CancellationToken cancellationToken = default)
+    {
+        string[] keyArray = keys.ToArray();
+        if (keyArray.Length == 0)
+        {
+            throw new ArgumentException("至少需要一个 key", nameof(keys));
+        }
+
+        RedisResult result = ExecuteResultSync(
+            [
+                "BZMPOP",
+                timeoutSeconds.ToString("R", CultureInfo.InvariantCulture),
+                keyArray.Length.ToString(CultureInfo.InvariantCulture),
+                .. keyArray,
+                min ? "MIN" : "MAX",
+                "COUNT",
+                count.ToString(CultureInfo.InvariantCulture),
+            ],
+            keyArray[0],
+            true,
+            cancellationToken,
+            blocking: true
+        );
+        if (!result.IsArray)
+        {
+            return null;
+        }
+
+        RedisResult[] parts = result.AsArray();
+        if (parts.Length < 2 || !parts[1].IsArray)
+        {
+            return null;
+        }
+
+        // 每个成员是一个 [member, score] 子数组（非扁平）。
+        RedisResult[] pairs = parts[1].AsArray();
+        var items = new (string Member, double Score)[pairs.Length];
+        for (int i = 0; i < items.Length; i++)
+        {
+            RedisResult[] pair = pairs[i].AsArray();
+            items[i] = (pair[0].AsValue().ToString(), double.Parse(pair[1].AsValue().ToString(), CultureInfo.InvariantCulture));
+        }
+
+        return (parts[0].AsValue().ToString(), items);
+    }
+
+    private (string Key, string Member, double Score)? BlockingZPop(string command, IEnumerable<string> keys, double timeoutSeconds, CancellationToken cancellationToken)
+    {
+        string[] keyArray = keys.ToArray();
+        if (keyArray.Length == 0)
+        {
+            throw new ArgumentException("至少需要一个 key", nameof(keys));
+        }
+
+        RedisResult result = ExecuteResultSync(
+            [command, .. keyArray, timeoutSeconds.ToString("R", CultureInfo.InvariantCulture)],
+            keyArray[0],
+            true,
+            cancellationToken,
+            blocking: true
+        );
+        if (!result.IsArray)
+        {
+            return null;
+        }
+
+        RedisResult[] parts = result.AsArray();
+        return parts.Length >= 3
+            ? (parts[0].AsValue().ToString(), parts[1].AsValue().ToString(), double.Parse(parts[2].AsValue().ToString(), CultureInfo.InvariantCulture))
+            : null;
+    }
+
+    private RedisValue[] ZLexRange(string command, string key, string min, string max, long? offset, long? count, CancellationToken cancellationToken)
+    {
+        if ((offset.HasValue || count.HasValue) && (!offset.HasValue || !count.HasValue))
+        {
+            throw new ArgumentException("LIMIT 需要 offset 与 count 同时给出");
+        }
+
+        var args = new List<string> { command, key, min, max };
+        if (offset.HasValue)
+        {
+            args.Add("LIMIT");
+            args.Add(offset.Value.ToString(CultureInfo.InvariantCulture));
+            args.Add(count!.Value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        RedisResult result = ExecuteResultSync([.. args], key, cancellationToken: cancellationToken);
+        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+    }
+
+    private RedisValue[] ZReadSetOp(string command, IReadOnlyList<string> keys, IReadOnlyList<double>? weights, string? aggregate, bool withScores, CancellationToken cancellationToken)
+    {
+        if (keys.Count == 0)
+        {
+            throw new ArgumentException("至少需要一个源 key", nameof(keys));
+        }
+
+        if (weights is not null && weights.Count != keys.Count)
+        {
+            throw new ArgumentException("weights 数量必须与 keys 一致", nameof(weights));
+        }
+
+        List<string> args = [command, keys.Count.ToString(CultureInfo.InvariantCulture), .. keys];
+        if (weights is not null)
+        {
+            args.Add("WEIGHTS");
+            foreach (double weight in weights)
+            {
+                args.Add(weight.ToString("R", CultureInfo.InvariantCulture));
+            }
+        }
+
+        if (!string.IsNullOrEmpty(aggregate))
+        {
+            args.Add("AGGREGATE");
+            args.Add(aggregate);
+        }
+
+        if (withScores)
+        {
+            args.Add("WITHSCORES");
+        }
+
+        RedisResult result = ExecuteResultSync([.. args], keys[0], cancellationToken: cancellationToken);
+        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+    }
+
+    private static void AppendZAddFlagsSync(List<string> args, ZAddFlags flags)
+    {
+        if ((flags & ZAddFlags.OnlyIfNotExists) != 0)
+        {
+            args.Add("NX");
+        }
+
+        if ((flags & ZAddFlags.OnlyIfExists) != 0)
+        {
+            args.Add("XX");
+        }
+
+        if ((flags & ZAddFlags.GreaterThan) != 0)
+        {
+            args.Add("GT");
+        }
+
+        if ((flags & ZAddFlags.LessThan) != 0)
+        {
+            args.Add("LT");
+        }
+
+        if ((flags & ZAddFlags.Changed) != 0)
+        {
+            args.Add("CH");
+        }
+
+        if ((flags & ZAddFlags.Increment) != 0)
+        {
+            args.Add("INCR");
+        }
+    }
+
     // ---- Bitmap / HyperLogLog / Geo -------------------------------------------------------
 
     public bool SetBit(string key, long offset, bool value, CancellationToken cancellationToken = default) =>
@@ -1067,7 +1342,7 @@ public sealed partial class QuickRedisClient
             args.Add(stream.Value);
         }
 
-        RedisResult result = ExecuteResultSync([.. args], streamArray[0].Key, cancellationToken: cancellationToken);
+        RedisResult result = ExecuteResultSync([.. args], streamArray[0].Key, cancellationToken: cancellationToken, blocking: blockMs.HasValue);
         return result.IsArray ? result.AsArray() : [];
     }
 

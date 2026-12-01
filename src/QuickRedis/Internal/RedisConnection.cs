@@ -645,10 +645,19 @@ internal sealed class RedisConnection : IAsyncDisposable
 
     // ---- 独占路径 --------------------------------------------------------------------
 
-    public RedisResult SendResultSync(byte[] command, CancellationToken cancellationToken = default)
+    public RedisResult SendResultSync(byte[] command, CancellationToken cancellationToken = default, bool blocking = false)
     {
         Touch();
         _gate.Wait(cancellationToken);
+        // 阻塞命令（BLPOP/BZPOPMIN/XREAD BLOCK 等）由服务器决定何时回复，
+        // socket 级 ReceiveTimeout 会把合法的长阻塞误判为超时；独占连接期间临时放开，读完恢复。
+        bool restoreTimeout = blocking && _client is not null && _client.ReceiveTimeout > 0;
+        int savedTimeout = restoreTimeout ? _client!.ReceiveTimeout : 0;
+        if (restoreTimeout)
+        {
+            _client!.ReceiveTimeout = Timeout.Infinite;
+        }
+
         try
         {
             WriteSync(command, cancellationToken);
@@ -657,6 +666,11 @@ internal sealed class RedisConnection : IAsyncDisposable
         }
         finally
         {
+            if (restoreTimeout)
+            {
+                _client!.ReceiveTimeout = savedTimeout;
+            }
+
             _gate.Release();
         }
     }

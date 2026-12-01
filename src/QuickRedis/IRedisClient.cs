@@ -285,6 +285,46 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
 
     ValueTask<(long Cursor, RedisValue[] Items)> ZScanAsync(string key, long cursor = 0, string? match = null, long? count = null, CancellationToken cancellationToken = default);
 
+    /// <summary>带修饰符的 ZADD（NX/XX/GT/LT/CH）；GT/LT 需 Redis 6.2+，INCR 请用 ZAddIncrAsync。</summary>
+    ValueTask<long> ZAddAsync(string key, IEnumerable<KeyValuePair<double, string>> members, ZAddFlags flags, CancellationToken cancellationToken = default);
+
+    /// <summary>ZADD INCR：累加单个成员分数，返回新分数；NX/XX 条件不满足时返回 nil。</summary>
+    ValueTask<RedisValue> ZAddIncrAsync(string key, double increment, string member, ZAddFlags flags = ZAddFlags.None, CancellationToken cancellationToken = default);
+
+    /// <summary>ZDIFF（Redis 6.2+）：第一个集合减去其余集合；集群下多键需同槽。</summary>
+    ValueTask<RedisValue[]> ZDiffAsync(IReadOnlyList<string> keys, bool withScores = false, CancellationToken cancellationToken = default);
+
+    /// <summary>ZUNION（Redis 6.2+）：并集，可带权重与聚合方式（SUM/MIN/MAX）。</summary>
+    ValueTask<RedisValue[]> ZUnionAsync(IReadOnlyList<string> keys, IReadOnlyList<double>? weights = null, string? aggregate = null, bool withScores = false, CancellationToken cancellationToken = default);
+
+    /// <summary>ZINTER（Redis 6.2+）：交集，可带权重与聚合方式。</summary>
+    ValueTask<RedisValue[]> ZInterAsync(IReadOnlyList<string> keys, IReadOnlyList<double>? weights = null, string? aggregate = null, bool withScores = false, CancellationToken cancellationToken = default);
+
+    /// <summary>ZDIFFSTORE（Redis 6.2+）：差集写入 destination，返回成员数。</summary>
+    ValueTask<long> ZDiffStoreAsync(string destination, IReadOnlyList<string> keys, CancellationToken cancellationToken = default);
+
+    /// <summary>ZRANGESTORE（Redis 6.2+）：LIMIT 只在 byScore=true 时有效且需 offset/count 成对给出。</summary>
+    ValueTask<long> ZRangeStoreAsync(string destination, string source, string start, string stop, bool byScore = false, bool rev = false, long? offset = null, long? count = null, CancellationToken cancellationToken = default);
+
+    /// <summary>ZRANGEBYLEX：字典序区间（要求集合内成员分数相同）。</summary>
+    ValueTask<RedisValue[]> ZRangeByLexAsync(string key, string min, string max, long? offset = null, long? count = null, CancellationToken cancellationToken = default);
+
+    /// <summary>ZREVRANGEBYLEX：字典序反向（max 在前）。</summary>
+    ValueTask<RedisValue[]> ZRevRangeByLexAsync(string key, string max, string min, long? offset = null, long? count = null, CancellationToken cancellationToken = default);
+
+    ValueTask<long> ZLexCountAsync(string key, string min, string max, CancellationToken cancellationToken = default);
+
+    ValueTask<long> ZRemRangeByLexAsync(string key, string min, string max, CancellationToken cancellationToken = default);
+
+    /// <summary>BZPOPMIN：阻塞弹出最小成员，超时返回 null。</summary>
+    ValueTask<(string Key, string Member, double Score)?> BZPopMinAsync(IEnumerable<string> keys, double timeoutSeconds, CancellationToken cancellationToken = default);
+
+    /// <summary>BZPOPMAX：阻塞弹出最大成员，超时返回 null。</summary>
+    ValueTask<(string Key, string Member, double Score)?> BZPopMaxAsync(IEnumerable<string> keys, double timeoutSeconds, CancellationToken cancellationToken = default);
+
+    /// <summary>BZMPOP（Redis 7.0+）：从第一个非空集合阻塞弹出 count 个成员；min=true 取最小端。</summary>
+    ValueTask<(string Key, (string Member, double Score)[] Items)?> BZMPOPAsync(double timeoutSeconds, IEnumerable<string> keys, bool min, int count = 1, CancellationToken cancellationToken = default);
+
     // ---- Bitmap / HyperLogLog / Geo -------------------------------------------------------
 
     ValueTask<bool> SetBitAsync(string key, long offset, bool value, CancellationToken cancellationToken = default);
