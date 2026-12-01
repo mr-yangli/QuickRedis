@@ -1,5 +1,17 @@
 # 变更记录
 
+## 10.4.0
+
+- **`QuickRedisClient` 实现 `IDisposable`**（与既有 `DisposeAsync` 幂等互斥，先调哪个就按哪条路径释放）。动机在容器侧：只调同步 `ServiceProvider.Dispose()` 的框架（Furion 的 `App.DisposeUnmanagedObjects`）遇到仅实现 `IAsyncDisposable` 的单例直接抛 `'QuickRedis.QuickRedisClient' type only implements IAsyncDisposable. Use DisposeAsync to dispose the container.`，并且连接池不会关闭。`IRedisClient` 的**释放契约**不变（接口本身不新增 `IDisposable`），只实现 `IAsyncDisposable` 的自定义替身照常工作，同步释放是实现类的可选项；接口因序列化另有变更，见下条。
+- 内部释放链补同步通道：`ITopologyRouter` 与四种路由器、`RedisConnectionPool` 新增 `DisposeSync()`，复用既有 `RedisConnection.DisposeSync()`——socket 关闭是同步的，读写循环随流断开自行退出并 FailAll，不阻塞等待。
+- 新增 `DisposalTests` 六例（双契约、同步/异步释放均关闭共享与独占连接、两个方向重复释放幂等、释放后命令报 `ObjectDisposedException`）。DI 实测口径：工厂 / keyed / 按具体类型注册在同步 `Dispose()` 下不再抛异常且连接池真被关闭；`AddSingleton<IRedisClient>(实例)` 仍不由容器负责释放，要继续用工厂注册。
+- **泛型序列化便利方法铺满高频命令**：`RedisSerializationExtensions` 在原有 `Get/Set/HGet/HSet`（异步 `*Async`、同步同名）之外补 `SetNx` / `SetEx` / `GetSet` / `GetDel` / `MGet` / `MSet` / `MSetNx` / `GetOrSet` 与 Hash 侧 `HSetNx` / `HMGet` / `HGetAll` / `HMSet`，同步异步成对共 24 个，全部复用 `RedisOptions.Serialize` / `Deserialize` 委托，键或字段缺失返回 `default(T)`。`GetOrSet` 是缓存旁路，非原子。
+- **接口变更（对自定义替身是破坏性的）**：`IRedisClient` 与 `ISyncRedisClient` 现在都继承 `IRedisSerializationProvider`，泛型扩展因此去掉运行时 `is` 判断与 `InvalidOperationException` 兜底。代价是自己实现这两个接口的测试替身必须补上 `Serialize` / `Deserialize` 两个属性（可直接用默认序列化器）；`QuickRedisClient` 的使用方无感。
+
+## 10.3.1
+
+- 删除连接池空闲清扫误留的 `Console.Error.WriteLine` 调试输出；清扫与连接复用逻辑不变。
+
 ## 10.3.0
 
 - **可配置序列化（扩展点，不内置序列化库）**：`RedisOptions` 新增 `Serialize` / `Deserialize` 字节级委托（FreeRedis 风格，带 `Type`），`QuickRedisClient` 实现 `IRedisSerializationProvider` 并暴露同名只读属性。默认序列化器只覆盖无反射基本类型（string / byte[] / 数值 / bool / Guid / 时间），复杂对象未配置时抛带提示的 `NotSupportedException`；核心包仍零反射、零序列化依赖。

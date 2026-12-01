@@ -2,10 +2,13 @@ namespace QuickRedis;
 
 /// <summary>
 /// Redis 客户端抽象：QuickRedisClient 的接口视图，便于依赖注入与测试替身。
-/// 一个拓扑注册一个单例即可（内部连接池线程安全）；释放交由容器 DisposeAsync。
+/// 继承 <see cref="IRedisSerializationProvider"/>：所有实现都必须提供 Serialize / Deserialize，
+/// 泛型序列化扩展方法因此不需要运行时 is 判断（自定义替身实现时须补上这两个属性）。
+/// 一个拓扑注册一个单例即可（内部连接池线程安全）；释放走 <see cref="IAsyncDisposable.DisposeAsync"/>，
+/// QuickRedisClient 同时实现 IDisposable，容器用同步 Dispose 释放也不会漏连接。
 /// 构造入口仍用 QuickRedisClient 的静态工厂（Standalone / Sentinel / Cluster / MasterReplica / Create）。
 /// </summary>
-public interface IRedisClient : IAsyncDisposable
+public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
 {
     RedisTopology Topology { get; }
 

@@ -16,8 +16,8 @@ public delegate byte[] RedisSerializeDelegate(object? value, Type type);
 public delegate object? RedisDeserializeDelegate(ReadOnlyMemory<byte> payload, Type type);
 
 /// <summary>
-/// 客户端序列化配置入口。<see cref="QuickRedisClient"/> 实现此接口；
-/// 自定义 <see cref="IRedisClient"/> 替身实现它之后也能使用泛型序列化扩展方法。
+/// 客户端序列化配置入口。<see cref="IRedisClient"/> 与 <see cref="ISyncRedisClient"/> 均继承此接口，
+/// 因此所有客户端实现都必须提供 Serialize / Deserialize；自定义替身同样可以直接使用泛型序列化扩展方法。
 /// </summary>
 public interface IRedisSerializationProvider
 {
@@ -68,7 +68,9 @@ internal static class DefaultRedisSerializer
 
         if (value is DateTimeOffset dateTimeOffset)
         {
-            return Encoding.UTF8.GetBytes(dateTimeOffset.ToString("O", CultureInfo.InvariantCulture));
+            return Encoding.UTF8.GetBytes(
+                dateTimeOffset.ToString("O", CultureInfo.InvariantCulture)
+            );
         }
 
         if (IsPrimitiveLike(type) && value is IFormattable formattable)
@@ -192,7 +194,11 @@ internal static class DefaultRedisSerializer
 
         if (type == typeof(TimeSpan))
         {
-            return TimeSpan.TryParse(Encoding.UTF8.GetString(span), CultureInfo.InvariantCulture, out TimeSpan value)
+            return TimeSpan.TryParse(
+                Encoding.UTF8.GetString(span),
+                CultureInfo.InvariantCulture,
+                out TimeSpan value
+            )
                 ? value
                 : default;
         }
@@ -216,7 +222,8 @@ internal static class DefaultRedisSerializer
 
 /// <summary>
 /// 泛型序列化便利方法：调用方只接触 T，字节转换由配置好的委托完成。
-/// 异步面挂在 <see cref="IRedisClient"/>，同步面挂在 <see cref="ISyncRedisClient"/>。
+/// 异步面挂在 <see cref="IRedisClient"/>，同步面挂在 <see cref="ISyncRedisClient"/>；
+/// 两者都继承 <see cref="IRedisSerializationProvider"/>，无需运行时类型判断。
 /// </summary>
 public static class RedisSerializationExtensions
 {
@@ -227,14 +234,13 @@ public static class RedisSerializationExtensions
         CancellationToken cancellationToken = default
     )
     {
-        (_, RedisDeserializeDelegate deserialize) = Resolve(client);
         RedisValue value = await client.GetAsync(key, cancellationToken);
         if (value.IsNull)
         {
             return default;
         }
 
-        object? result = deserialize(value.AsMemory, typeof(T));
+        object? result = client.Deserialize(value.AsMemory, typeof(T));
         return result is null ? default : (T)result;
     }
 
@@ -247,8 +253,14 @@ public static class RedisSerializationExtensions
         CancellationToken cancellationToken = default
     )
     {
-        (RedisSerializeDelegate serialize, _) = Resolve(client);
-        return client.SetAsync(key, serialize(value, typeof(T)), expiry, false, false, cancellationToken);
+        return client.SetAsync(
+            key,
+            client.Serialize(value, typeof(T)),
+            expiry,
+            false,
+            false,
+            cancellationToken
+        );
     }
 
     /// <summary>HGET + 反序列化；字段不存在时返回 default(T)。</summary>
@@ -259,14 +271,13 @@ public static class RedisSerializationExtensions
         CancellationToken cancellationToken = default
     )
     {
-        (_, RedisDeserializeDelegate deserialize) = Resolve(client);
         RedisValue value = await client.HGetAsync(key, field, cancellationToken);
         if (value.IsNull)
         {
             return default;
         }
 
-        object? result = deserialize(value.AsMemory, typeof(T));
+        object? result = client.Deserialize(value.AsMemory, typeof(T));
         return result is null ? default : (T)result;
     }
 
@@ -279,21 +290,23 @@ public static class RedisSerializationExtensions
         CancellationToken cancellationToken = default
     )
     {
-        (RedisSerializeDelegate serialize, _) = Resolve(client);
-        return client.HSetAsync(key, field, serialize(value, typeof(T)), cancellationToken);
+        return client.HSetAsync(key, field, client.Serialize(value, typeof(T)), cancellationToken);
     }
 
     /// <summary>同步 GET + 反序列化；键不存在时返回 default(T)。</summary>
-    public static T? Get<T>(this ISyncRedisClient client, string key, CancellationToken cancellationToken = default)
+    public static T? Get<T>(
+        this ISyncRedisClient client,
+        string key,
+        CancellationToken cancellationToken = default
+    )
     {
-        (_, RedisDeserializeDelegate deserialize) = Resolve(client);
         RedisValue value = client.Get(key, cancellationToken);
         if (value.IsNull)
         {
             return default;
         }
 
-        object? result = deserialize(value.AsMemory, typeof(T));
+        object? result = client.Deserialize(value.AsMemory, typeof(T));
         return result is null ? default : (T)result;
     }
 
@@ -306,8 +319,14 @@ public static class RedisSerializationExtensions
         CancellationToken cancellationToken = default
     )
     {
-        (RedisSerializeDelegate serialize, _) = Resolve(client);
-        return client.Set(key, serialize(value, typeof(T)), expiry, false, false, cancellationToken);
+        return client.Set(
+            key,
+            client.Serialize(value, typeof(T)),
+            expiry,
+            false,
+            false,
+            cancellationToken
+        );
     }
 
     /// <summary>同步 HGET + 反序列化；字段不存在时返回 default(T)。</summary>
@@ -318,14 +337,13 @@ public static class RedisSerializationExtensions
         CancellationToken cancellationToken = default
     )
     {
-        (_, RedisDeserializeDelegate deserialize) = Resolve(client);
         RedisValue value = client.HGet(key, field, cancellationToken);
         if (value.IsNull)
         {
             return default;
         }
 
-        object? result = deserialize(value.AsMemory, typeof(T));
+        object? result = client.Deserialize(value.AsMemory, typeof(T));
         return result is null ? default : (T)result;
     }
 
@@ -338,23 +356,368 @@ public static class RedisSerializationExtensions
         CancellationToken cancellationToken = default
     )
     {
-        (RedisSerializeDelegate serialize, _) = Resolve(client);
-        return client.HSet(key, field, serialize(value, typeof(T)), cancellationToken);
+        return client.HSet(key, field, client.Serialize(value, typeof(T)), cancellationToken);
     }
 
-    private static (RedisSerializeDelegate Serialize, RedisDeserializeDelegate Deserialize) Resolve(object client)
-    {
-        if (
-            client is IRedisSerializationProvider provider
-            && provider.Serialize is not null
-            && provider.Deserialize is not null
-        )
-        {
-            return (provider.Serialize, provider.Deserialize);
-        }
+    // ---- 更多泛型便利方法：同步与异步成对，覆盖 string / hash 的高频命令 ------------------
 
-        throw new InvalidOperationException(
-            "当前客户端不支持序列化配置：请使用 QuickRedisClient，或让客户端实现 IRedisSerializationProvider 并提供 Serialize / Deserialize。"
+    /// <summary>GETSET + 反序列化：返回写入前的值；键原本不存在时返回 default(T)。</summary>
+    public static async ValueTask<T?> GetSetAsync<T>(
+        this IRedisClient client,
+        string key,
+        T value,
+        CancellationToken cancellationToken = default
+    )
+    {
+        RedisValue old = await client
+            .GetSetAsync(key, Encode(client.Serialize, value), cancellationToken)
+            .ConfigureAwait(false);
+        return Decode<T>(client.Deserialize, old);
+    }
+
+    /// <summary>GETDEL + 反序列化：返回被删除键的原值；键不存在时返回 default(T)。</summary>
+    public static async ValueTask<T?> GetDelAsync<T>(
+        this IRedisClient client,
+        string key,
+        CancellationToken cancellationToken = default
+    )
+    {
+        RedisValue old = await client.GetDelAsync(key, cancellationToken).ConfigureAwait(false);
+        return Decode<T>(client.Deserialize, old);
+    }
+
+    /// <summary>批量 MGET + 反序列化：返回与输入键顺序一致的数组，缺失键对应 default(T)。</summary>
+    public static async ValueTask<T?[]> MGetAsync<T>(
+        this IRedisClient client,
+        IEnumerable<string> keys,
+        CancellationToken cancellationToken = default
+    )
+    {
+        RedisValue[] values = await client.MGetAsync(keys, cancellationToken).ConfigureAwait(false);
+        var result = new T?[values.Length];
+        for (int i = 0; i < values.Length; i++)
+            result[i] = Decode<T>(client.Deserialize, values[i]);
+        return result;
+    }
+
+    /// <summary>批量序列化 + MSET。</summary>
+    public static ValueTask MSetAsync<T>(
+        this IRedisClient client,
+        IEnumerable<KeyValuePair<string, T>> items,
+        CancellationToken cancellationToken = default
+    )
+    {
+        return client.MSetAsync(EncodeItems(client.Serialize, items), cancellationToken);
+    }
+
+    /// <summary>批量序列化 + MSETNX：任一键已存在则整批不写。</summary>
+    public static ValueTask<bool> MSetNxAsync<T>(
+        this IRedisClient client,
+        IEnumerable<KeyValuePair<string, T>> items,
+        CancellationToken cancellationToken = default
+    )
+    {
+        return client.MSetNxAsync(EncodeItems(client.Serialize, items), cancellationToken);
+    }
+
+    /// <summary>序列化 + SET NX EX（仅在键不存在时写入并带过期秒数）。</summary>
+    public static ValueTask<bool> SetNxAsync<T>(
+        this IRedisClient client,
+        string key,
+        T value,
+        int expireSeconds,
+        CancellationToken cancellationToken = default
+    )
+    {
+        return client.SetNxAsync(
+            key,
+            Encode(client.Serialize, value),
+            expireSeconds,
+            cancellationToken
         );
+    }
+
+    /// <summary>序列化 + SETEX（带过期时间写入）。</summary>
+    public static ValueTask<bool> SetExAsync<T>(
+        this IRedisClient client,
+        string key,
+        T value,
+        TimeSpan expiry,
+        CancellationToken cancellationToken = default
+    )
+    {
+        return client.SetExAsync(key, Encode(client.Serialize, value), expiry, cancellationToken);
+    }
+
+    /// <summary>缓存旁路：命中直接反序列化返回，未命中调用 factory 生成、写入后返回。
+    /// 非原子（无 NX 语义），并发下可能有多个调用方同时生成；需要严格单次生成请用分布式锁。</summary>
+    public static async ValueTask<T?> GetOrSetAsync<T>(
+        this IRedisClient client,
+        string key,
+        Func<T> factory,
+        TimeSpan? expiry = null,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(factory);
+        RedisValue existing = await client.GetAsync(key, cancellationToken).ConfigureAwait(false);
+        if (!existing.IsNull)
+            return Decode<T>(client.Deserialize, existing);
+
+        T created = factory();
+        await client
+            .SetAsync(
+                key,
+                Encode(client.Serialize, created),
+                expiry,
+                false,
+                false,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+        return created;
+    }
+
+    /// <summary>序列化 + HSETNX：字段已存在时不覆盖。</summary>
+    public static ValueTask<bool> HSetNxAsync<T>(
+        this IRedisClient client,
+        string key,
+        string field,
+        T value,
+        CancellationToken cancellationToken = default
+    )
+    {
+        return client.HSetNxAsync(key, field, Encode(client.Serialize, value), cancellationToken);
+    }
+
+    /// <summary>HMGET + 反序列化：键为字段名，值为反序列化结果（缺失字段为 default(T)）。</summary>
+    public static async ValueTask<Dictionary<string, T?>> HMGetAsync<T>(
+        this IRedisClient client,
+        string key,
+        IEnumerable<string> fields,
+        CancellationToken cancellationToken = default
+    )
+    {
+        string[] fieldArray = fields.ToArray();
+        RedisValue[] values = await client
+            .HMGetAsync(key, fieldArray, cancellationToken)
+            .ConfigureAwait(false);
+        var result = new Dictionary<string, T?>(fieldArray.Length, StringComparer.Ordinal);
+        for (int i = 0; i < fieldArray.Length; i++)
+            result[fieldArray[i]] = Decode<T>(client.Deserialize, values[i]);
+        return result;
+    }
+
+    /// <summary>HGETALL + 反序列化：字典键为字段名，值为反序列化结果。</summary>
+    public static async ValueTask<Dictionary<string, T?>> HGetAllAsync<T>(
+        this IRedisClient client,
+        string key,
+        CancellationToken cancellationToken = default
+    )
+    {
+        Dictionary<string, RedisValue> all = await client
+            .HGetAllAsync(key, cancellationToken)
+            .ConfigureAwait(false);
+        var result = new Dictionary<string, T?>(all.Count, StringComparer.Ordinal);
+        foreach (KeyValuePair<string, RedisValue> kv in all)
+            result[kv.Key] = Decode<T>(client.Deserialize, kv.Value);
+        return result;
+    }
+
+    /// <summary>序列化 + HMSET（整批写入字段）。</summary>
+    public static ValueTask HMSetAsync<T>(
+        this IRedisClient client,
+        string key,
+        IReadOnlyDictionary<string, T> fields,
+        CancellationToken cancellationToken = default
+    )
+    {
+        var encoded = new Dictionary<string, RedisValueInput>(fields.Count, StringComparer.Ordinal);
+        foreach (KeyValuePair<string, T> kv in fields)
+            encoded[kv.Key] = Encode(client.Serialize, kv.Value);
+        return client.HMSetAsync(key, encoded, cancellationToken);
+    }
+
+    // ---- 同步面（ISyncRedisClient）：与上表一一对应，走真同步 I/O --------------------------
+
+    /// <summary>同步 GETSET + 反序列化：返回写入前的值；键原本不存在时返回 default(T)。</summary>
+    public static T? GetSet<T>(
+        this ISyncRedisClient client,
+        string key,
+        T value,
+        CancellationToken cancellationToken = default
+    )
+    {
+        return Decode<T>(
+            client.Deserialize,
+            client.GetSet(key, Encode(client.Serialize, value), cancellationToken)
+        );
+    }
+
+    /// <summary>同步 GETDEL + 反序列化：返回被删除键的原值；键不存在时返回 default(T)。</summary>
+    public static T? GetDel<T>(
+        this ISyncRedisClient client,
+        string key,
+        CancellationToken cancellationToken = default
+    )
+    {
+        return Decode<T>(client.Deserialize, client.GetDel(key, cancellationToken));
+    }
+
+    /// <summary>同步 MGET + 反序列化：返回与输入键顺序一致的数组，缺失键对应 default(T)。</summary>
+    public static T?[] MGet<T>(
+        this ISyncRedisClient client,
+        IEnumerable<string> keys,
+        CancellationToken cancellationToken = default
+    )
+    {
+        RedisValue[] values = client.MGet(keys, cancellationToken);
+        var result = new T?[values.Length];
+        for (int i = 0; i < values.Length; i++)
+            result[i] = Decode<T>(client.Deserialize, values[i]);
+        return result;
+    }
+
+    /// <summary>同步批量序列化 + MSET。</summary>
+    public static void MSet<T>(
+        this ISyncRedisClient client,
+        IEnumerable<KeyValuePair<string, T>> items,
+        CancellationToken cancellationToken = default
+    )
+    {
+        client.MSet(EncodeItems(client.Serialize, items), cancellationToken);
+    }
+
+    /// <summary>同步批量序列化 + MSETNX：任一键已存在则整批不写。</summary>
+    public static bool MSetNx<T>(
+        this ISyncRedisClient client,
+        IEnumerable<KeyValuePair<string, T>> items,
+        CancellationToken cancellationToken = default
+    )
+    {
+        return client.MSetNx(EncodeItems(client.Serialize, items), cancellationToken);
+    }
+
+    /// <summary>同步序列化 + SET NX EX。</summary>
+    public static bool SetNx<T>(
+        this ISyncRedisClient client,
+        string key,
+        T value,
+        int expireSeconds,
+        CancellationToken cancellationToken = default
+    )
+    {
+        return client.SetNx(key, Encode(client.Serialize, value), expireSeconds, cancellationToken);
+    }
+
+    /// <summary>同步序列化 + SETEX。</summary>
+    public static bool SetEx<T>(
+        this ISyncRedisClient client,
+        string key,
+        T value,
+        TimeSpan expiry,
+        CancellationToken cancellationToken = default
+    )
+    {
+        return client.SetEx(key, Encode(client.Serialize, value), expiry, cancellationToken);
+    }
+
+    /// <summary>同步缓存旁路：命中直接返回，未命中调用 factory 生成、写入后返回（非原子）。</summary>
+    public static T? GetOrSet<T>(
+        this ISyncRedisClient client,
+        string key,
+        Func<T> factory,
+        TimeSpan? expiry = null,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(factory);
+        RedisValue existing = client.Get(key, cancellationToken);
+        if (!existing.IsNull)
+            return Decode<T>(client.Deserialize, existing);
+
+        T created = factory();
+        client.Set(key, Encode(client.Serialize, created), expiry, false, false, cancellationToken);
+        return created;
+    }
+
+    /// <summary>同步序列化 + HSETNX：字段已存在时不覆盖。</summary>
+    public static bool HSetNx<T>(
+        this ISyncRedisClient client,
+        string key,
+        string field,
+        T value,
+        CancellationToken cancellationToken = default
+    )
+    {
+        return client.HSetNx(key, field, Encode(client.Serialize, value), cancellationToken);
+    }
+
+    /// <summary>同步 HMGET + 反序列化。</summary>
+    public static Dictionary<string, T?> HMGet<T>(
+        this ISyncRedisClient client,
+        string key,
+        IEnumerable<string> fields,
+        CancellationToken cancellationToken = default
+    )
+    {
+        string[] fieldArray = fields.ToArray();
+        RedisValue[] values = client.HMGet(key, fieldArray, cancellationToken);
+        var result = new Dictionary<string, T?>(fieldArray.Length, StringComparer.Ordinal);
+        for (int i = 0; i < fieldArray.Length; i++)
+            result[fieldArray[i]] = Decode<T>(client.Deserialize, values[i]);
+        return result;
+    }
+
+    /// <summary>同步 HGETALL + 反序列化。</summary>
+    public static Dictionary<string, T?> HGetAll<T>(
+        this ISyncRedisClient client,
+        string key,
+        CancellationToken cancellationToken = default
+    )
+    {
+        Dictionary<string, RedisValue> all = client.HGetAll(key, cancellationToken);
+        var result = new Dictionary<string, T?>(all.Count, StringComparer.Ordinal);
+        foreach (KeyValuePair<string, RedisValue> kv in all)
+            result[kv.Key] = Decode<T>(client.Deserialize, kv.Value);
+        return result;
+    }
+
+    /// <summary>同步序列化 + HMSET。</summary>
+    public static void HMSet<T>(
+        this ISyncRedisClient client,
+        string key,
+        IReadOnlyDictionary<string, T> fields,
+        CancellationToken cancellationToken = default
+    )
+    {
+        var encoded = new Dictionary<string, RedisValueInput>(fields.Count, StringComparer.Ordinal);
+        foreach (KeyValuePair<string, T> kv in fields)
+            encoded[kv.Key] = Encode(client.Serialize, kv.Value);
+        client.HMSet(key, encoded, cancellationToken);
+    }
+
+    private static byte[] Encode<T>(RedisSerializeDelegate serialize, T value) =>
+        serialize(value, typeof(T));
+
+    private static T? Decode<T>(RedisDeserializeDelegate deserialize, RedisValue value)
+    {
+        if (value.IsNull)
+            return default;
+        object? result = deserialize(value.AsMemory, typeof(T));
+        return result is null ? default : (T)result;
+    }
+
+    private static List<KeyValuePair<string, RedisValueInput>> EncodeItems<T>(
+        RedisSerializeDelegate serialize,
+        IEnumerable<KeyValuePair<string, T>> items
+    )
+    {
+        var encoded = new List<KeyValuePair<string, RedisValueInput>>();
+        foreach (KeyValuePair<string, T> kv in items)
+            encoded.Add(
+                new KeyValuePair<string, RedisValueInput>(kv.Key, Encode(serialize, kv.Value))
+            );
+        return encoded;
     }
 }

@@ -23,6 +23,12 @@ internal interface ITopologyRouter : IAsyncDisposable
     ValueTask HandleRedirectAsync(RedisRedirectException exception, CancellationToken cancellationToken = default);
 
     ValueTask RefreshAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// 同步释放全部连接池（不等待读写循环收尾，socket 关闭是同步的）。
+    /// 供只识别 IDisposable 的释放路径使用，例如显式调用 ServiceProvider.Dispose() 的框架（Furion）。
+    /// </summary>
+    void DisposeSync();
 }
 
 internal sealed class StandaloneRouter(RedisConnectionPool pool) : ITopologyRouter
@@ -48,6 +54,8 @@ internal sealed class StandaloneRouter(RedisConnectionPool pool) : ITopologyRout
     public ValueTask RefreshAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
 
     public ValueTask DisposeAsync() => pool.DisposeAsync();
+
+    public void DisposeSync() => pool.DisposeSync();
 }
 
 /// <summary>
@@ -92,6 +100,15 @@ internal sealed class MasterReplicaRouter(RedisConnectionPool primary, IReadOnly
         foreach (RedisConnectionPool replica in replicas)
         {
             await replica.DisposeAsync();
+        }
+    }
+
+    public void DisposeSync()
+    {
+        primary.DisposeSync();
+        foreach (RedisConnectionPool replica in replicas)
+        {
+            replica.DisposeSync();
         }
     }
 }
@@ -280,6 +297,29 @@ internal sealed class SentinelRouter : ITopologyRouter
         foreach (RedisConnectionPool replica in replicas)
         {
             await replica.DisposeAsync();
+        }
+    }
+
+    public void DisposeSync()
+    {
+        RedisConnectionPool? primary;
+        IReadOnlyList<RedisConnectionPool> replicas;
+        lock (_stateLock)
+        {
+            primary = _primary;
+            replicas = _replicas;
+            _primary = null;
+            _replicas = [];
+        }
+
+        if (primary is not null)
+        {
+            primary.DisposeSync();
+        }
+
+        foreach (RedisConnectionPool replica in replicas)
+        {
+            replica.DisposeSync();
         }
     }
 
@@ -476,6 +516,22 @@ internal sealed class ClusterRouter : ITopologyRouter
         foreach (RedisConnectionPool pool in pools)
         {
             await pool.DisposeAsync();
+        }
+    }
+
+    public void DisposeSync()
+    {
+        RedisConnectionPool[] pools;
+        lock (_stateLock)
+        {
+            pools = [.. _pools.Values];
+            _pools.Clear();
+            _slotMap = [];
+        }
+
+        foreach (RedisConnectionPool pool in pools)
+        {
+            pool.DisposeSync();
         }
     }
 }

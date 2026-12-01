@@ -84,7 +84,20 @@ await redis.HSetAsync("users", "1", new User(2, "bob"));    // 同样支持 HSET
 User? bob = await redis.HGetAsync<User>("users", "1");
 ```
 
-同步面同样可用：`redis.Sync.Set("k", obj)` / `redis.Sync.Get<T>("k")` / `redis.Sync.HSet(...)` / `redis.Sync.HGet<T>(...)`。键或字段不存在时返回 `default(T)`。未配置自定义委托而传入复杂对象时抛 `NotSupportedException`，提示设置 `Serialize` / `Deserialize`。序列化实现（如 `System.Text.Json`）由调用方自行选择，AOT/trim 的代价也由调用方承担；核心包不引入任何序列化库。
+**泛型序列化扩展（同步/异步成对）**：异步面挂在 `IRedisClient`，同步面挂在 `ISyncRedisClient`（即 `redis.Sync`），所有方法都走同一个序列化委托，键不存在返回 `default(T)`。
+
+| 类别 | 异步 | 同步 |
+|---|---|---|
+| 读写 | `GetAsync<T>` / `SetAsync<T>` | `Get<T>` / `Set<T>` |
+| 条件写/过期 | `SetNxAsync<T>` / `SetExAsync<T>` | `SetNx<T>` / `SetEx<T>` |
+| 取旧值 | `GetSetAsync<T>` / `GetDelAsync<T>`（Redis 6.2+） | `GetSet<T>` / `GetDel<T>` |
+| 批量 | `MGetAsync<T>` / `MSetAsync<T>` / `MSetNxAsync<T>` | `MGet<T>` / `MSet<T>` / `MSetNx<T>` |
+| 缓存旁路 | `GetOrSetAsync<T>(key, factory, expiry)` | `GetOrSet<T>(key, factory, expiry)` |
+| Hash | `HGetAsync<T>` / `HSetAsync<T>` / `HSetNxAsync<T>` / `HMGetAsync<T>` / `HGetAllAsync<T>` / `HMSetAsync<T>` | `HGet<T>` / `HSet<T>` / `HSetNx<T>` / `HMGet<T>` / `HGetAll<T>` / `HMSet<T>` |
+
+`GetOrSet` 是缓存旁路（命中即返回，未命中调用工厂并写回），**非原子**，并发下可能有多个调用方同时生成；要严格单次生成请配合分布式锁。
+
+`IRedisClient` 与 `ISyncRedisClient` 现在都继承 `IRedisSerializationProvider`，因此扩展方法不再做运行时 `is` 判断；自定义客户端替身实现这两个接口时必须提供 `Serialize` / `Deserialize` 两个属性（可用默认序列化器）。键或字段不存在返回 `default(T)`；未配置自定义委托而传入复杂对象时抛 `NotSupportedException`，提示设置 `Serialize` / `Deserialize`。序列化实现（如 `System.Text.Json`）由调用方自行选择，AOT/trim 的代价也由调用方承担；核心包不引入任何序列化库。
 
 ## 事务
 
@@ -253,6 +266,7 @@ builder.Services.AddSingleton<IRedisClient>(sp =>
 要点：
 
 - 用**工厂委托**注册；`AddSingleton<IRedisClient>(实例)` 容器不会负责释放，连接池不会在应用停止时关闭。容器在关闭时会对 `IAsyncDisposable` 调用 `DisposeAsync`（.NET 8+）。
+- `QuickRedisClient` 同时实现 `IDisposable` 与 `IAsyncDisposable`（两者幂等互斥）：ASP.NET Core 默认走异步释放，调 `DisposeAsync`；只调同步 `ServiceProvider.Dispose()` 的框架（如 Furion 的 `App.DisposeUnmanagedObjects`）调 `Dispose`，同步关闭全部连接池，不会再抛 `'QuickRedis.QuickRedisClient' type only implements IAsyncDisposable`。自定义 `IRedisClient` 替身只实现 `IAsyncDisposable` 也可以——接口没变，同步释放能力是实现类的可选项。
 - 多实例用 keyed services：`AddKeyedSingleton<IRedisClient>("session", (sp, _) => QuickRedisClient.Standalone(csSession))`，消费端 `[FromKeyedServices("session")]`。
 - 其它拓扑换成对应工厂：`Cluster(...)` / `Sentinel(...)` / `MasterReplica(...)` / `Create(RedisOptions)`。
 - 单元测试替身直接实现 `IRedisClient`，或集成测试连真实实例（参考 `tests/QuickRedis.Tests`）。

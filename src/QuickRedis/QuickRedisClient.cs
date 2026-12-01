@@ -7,7 +7,7 @@ namespace QuickRedis;
 /// <summary>
 /// QuickRedis 客户端：支持单机、哨兵、集群、主从四种拓扑，完整命令集，AOT 友好。
 /// </summary>
-public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, IRedisSerializationProvider
+public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, IRedisSerializationProvider, IDisposable
 {
     private readonly ITopologyRouter _router;
     private readonly bool _ownsRouter;
@@ -516,6 +516,22 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         }
 
         await _router.DisposeAsync();
+    }
+
+    /// <summary>
+    /// 同步释放：关闭本客户端持有的拓扑上全部连接池。与 <see cref="DisposeAsync"/> 幂等互斥，
+    /// 先调哪个就按哪条路径释放，另一个再调不重复释放。
+    /// 给只认 <see cref="IDisposable"/> 的释放路径用（部分框架显式调用 ServiceProvider.Dispose()，
+    /// 对仅实现 IAsyncDisposable 的单例会直接抛 InvalidOperationException）。
+    /// </summary>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0 || !_ownsRouter)
+        {
+            return;
+        }
+
+        _router.DisposeSync();
     }
 }
 

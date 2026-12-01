@@ -1515,7 +1515,6 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
             {
                 long age = now - idle.LastUsedTicks;
                 bool connected = idle.IsConnected;
-                Console.Error.WriteLine($"[sweep] excl keep={connected && age < idleMs} age={age} conn={connected}");
                 if (connected && age < idleMs)
                 {
                     _idleExclusive.Add(idle);
@@ -1570,6 +1569,37 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
         while (_idleExclusive.TryTake(out RedisConnection? connection))
         {
             await connection.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// 同步释放：与 DisposeAsync 等价，但不等待读写循环收尾（socket 关闭本身是同步的，
+    /// 循环会因流断开而自行退出并 FailAll）。供容器只调 Dispose() 的释放路径使用。
+    /// </summary>
+    public void DisposeSync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _sweepTimer?.Dispose();
+
+        RedisConnection[] shared;
+        lock (_sharedLock)
+        {
+            shared = [.. _shared];
+            _shared.Clear();
+        }
+
+        foreach (RedisConnection connection in shared)
+        {
+            connection.DisposeSync();
+        }
+
+        while (_idleExclusive.TryTake(out RedisConnection? connection))
+        {
+            connection.DisposeSync();
         }
     }
 }

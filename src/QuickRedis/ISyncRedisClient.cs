@@ -3,12 +3,13 @@ namespace QuickRedis;
 /// <summary>
 /// 同步命令面：与 <see cref="IRedisClient"/> 的异步命令一一对应，但全部走独占连接真同步 I/O
 /// （直接 socket 读写，零 Task/状态机/线程池跳转，非 sync-over-async）。
+/// 与异步面一样继承 <see cref="IRedisSerializationProvider"/>，同步泛型扩展无需运行时类型判断。
 /// 通过 <see cref="IRedisClient.Sync"/> 获取，与异步视图共用同一连接池与拓扑。
 /// 适用于控制台工具、批处理、启动路径与遗留同步上下文；高并发 Web 场景请用异步接口
 /// （多路复用合并写的吞吐是同步模型的结构性优势）。
 /// 订阅（需要常驻接收循环）不在此面；发布（PUBLISH）支持。
 /// </summary>
-public interface ISyncRedisClient
+public interface ISyncRedisClient : IRedisSerializationProvider
 {
     RedisTopology Topology { get; }
 
