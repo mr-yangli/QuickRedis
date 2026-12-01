@@ -1,0 +1,144 @@
+using System.Security.Cryptography;
+using System.Text;
+using QuickRedis;
+
+namespace QuickRedis.Tests;
+
+/// <summary>
+/// 原始命令直通（异步逃生口）与脚本/函数族。
+/// FUNCTION 需 Redis 7.0+，按服务器版本动态跳过；NOSCRIPT 用"从未加载过的 sha"触发，
+/// 不做 SCRIPT FLUSH，免得影响并行用例。
+/// </summary>
+public class ScriptingTests
+{
+    private static readonly string Prefix = $"qr:script:{Environment.ProcessId}:{Guid.NewGuid():N}:";
+
+    private static string K(string name) => Prefix + name;
+
+    private static string Sha1Of(string script) =>
+        Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(script))).ToLowerInvariant();
+
+    [Fact]
+    public async Task raw_execute_async_preserves_structure_and_matches_sync()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string key = K("raw");
+        try
+        {
+            // 标量
+            RedisResult ping = await client.ExecuteAsync(string.Empty, false, "PING");
+            Assert.Equal("PONG", ping.AsValue().ToString());
+            Assert.Equal("PONG", client.Sync.Execute(string.Empty, false, "PING").AsValue().ToString());
+
+            // 表：保留嵌套结构
+            Assert.True(await client.SetAsync(key, "abc"));
+            await client.ExecuteAsync(K("rawlist"), true, "RPUSH", K("rawlist"), "a", "b");
+            RedisResult list = await client.ExecuteAsync(K("rawlist"), false, "LRANGE", K("rawlist"), "0", "-1");
+            Assert.True(list.IsArray);
+            Assert.Equal(new[] { "a", "b" }, list.AsArray().Select(x => x.AsValue().ToString()).ToArray());
+
+            // 服务端错误：异步与同步都抛 RedisServerException（错误节点只在编解码层可见）。
+            RedisServerException wrongType = await Assert.ThrowsAsync<RedisServerException>(
+                async () => await client.ExecuteAsync(key, true, "INCR", key));
+            Assert.Contains("not an integer", wrongType.RedisMessage, StringComparison.OrdinalIgnoreCase);
+            Assert.Throws<RedisServerException>(() => client.Sync.Execute(key, true, "INCR", key));
+
+            // 二进制直通：byte[] 值不经字符串中转
+            byte[] payload = [0, 1, 2, 250, 255];
+            await client.ExecuteInputsAsync(K("rawbin"), true, "SET", K("rawbin"), payload);
+            RedisValue back = await client.GetAsync(K("rawbin"));
+            Assert.Equal(payload, back.ToArray());
+
+            // 带 ct 的重载
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            RedisResult withCt = await client.ExecuteAsync(string.Empty, false, cts.Token, "PING");
+            Assert.Equal("PONG", withCt.AsValue().ToString());
+        }
+        finally
+        {
+            await client.DelAsync(key);
+            await client.DelAsync(K("rawlist"));
+            await client.DelAsync(K("rawbin"));
+        }
+    }
+
+    [Fact]
+    public async Task evalsha_reloads_script_on_noscript()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+
+        // 每次运行用唯一脚本（注释里带 GUID），保证 sha 从未在该服务器加载过——
+        // 否则上一轮跑完脚本已进缓存，NOSCRIPT 分支就测不到了。
+        string script = $"return 'reloaded' -- {Guid.NewGuid():N}";
+        string sha = Sha1Of(script);
+
+        // 从未加载过该 sha：只给 sha1 的重载必须把 NOSCRIPT 原样抛出（无法重载）。
+        RedisServerException noScript = await Assert.ThrowsAsync<RedisServerException>(
+            async () => await client.EvalShaAsync(sha, [], []));
+        Assert.StartsWith("NOSCRIPT", noScript.RedisMessage, StringComparison.OrdinalIgnoreCase);
+
+        // 带脚本原文的重载：自动 SCRIPT LOAD 后重试成功（异步 + 同步）。
+        Assert.Equal("reloaded", (await client.EvalShaAsync(sha, script, [], [])).ToString());
+        Assert.Equal("reloaded", client.Sync.EvalSha(sha, script, [], []).ToString());
+
+        // 重载后 sha 已在服务器缓存里，只给 sha1 的重载也能跑。
+        Assert.Equal("reloaded", (await client.EvalShaAsync(sha, [], [])).ToString());
+        Assert.True((await client.ScriptExistsAsync(CancellationToken.None, sha))[0]);
+    }
+
+    [Fact]
+    public async Task sync_acquire_is_reachable_through_the_interface()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string key = K("lock");
+
+        ISyncRedisClient sync = client.Sync;
+        using QuickRedisLock? handle = sync.Acquire(key, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(2));
+        Assert.NotNull(handle);
+        Assert.Equal(key, handle!.Key);
+
+        // 持锁期间第二个获取者应超时拿不到。
+        using QuickRedisLock? second = sync.Acquire(key, TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(200));
+        Assert.Null(second);
+    }
+
+    [Fact]
+    public async Task function_load_fcall_dump_restore_roundtrip()
+    {
+        await RedisTestServer.SkipUnlessVersionAsync("7.0");
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+
+        string library = $"qrtest{Environment.ProcessId}";
+        string code = $"#!lua name={library}\nredis.register_function('{library}_echo', function(keys, args) return args[1] end)";
+        try
+        {
+            Assert.Equal(library, (await client.FunctionLoadAsync(code)).ToString());
+
+            RedisResult called = await client.FcallAsync($"{library}_echo", [], ["hello"]);
+            Assert.Equal("hello", called.AsValue().ToString());
+            Assert.Equal("hello", client.Sync.Fcall($"{library}_echo", [], ["hello"]).AsValue().ToString());
+
+            RedisResult listed = await client.FunctionListAsync(library, withCode: true);
+            Assert.True(listed.IsArray);
+            Assert.Contains(library, listed.AsArray()[0].AsArray()[1].AsValue().ToString(), StringComparison.Ordinal);
+
+            // DUMP → DELETE → RESTORE：函数库可迁移恢复。用 APPEND 而非 FLUSH，
+            // 免得把服务器上别人的函数库一起清掉（共享测试靶）。
+            RedisValue dump = await client.FunctionDumpAsync();
+            Assert.False(dump.IsNull);
+            Assert.True(await client.FunctionDeleteAsync(library));
+            Assert.True(await client.FunctionRestoreAsync(dump.ToArray()!, "APPEND"));
+            Assert.Equal("hello", (await client.FcallAsync($"{library}_echo", [], ["hello"])).AsValue().ToString());
+
+            RedisResult stats = await client.FunctionStatsAsync();
+            Assert.True(stats.IsArray);
+        }
+        finally
+        {
+            await client.FunctionDeleteAsync(library);
+        }
+    }
+}

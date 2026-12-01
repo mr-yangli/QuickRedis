@@ -165,13 +165,14 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         string[] arguments,
         string key,
         bool write = false,
-        CancellationToken cancellationToken = default,
-        bool blocking = false
+        bool blocking = false,
+        CancellationToken cancellationToken = default
     ) => blocking
-        ? ExecuteEncodedAsync(RespWriter.Encode(arguments), key, write, cancellationToken, blocking: true)
+        ? ExecuteEncodedAsync(RespWriter.Encode(arguments), key, write, true, cancellationToken)
         : ExecuteEncodedMultiplexedAsync(arguments, null, key, write, cancellationToken);
 
-    private ValueTask<RedisResult> ExecuteInputsAsync(
+    /// <summary>二进制安全的原始命令直通（异步面公开入口，与同步面 ExecuteInputs 对应）。</summary>
+    public ValueTask<RedisResult> ExecuteInputsAsync(
         string key,
         bool write,
         CancellationToken cancellationToken,
@@ -252,7 +253,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     ) => Task.Run(async () =>
         {
             SynchronizationContext.SetSynchronizationContext(null);
-            return await ExecuteEncodedAsync(command, key, write, cancellationToken).ConfigureAwait(false);
+            return await ExecuteEncodedAsync(command, key, write,false, cancellationToken).ConfigureAwait(false);
         })
         .GetAwaiter()
         .GetResult();
@@ -329,8 +330,8 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         byte[] command,
         string key,
         bool write = false,
-        CancellationToken cancellationToken = default,
-        bool blocking = false
+        bool blocking = false,
+        CancellationToken cancellationToken = default
     )
     {
         int slot = ComputeSlot(key);

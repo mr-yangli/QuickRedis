@@ -383,6 +383,61 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
 
     ValueTask<bool> ScriptFlushAsync(CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// EVALSHA + NOSCRIPT 自动重载：服务器脚本缓存被清空时用 <paramref name="script"/> 重新 LOAD 并重试一次。
+    /// 只给 sha1 的 <see cref="EvalShaAsync(string, IReadOnlyList{string}, IReadOnlyList{string}, CancellationToken)"/> 无法重载。
+    /// </summary>
+    ValueTask<RedisValue> EvalShaAsync(
+        string sha1,
+        string script,
+        IReadOnlyList<string> keys,
+        IReadOnlyList<string> arguments,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary>SCRIPT KILL：终止当前正在执行的只读脚本。</summary>
+    ValueTask<bool> ScriptKillAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>带取消令牌的 SCRIPT EXISTS（params 必须是尾参，故 ct 位于其前）。</summary>
+    ValueTask<bool[]> ScriptExistsAsync(CancellationToken cancellationToken, params string[] sha1s);
+
+    // ---- Function（Redis 7.0+；节点本地状态，集群下需逐主节点执行）--------------------------
+
+    /// <summary>FCALL：按第一个 key 定槽；返回完整回复结构，表用 AsArray。</summary>
+    ValueTask<RedisResult> FcallAsync(
+        string function,
+        IReadOnlyList<string> keys,
+        IReadOnlyList<string> arguments,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary>FCALL_RO：只读函数副本，集群下可路由到副本。</summary>
+    ValueTask<RedisResult> FcallRoAsync(
+        string function,
+        IReadOnlyList<string> keys,
+        IReadOnlyList<string> arguments,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary>FUNCTION LOAD：载入函数库并返回库名；replace=true 覆盖同名库。</summary>
+    ValueTask<RedisValue> FunctionLoadAsync(string libraryCode, bool replace = false, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> FunctionDeleteAsync(string libraryName, CancellationToken cancellationToken = default);
+
+    /// <summary>FUNCTION LIST：嵌套数组；withCode=true 附带源码。</summary>
+    ValueTask<RedisResult> FunctionListAsync(string? libraryName = null, bool withCode = false, CancellationToken cancellationToken = default);
+
+    /// <summary>FUNCTION DUMP：导出全部函数库的二进制载荷。</summary>
+    ValueTask<RedisValue> FunctionDumpAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>FUNCTION RESTORE：policy 取 FLUSH / APPEND / REPLACE。</summary>
+    ValueTask<bool> FunctionRestoreAsync(RedisValueInput payload, string? policy = null, CancellationToken cancellationToken = default);
+
+    ValueTask<bool> FunctionFlushAsync(bool async = false, CancellationToken cancellationToken = default);
+
+    /// <summary>FUNCTION STATS：运行中函数与引擎统计（嵌套数组）。</summary>
+    ValueTask<RedisResult> FunctionStatsAsync(CancellationToken cancellationToken = default);
+
     // ---- Server ---------------------------------------------------------------------------
 
     ValueTask<bool> PingAsync(CancellationToken cancellationToken = default);
@@ -430,4 +485,20 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
 
     /// <summary>管道：一次性发送多条命令并按顺序读取回复（同一路由节点）。</summary>
     ValueTask<RedisResult[]> PipelineAsync(IReadOnlyList<string[]> commands, CancellationToken cancellationToken = default);
+
+    // ---- 原始命令直通 -----------------------------------------------------------------------
+    // 与 ISyncRedisClient.Execute / ExecuteInputs 一一对应：未封装的命令不必等版本。
+    // key 用于集群定槽与读写路由，无 key 命令传 string.Empty；write 标记该命令是否写。
+
+    /// <summary>执行任意命令，保留完整回复结构（表用 AsArray、标量用 AsValue）；服务端错误抛 <see cref="RedisServerException"/>。</summary>
+    ValueTask<RedisResult> ExecuteAsync(string key, bool write, params string[] arguments);
+
+    /// <summary>带取消令牌的重载（params 必须是尾参，故 ct 位于其前）。</summary>
+    ValueTask<RedisResult> ExecuteAsync(string key, bool write, CancellationToken cancellationToken, params string[] arguments);
+
+    /// <summary>二进制安全的原始命令直通：参数走 <see cref="RedisValueInput"/>，不经字符串中转。</summary>
+    ValueTask<RedisResult> ExecuteInputsAsync(string key, bool write, params RedisValueInput[] arguments);
+
+    /// <summary>带取消令牌的重载（params 必须是尾参，故 ct 位于其前）。</summary>
+    ValueTask<RedisResult> ExecuteInputsAsync(string key, bool write, CancellationToken cancellationToken, params RedisValueInput[] arguments);
 }

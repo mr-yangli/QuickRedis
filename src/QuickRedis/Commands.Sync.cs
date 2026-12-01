@@ -1136,6 +1136,120 @@ public sealed partial class QuickRedisClient
     public bool ScriptFlush(CancellationToken cancellationToken = default) =>
         ExecuteResultSync(["SCRIPT", "FLUSH"], string.Empty, true, cancellationToken).AsValue().ToBoolean();
 
+    /// <summary>
+    /// EVALSHA + NOSCRIPT 自动重载（同步面）：服务器回 NOSCRIPT 时用脚本原文 SCRIPT LOAD 一次再重试。
+    /// 只给 sha1 的重载无法重载，故另给带 script 的入口。
+    /// </summary>
+    public RedisValue EvalSha(
+        string sha1,
+        string script,
+        IReadOnlyList<string> keys,
+        IReadOnlyList<string> arguments,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentException.ThrowIfNullOrEmpty(script);
+        string routeKey = keys.Count > 0 ? keys[0] : string.Empty;
+        var cmd = new List<string> { "EVALSHA", sha1, keys.Count.ToString(CultureInfo.InvariantCulture) };
+        cmd.AddRange(keys);
+        cmd.AddRange(arguments);
+        string[] encoded = [.. cmd];
+        try
+        {
+            return ExecuteResultSync(encoded, routeKey, true, cancellationToken).AsValue();
+        }
+        catch (RedisServerException ex) when (ex.RedisMessage.StartsWith("NOSCRIPT", StringComparison.OrdinalIgnoreCase))
+        {
+            ExecuteResultSync(["SCRIPT", "LOAD", script], string.Empty, true, cancellationToken);
+            return ExecuteResultSync(encoded, routeKey, true, cancellationToken).AsValue();
+        }
+    }
+
+    /// <summary>FCALL（Redis 7.0+）：按第一个 key 定槽，保留完整回复结构。</summary>
+    public RedisResult Fcall(string function, IReadOnlyList<string> keys, IReadOnlyList<string> arguments, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(FcallCommand("FCALL", function, keys, arguments), keys.Count > 0 ? keys[0] : string.Empty, true, cancellationToken);
+
+    /// <summary>FCALL_RO：只读函数副本。</summary>
+    public RedisResult FcallRo(string function, IReadOnlyList<string> keys, IReadOnlyList<string> arguments, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(FcallCommand("FCALL_RO", function, keys, arguments), keys.Count > 0 ? keys[0] : string.Empty, false, cancellationToken);
+
+    /// <summary>FUNCTION LOAD：载入函数库并返回库名；节点本地状态，集群需逐主节点执行。</summary>
+    public RedisValue FunctionLoad(string libraryCode, bool replace = false, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(
+            replace ? ["FUNCTION", "LOAD", "REPLACE", libraryCode] : ["FUNCTION", "LOAD", libraryCode],
+            string.Empty,
+            true,
+            cancellationToken).AsValue();
+
+    /// <summary>FUNCTION DELETE：删除函数库。</summary>
+    public bool FunctionDelete(string libraryName, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["FUNCTION", "DELETE", libraryName], string.Empty, true, cancellationToken).AsValue().ToBoolean();
+
+    /// <summary>FUNCTION LIST：嵌套数组，用 AsArray 逐层取。</summary>
+    public RedisResult FunctionList(string? libraryName = null, bool withCode = false, CancellationToken cancellationToken = default)
+    {
+        var cmd = new List<string> { "FUNCTION", "LIST" };
+        if (!string.IsNullOrEmpty(libraryName))
+        {
+            cmd.Add("LIBRARYNAME");
+            cmd.Add(libraryName);
+        }
+
+        if (withCode)
+        {
+            cmd.Add("WITHCODE");
+        }
+
+        return ExecuteResultSync([.. cmd], string.Empty, false, cancellationToken);
+    }
+
+    /// <summary>FUNCTION DUMP：导出函数库二进制载荷。</summary>
+    public RedisValue FunctionDump(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["FUNCTION", "DUMP"], string.Empty, false, cancellationToken).AsValue();
+
+    /// <summary>FUNCTION RESTORE：policy 取 FLUSH / APPEND / REPLACE。</summary>
+    public bool FunctionRestore(RedisValueInput payload, string? policy = null, CancellationToken cancellationToken = default)
+    {
+        var cmd = new List<RedisValueInput> { "FUNCTION", "RESTORE", payload };
+        if (!string.IsNullOrEmpty(policy))
+        {
+            cmd.Add(policy);
+        }
+
+        return ExecuteInputsSync(string.Empty, true, cancellationToken, [.. cmd]).AsValue().ToBoolean();
+    }
+
+    /// <summary>FUNCTION FLUSH：清空函数库。</summary>
+    public bool FunctionFlush(bool async = false, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(
+            async ? ["FUNCTION", "FLUSH", "ASYNC"] : ["FUNCTION", "FLUSH"],
+            string.Empty,
+            true,
+            cancellationToken).AsValue().ToBoolean();
+
+    /// <summary>FUNCTION STATS：运行中函数与引擎统计。</summary>
+    public RedisResult FunctionStats(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["FUNCTION", "STATS"], string.Empty, false, cancellationToken);
+
+    /// <summary>SCRIPT KILL：终止当前只读脚本。</summary>
+    public bool ScriptKill(CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["SCRIPT", "KILL"], string.Empty, true, cancellationToken).AsValue().ToBoolean();
+
+    /// <summary>带取消令牌的 SCRIPT EXISTS（params 必须是尾参，故 ct 位于其前）。</summary>
+    public bool[] ScriptExists(CancellationToken cancellationToken, params string[] sha1s)
+    {
+        RedisResult result = ExecuteResultSync(["SCRIPT", "EXISTS", .. sha1s], string.Empty, false, cancellationToken);
+        return result.IsArray ? result.AsArray().Select(x => x.AsValue().ToBoolean()).ToArray() : [];
+    }
+
+    private static string[] FcallCommand(string verb, string function, IReadOnlyList<string> keys, IReadOnlyList<string> arguments)
+    {
+        var cmd = new List<string> { verb, function, keys.Count.ToString(CultureInfo.InvariantCulture) };
+        cmd.AddRange(keys);
+        cmd.AddRange(arguments);
+        return [.. cmd];
+    }
+
     // ---- Server ---------------------------------------------------------------------------
 
     public bool Ping(CancellationToken cancellationToken = default) =>

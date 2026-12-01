@@ -13,6 +13,21 @@ public interface ISyncRedisClient : IRedisSerializationProvider
 {
     RedisTopology Topology { get; }
 
+    // ---- 分布式锁 ------------------------------------------------------------------------
+
+    /// <summary>
+    /// 同步获取分布式锁（与 <see cref="IRedisClient.AcquireAsync"/> 对应）：SET NX PX 获取、Lua 属主校验释放，
+    /// refreshInterval 启用看门狗续期。返回 null 表示等待超时；拿到的 <see cref="QuickRedisLock"/> 同时实现
+    /// IDisposable 与 IAsyncDisposable。
+    /// </summary>
+    QuickRedisLock? Acquire(
+        string key,
+        TimeSpan lockTimeout,
+        TimeSpan? waitTimeout = null,
+        TimeSpan? refreshInterval = null,
+        CancellationToken cancellationToken = default
+    );
+
     // ---- String ------------------------------------------------------------------------
 
     RedisValue Get(string key, CancellationToken cancellationToken = default);
@@ -337,6 +352,48 @@ public interface ISyncRedisClient : IRedisSerializationProvider
     bool[] ScriptExists(params string[] sha1s);
 
     bool ScriptFlush(CancellationToken cancellationToken = default);
+
+    /// <summary>EVALSHA + NOSCRIPT 自动重载：服务器脚本缓存被清空时用脚本原文重新 LOAD 并重试一次。</summary>
+    RedisValue EvalSha(
+        string sha1,
+        string script,
+        IReadOnlyList<string> keys,
+        IReadOnlyList<string> arguments,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary>SCRIPT KILL：终止当前正在执行的只读脚本。</summary>
+    bool ScriptKill(CancellationToken cancellationToken = default);
+
+    /// <summary>带取消令牌的 SCRIPT EXISTS（params 必须是尾参，故 ct 位于其前）。</summary>
+    bool[] ScriptExists(CancellationToken cancellationToken, params string[] sha1s);
+
+    // ---- Function（Redis 7.0+；节点本地状态，集群下需逐主节点执行）--------------------------
+
+    /// <summary>FCALL：按第一个 key 定槽，保留完整回复结构。</summary>
+    RedisResult Fcall(string function, IReadOnlyList<string> keys, IReadOnlyList<string> arguments, CancellationToken cancellationToken = default);
+
+    /// <summary>FCALL_RO：只读函数副本。</summary>
+    RedisResult FcallRo(string function, IReadOnlyList<string> keys, IReadOnlyList<string> arguments, CancellationToken cancellationToken = default);
+
+    /// <summary>FUNCTION LOAD：载入函数库并返回库名。</summary>
+    RedisValue FunctionLoad(string libraryCode, bool replace = false, CancellationToken cancellationToken = default);
+
+    bool FunctionDelete(string libraryName, CancellationToken cancellationToken = default);
+
+    /// <summary>FUNCTION LIST：嵌套数组；withCode=true 附带源码。</summary>
+    RedisResult FunctionList(string? libraryName = null, bool withCode = false, CancellationToken cancellationToken = default);
+
+    /// <summary>FUNCTION DUMP：导出函数库二进制载荷。</summary>
+    RedisValue FunctionDump(CancellationToken cancellationToken = default);
+
+    /// <summary>FUNCTION RESTORE：policy 取 FLUSH / APPEND / REPLACE。</summary>
+    bool FunctionRestore(RedisValueInput payload, string? policy = null, CancellationToken cancellationToken = default);
+
+    bool FunctionFlush(bool async = false, CancellationToken cancellationToken = default);
+
+    /// <summary>FUNCTION STATS：运行中函数与引擎统计。</summary>
+    RedisResult FunctionStats(CancellationToken cancellationToken = default);
 
     // ---- Server ---------------------------------------------------------------------------
 
