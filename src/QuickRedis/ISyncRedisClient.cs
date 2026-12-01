@@ -368,6 +368,42 @@ public interface ISyncRedisClient : IRedisSerializationProvider
 
     RedisValue[] GeoHash(string key, IEnumerable<string> members, CancellationToken cancellationToken = default);
 
+    /// <summary>GEOADD 带 NX/XX/CH。</summary>
+    long GeoAdd(string key, IEnumerable<(double Longitude, double Latitude, string Member)> positions, bool nx, bool xx, bool ch = false, CancellationToken cancellationToken = default);
+
+    /// <summary>GEOSEARCH（Redis 6.2+）：经纬度圆心 + 半径。</summary>
+    GeoSearchResult[] GeoSearch(string key, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>GEOSEARCH（Redis 6.2+）：成员圆心 + 半径。</summary>
+    GeoSearchResult[] GeoSearchFromMember(string key, string member, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>GEOSEARCH（Redis 6.2+）：经纬度中心 + 矩形。</summary>
+    GeoSearchResult[] GeoSearchByBox(string key, double longitude, double latitude, double width, double height, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>GEOSEARCHSTORE（Redis 6.2+）。</summary>
+    long GeoSearchStore(string destination, string source, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>GEORADIUS（Redis 3.2+）。</summary>
+    GeoSearchResult[] GeoRadius(string key, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>GEORADIUSBYMEMBER。</summary>
+    GeoSearchResult[] GeoRadiusByMember(string key, string member, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>GEORADIUS … STORE。</summary>
+    long GeoRadiusStore(string destination, string key, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>BITFIELD：GET/SET/INCRBY 子操作序列。</summary>
+    RedisValue[] BitField(string key, IReadOnlyList<BitFieldOperation> operations, CancellationToken cancellationToken = default);
+
+    /// <summary>BITFIELD_RO（Redis 6.2+）：只允许 GET。</summary>
+    RedisValue[] BitFieldRo(string key, IReadOnlyList<BitFieldOperation> operations, CancellationToken cancellationToken = default);
+
+    /// <summary>BITCOUNT 带索引单位（Redis 7.0+）。</summary>
+    long BitCount(string key, long start, long end, bool bitIndex, CancellationToken cancellationToken = default);
+
+    /// <summary>BITPOS 带索引单位（Redis 7.0+）。</summary>
+    long BitPos(string key, bool bit, long start, long end, bool bitIndex, CancellationToken cancellationToken = default);
+
     // ---- Stream ---------------------------------------------------------------------------
 
     /// <summary>追加流条目，返回条目 ID（如 "1638126030001-0"）。</summary>

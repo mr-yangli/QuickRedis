@@ -377,6 +377,42 @@ public interface IRedisClient : IAsyncDisposable, IRedisSerializationProvider
 
     ValueTask<RedisValue[]> GeoHashAsync(string key, IEnumerable<string> members, CancellationToken cancellationToken = default);
 
+    /// <summary>GEOADD 带 NX/XX/CH（NX 与 XX 互斥由服务器判定）。</summary>
+    ValueTask<long> GeoAddAsync(string key, IEnumerable<(double Longitude, double Latitude, string Member)> positions, bool nx, bool xx, bool ch = false, CancellationToken cancellationToken = default);
+
+    /// <summary>GEOSEARCH（Redis 6.2+）：经纬度圆心 + 半径。</summary>
+    ValueTask<GeoSearchResult[]> GeoSearchAsync(string key, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>GEOSEARCH（Redis 6.2+）：已有成员圆心 + 半径。</summary>
+    ValueTask<GeoSearchResult[]> GeoSearchFromMemberAsync(string key, string member, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>GEOSEARCH（Redis 6.2+）：经纬度中心 + 矩形。</summary>
+    ValueTask<GeoSearchResult[]> GeoSearchByBoxAsync(string key, double longitude, double latitude, double width, double height, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>GEOSEARCHSTORE（Redis 6.2+）：结果写入 destination（排序集），返回成员数；不支持 With* 选项。</summary>
+    ValueTask<long> GeoSearchStoreAsync(string destination, string source, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>GEORADIUS（Redis 3.2+，6.2 起建议改用 GEOSEARCH）。</summary>
+    ValueTask<GeoSearchResult[]> GeoRadiusAsync(string key, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>GEORADIUSBYMEMBER：以已有成员为圆心。</summary>
+    ValueTask<GeoSearchResult[]> GeoRadiusByMemberAsync(string key, string member, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>GEORADIUS … STORE：结果写入 destination，返回成员数。</summary>
+    ValueTask<long> GeoRadiusStoreAsync(string destination, string key, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>BITFIELD：GET/SET/INCRBY 子操作序列，返回与操作一一对应的结果（越界/FAIL 溢出为 nil）。</summary>
+    ValueTask<RedisValue[]> BitFieldAsync(string key, IReadOnlyList<BitFieldOperation> operations, CancellationToken cancellationToken = default);
+
+    /// <summary>BITFIELD_RO（Redis 6.2+）：只读副本，只允许 GET。</summary>
+    ValueTask<RedisValue[]> BitFieldRoAsync(string key, IReadOnlyList<BitFieldOperation> operations, CancellationToken cancellationToken = default);
+
+    /// <summary>BITCOUNT 带索引单位（Redis 7.0+）：bitIndex=true 按位计，否则按字节。</summary>
+    ValueTask<long> BitCountAsync(string key, long start, long end, bool bitIndex, CancellationToken cancellationToken = default);
+
+    /// <summary>BITPOS 带索引单位（Redis 7.0+）。</summary>
+    ValueTask<long> BitPosAsync(string key, bool bit, long start, long end, bool bitIndex, CancellationToken cancellationToken = default);
+
     // ---- Stream ---------------------------------------------------------------------------
 
     /// <summary>追加流条目，返回条目 ID（如 "1638126030001-0"）。</summary>

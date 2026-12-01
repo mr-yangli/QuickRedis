@@ -1524,6 +1524,110 @@ public sealed partial class QuickRedisClient
         return ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToInt64();
     }
 
+    // ---- Geo / BITFIELD 补充 ---------------------------------------------------------------
+
+    /// <summary>GEOADD 带 NX/XX/CH。</summary>
+    public long GeoAdd(string key, IEnumerable<(double Longitude, double Latitude, string Member)> positions, bool nx, bool xx, bool ch = false, CancellationToken cancellationToken = default)
+    {
+        var args = new List<string> { "GEOADD", key };
+        if (nx)
+        {
+            args.Add("NX");
+        }
+
+        if (xx)
+        {
+            args.Add("XX");
+        }
+
+        if (ch)
+        {
+            args.Add("CH");
+        }
+
+        int header = args.Count;
+        foreach ((double longitude, double latitude, string member) in positions)
+        {
+            args.Add(longitude.ToString("R", CultureInfo.InvariantCulture));
+            args.Add(latitude.ToString("R", CultureInfo.InvariantCulture));
+            args.Add(member);
+        }
+
+        return args.Count == header ? 0 : ExecuteResultSync([.. args], key, true, cancellationToken).AsValue().ToInt64();
+    }
+
+    /// <summary>GEOSEARCH（6.2+）：经纬度圆心 + 半径。</summary>
+    public GeoSearchResult[] GeoSearch(string key, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default) =>
+        GeoQuery("GEOSEARCH", key, ["FROMLONLAT", GeoFmt(longitude), GeoFmt(latitude), "BYRADIUS", GeoFmt(radius), unit], options, cancellationToken);
+
+    /// <summary>GEOSEARCH（6.2+）：成员圆心 + 半径。</summary>
+    public GeoSearchResult[] GeoSearchFromMember(string key, string member, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default) =>
+        GeoQuery("GEOSEARCH", key, ["FROMMEMBER", member, "BYRADIUS", GeoFmt(radius), unit], options, cancellationToken);
+
+    /// <summary>GEOSEARCH（6.2+）：经纬度中心 + 矩形。</summary>
+    public GeoSearchResult[] GeoSearchByBox(string key, double longitude, double latitude, double width, double height, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default) =>
+        GeoQuery("GEOSEARCH", key, ["FROMLONLAT", GeoFmt(longitude), GeoFmt(latitude), "BYBOX", GeoFmt(width), GeoFmt(height), unit], options, cancellationToken);
+
+    /// <summary>GEOSEARCHSTORE（6.2+）：结果写入 destination，返回成员数。</summary>
+    public long GeoSearchStore(string destination, string source, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(
+            QuickRedisClient.BuildGeoArgs("GEOSEARCHSTORE", [destination, source, "FROMLONLAT", GeoFmt(longitude), GeoFmt(latitude), "BYRADIUS", GeoFmt(radius), unit], options, false, null),
+            destination,
+            true,
+            cancellationToken).AsValue().ToInt64();
+
+    /// <summary>GEORADIUS（3.2+）。</summary>
+    public GeoSearchResult[] GeoRadius(string key, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default) =>
+        GeoQuery("GEORADIUS", key, [GeoFmt(longitude), GeoFmt(latitude), GeoFmt(radius), unit], options, cancellationToken);
+
+    /// <summary>GEORADIUSBYMEMBER。</summary>
+    public GeoSearchResult[] GeoRadiusByMember(string key, string member, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default) =>
+        GeoQuery("GEORADIUSBYMEMBER", key, [member, GeoFmt(radius), unit], options, cancellationToken);
+
+    /// <summary>GEORADIUS … STORE：结果写入 destination，返回成员数。</summary>
+    public long GeoRadiusStore(string destination, string key, double longitude, double latitude, double radius, string unit = "km", GeoSearchOptions? options = null, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(
+            QuickRedisClient.BuildGeoArgs("GEORADIUS", [key, GeoFmt(longitude), GeoFmt(latitude), GeoFmt(radius), unit], options, false, destination),
+            key,
+            true,
+            cancellationToken).AsValue().ToInt64();
+
+    /// <summary>BITFIELD：GET/SET/INCRBY 子操作序列。</summary>
+    public RedisValue[] BitField(string key, IReadOnlyList<BitFieldOperation> operations, CancellationToken cancellationToken = default)
+    {
+        RedisResult result = ExecuteResultSync(QuickRedisClient.BuildBitFieldArgs("BITFIELD", key, operations), key, true, cancellationToken);
+        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+    }
+
+    /// <summary>BITFIELD_RO（6.2+）：只允许 GET。</summary>
+    public RedisValue[] BitFieldRo(string key, IReadOnlyList<BitFieldOperation> operations, CancellationToken cancellationToken = default)
+    {
+        RedisResult result = ExecuteResultSync(QuickRedisClient.BuildBitFieldArgs("BITFIELD_RO", key, operations), key, false, cancellationToken);
+        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+    }
+
+    /// <summary>BITCOUNT 带索引单位（7.0+）。</summary>
+    public long BitCount(string key, long start, long end, bool bitIndex, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["BITCOUNT", key, GeoFmt(start), GeoFmt(end), bitIndex ? "BIT" : "BYTE"], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+
+    /// <summary>BITPOS 带索引单位（7.0+）。</summary>
+    public long BitPos(string key, bool bit, long start, long end, bool bitIndex, CancellationToken cancellationToken = default) =>
+        ExecuteResultSync(["BITPOS", key, bit ? "1" : "0", GeoFmt(start), GeoFmt(end), bitIndex ? "BIT" : "BYTE"], key, cancellationToken: cancellationToken).AsValue().ToInt64();
+
+    private GeoSearchResult[] GeoQuery(string command, string key, string[] shape, GeoSearchOptions? options, CancellationToken cancellationToken)
+    {
+        RedisResult result = ExecuteResultSync(
+            QuickRedisClient.BuildGeoArgs(command, [key, .. shape], options, true, null),
+            key,
+            false,
+            cancellationToken);
+        return QuickRedisClient.ParseGeoResults(result, options);
+    }
+
+    private static string GeoFmt(double value) => value.ToString("R", CultureInfo.InvariantCulture);
+
+    private static string GeoFmt(long value) => value.ToString(CultureInfo.InvariantCulture);
+
     // ---- Stream 补充 ----------------------------------------------------------------------
 
     /// <summary>XADD 带裁剪与 NOMKSTREAM；流不存在且 noMkStream=true 时返回 nil。</summary>
