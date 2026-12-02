@@ -39,6 +39,7 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
+        ThrowIfDisposed();
         ArgumentException.ThrowIfNullOrEmpty(channel);
         ArgumentNullException.ThrowIfNull(onMessage);
         RedisConnectionPool pool = await _router.ResolveAsync(true, SlotOf(channel), cancellationToken);
@@ -71,6 +72,7 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
+        ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(onMessage);
         if (channels is null || channels.Count == 0)
         {

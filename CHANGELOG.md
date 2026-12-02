@@ -1,5 +1,21 @@
 # 变更记录
 
+## 10.4.2
+
+- **修多路复用故障清退的永久等待窗口**：`FailAll` 原先在锁外排空 `_pending`——一条刚通过故障检查、还没挤进入队锁的命令会在排空之后才入队，之后再也没有读者或写者完成它，调用方无限挂起。现在排空移进入队锁内（与入队方的"先检查后入队"同一把锁），完成动作放到锁外，避免用户续体持锁执行。
+- **修 `PendingCommand` 取消回调与复用的代际竞争**：取消回调原先"判代→抢占"两步之间可被抢占——期间对象完成、回池、被新命令租走，恢复后会把新租约误判成取消。现在代际判断、完成抢占与 `ResetForLease` 的复位共用同一把锁互斥。
+- **独占路径写一半/读一半失败一律判死连接**：事务与管道的 `SendPipelineResults*` 此前只在 `SendResult*` 上判死——取消发生在读完部分 QUEUED 回复之后时，Dispose 的 DISCARD 会读到残留回复，把错帧连接放回池。`RedisServerException`（完整读完的错误回复，流仍对齐）仍豁免。
+- **池释放不再漏进重试面**：`RentSync/RentAsync` 补取许可前后两道 `ObjectDisposedException` 检查；同步/异步管道的解析与租用、阻塞命令的租用全部纳入重试——拓扑刷新替换旧池（ODE）、连接建立失败（SocketException/Timeout）此前会绕过重试直接冒泡，`connection is null` 时命令一个字节都没写出，重试无副作用。
+- **同步管道补齐 MOVED 处理**：与异步管道一致——MOVED 意味着该槽命令未被执行，整批刷新拓扑后重发一次安全。
+- **`RedisValue.ToInt64` 改严格全串解析**：`Utf8Parser` 默认接受前缀（"12abc" 得 12），现在必须消费完整个 span 才算成功，否则返回 0——与 RESP 帧头解析的严格化同向。`ToBoolean` 与 `implicit operator long` 随之一并收紧。
+- **`RedisValueInput` 相等与哈希改为跨表示一致**：string / char 内存 / 字节内存三种表示按 UTF-8 内容互比（此前只有同表示才可能相等，`GetHashCode` 更是按长度哈希，同值不同表示既不等价又会散列碰撞进同一桶）。`Empty` 与 `""` 仍不相等。
+- **条件重载的 `Expire` 改用 `PEXPIRE` 毫秒**：秒精度会把亚秒 TTL 截断成 0，而 `EXPIRE key 0` 是立即删键。异步同步两面同改。
+- **SET 参数校验对齐服务器真语法**：`KEEPTTL` 只与 EX/PX/EXAT/PXAT 互斥，此前误禁了 `NX + KEEPTTL` 组合；`SetOptions` 补上 `KEEPTTL + EXAT/PXAT` 拒绝；`SetGet` 补上 NX+XX 互斥拒绝（服务器会报 "NX and XX"，提前在客户端拒）。
+- **修 `RedisEndPoint.Parse(",,,")` 抛 IndexOutOfRange**：全分隔符的连接串 Split 后没有片段，现在报带原文的 FormatException。
+- **事务防重放**：`Exec` 半途失败后 `EXEC` 不再允许重发同一批命令——没有 MULTI 时逐条真实执行就是重复副作用；新增"已尝试执行"闩锁，已结束的事务禁止再 Queue/Exec/Discard，Dispose/Discard 清场路径不受影响。
+- **基准靶一致性加固（不影响包）**：五方 `GlobalSetup` 写入探针键并由每家各读一次，连接串/库序号配错当场失败而不是拿两台服务器的数字对比；SharpRedis/NewLife 目标从同一连接串派生；并发项统一 `ValueTask`/`Task` 归一，消除某一家的额外状态机；新增 FreeRedis 同步 GET/SET 与 SE `CreateBatch` 显式批对照项；修复 `Convert.ToString` 对 SharpRedis `RedisValue` 的二义性（CS0121，基准工程编译失败）。
+- **新增 5 个回归用例**（双 TFM 各 1 次执行）：`RedisValueInput` 跨表示相等与哈希、空键数组参数校验（SUNION/SINTER/SDIFF/PFCOUNT 两面）、SET 冲突旗标校验（KEEPTTL+NX 合法、SetOptions/SetGet 互斥拒）、异步与同步事务结束后拒绝 Queue/Exec/Discard（断言第二次 Exec 不会重放命令）。文档口径（README / 使用文档 / 本版变更说明）随反射发现数同步。
+
 ## 10.4.1
 
 - **包元数据补丁（无代码变化）**：`Directory.Build.props` 补上 `<PackageReleaseNotes>`，此前发布的包（含 10.4.0）在 NuGet 页面上根本没有"Release Notes"栏，IDE 的更新提示里也只有一行版本号、用户无从知道这一版修了什么。摘要里明确写出行为与 API 同 10.4.0，并指向本文件。
@@ -89,7 +105,7 @@
   - 键/过期：`ExpireCondition`（NX/XX/GT/LT）+ 四个过期命令的条件重载、`SetOptions`（XX/EXAT/PXAT/KEEPTTL）、`SetGet`、`GetEx` 的 EXAT/PXAT、`Copy` 带 DB、`Object Encoding/IdleTime/RefCount/Freq`、`Memory Usage/Doctor/Stats`、`Sort` 与 `SortStore` 拆开（`SORT … STORE` 返回计数而非数组，混在一个返回类型里会丢结果）、`SortRo`、`Lcs`/`LcsIdx`、`Wait`、`FlushAll`、`SwapDb`。
   - 集群与分片：`ScanKeys`/`ScanKeysAsync`（IAsyncEnumerable）按主节点扇出——既有 `ScanAsync` 是节点本地命令，集群下只能看到一个节点的键；`CLUSTER SLOTS/SHARDS/KEYSLOT/COUNTKEYSINSLOT/GETKEYSINSLOT/REPLICAS/MYID`，其中 COUNT/GET 走新增的按槽路由通路（节点本地命令按空键路由会随机落点、只返回该节点份额）；`SPublish`、`PUBSUB SHARDCHANNELS/SHARDNUMSUB/NUMPAT`。`SSUBSCRIBE` 需要按槽分布的常驻订阅连接，属订阅者改造，本轮未做。
   - 管理面：`SLOWLOG GET/LEN/RESET`、`ACL WHOAMI/LIST/GETUSER/CAT`、`CLIENT LIST/ID/INFO/GETREDIR/UNBLOCK`、`COMMAND COUNT/INFO`、`LATENCY LATEST/HISTORY/RESET`。
-- **测试册新增 10 册**：ClusterTests、ScriptingTests、SortedSetTests、StreamTests、ListSetTests、GeoBitFieldTests、KeyAdminTests、AdminTests、DisconnectRetryTests，加上既有各册共 390 例；本机 Windows 5.0.14 与 LAN 7.4.9 双靶验证，高版本命令按服务器版本动态跳过（本机 318 过 / 72 跳，7.4.9 全 193 过，哨兵演练册 2 例只在 -Drill 一次性靶上跑）。新增 `DocConsistencyTests` 把 README / 使用文档 / 本版变更说明里的测试数量与反射发现数对账（此前 314 / 322 / 346 三套数字并存），并要求写死地址的用例就地标注「靶无关」——否则 QUICKREDIS_TEST_CONNECTION 指到别处时跳过判断与被测服务器会分叉。
+- **测试册新增 10 册**：ClusterTests、ScriptingTests、SortedSetTests、StreamTests、ListSetTests、GeoBitFieldTests、KeyAdminTests、AdminTests、DisconnectRetryTests，加上既有各册共 400 例；本机 Windows 5.0.14 与 LAN 7.4.9 双靶验证，高版本命令按服务器版本动态跳过（本机 328 过 / 72 跳，7.4.9 全 198 过，哨兵演练册 2 例只在 -Drill 一次性靶上跑）。新增 `DocConsistencyTests` 把 README / 使用文档 / 本版变更说明里的测试数量与反射发现数对账（此前 314 / 322 / 346 三套数字并存），并要求写死地址的用例就地标注「靶无关」——否则 QUICKREDIS_TEST_CONNECTION 指到别处时跳过判断与被测服务器会分叉。
 - **哨兵与主从路径补覆盖**：此前 0 测试。新增 `SentinelTests`（主节点发现、写入落到真主——用直连同库核对、副本被发现、同步面走通、缺 masterName/哨兵节点时构造期报错）与 `MasterReplicaTests`（写落主池、读轮询到副本池——副本上可见复制后的值、无副本时读回退主池、多键命令）；`MasterReplicaRouter` / `SentinelRouter` 增加只读诊断访问器 `PrimaryPool` / `ReplicaPools` 作为读路由证据，不在热路径加计数器。一键靶脚本 `scripts/run-sentinel-tests.ps1`（起副本 6380 + 哨兵 26379，`-Stop` 只关自己拉起的节点）与 `scripts/run-cluster-tests.ps1`（起三主集群 7001-7003）。真实故障切换演练需关停主节点、会影响同靶其它用例，未纳入常规册，已写进"已知限制"。
 
 ## 10.3.1

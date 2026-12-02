@@ -74,6 +74,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     /// </summary>
     private async ValueTask<bool> TryRefreshAfterFailoverAsync(CancellationToken cancellationToken)
     {
+        ThrowIfDisposed();
         if (_router is not (SentinelRouter or ClusterRouter))
         {
             return false;
@@ -108,6 +109,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     /// </summary>
     internal RedisConnectionPool ResolvePoolSync(bool write, int slot, CancellationToken cancellationToken)
     {
+        ThrowIfDisposed();
         if (_router.TryResolveSync(write, slot, cancellationToken, out RedisConnectionPool? pool))
         {
             return pool!;
@@ -121,6 +123,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     /// <summary>同步管道（独占连接一次写出、顺序直读 N 条）。</summary>
     internal RedisResult[] PipelineSync(IReadOnlyList<string[]> commands, CancellationToken cancellationToken)
     {
+        ThrowIfDisposed();
         if (commands.Count == 0)
         {
             return [];
@@ -133,38 +136,67 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         byte[] batch = RespWriter.EncodeBatch(commands);
         for (int attempt = 0; attempt < 4; attempt++)
         {
-            RedisConnectionPool pool = ResolvePoolSync(true, slot, cancellationToken);
-            RedisConnection connection = pool.RentSync(cancellationToken);
+            RedisConnectionPool? pool = null;
+            RedisConnection? connection = null;
             try
             {
+                // 解析/租用纳入重试：拓扑刷新后旧池抛 ODE、连接建立抛 SocketException 都应重试。
+                pool = ResolvePoolSync(true, slot, cancellationToken);
+                connection = pool.RentSync(cancellationToken);
                 return connection.SendPipelineResultsSync(batch, commands.Count, cancellationToken);
+            }
+            catch (RedisServerException ex) when (
+                attempt == 0
+                && TryParseRedirect(ex.RedisMessage, out char kind, out int redirectedSlot, out string endpoint)
+                && kind == 'M'
+            )
+            {
+                // 与异步管道一致：MOVED 时刷新拓扑后整批重试一次。
+                Task.Run(async () => await _router.HandleRedirectAsync(
+                    new RedisRedirectException(kind, redirectedSlot, endpoint),
+                    cancellationToken)).GetAwaiter().GetResult();
+                slot = redirectedSlot;
+                continue;
             }
             catch (RedisServerException)
             {
                 // 错误回复已完整读取，连接健康：直接抛给调用方。
                 throw;
             }
-            catch (EndOfStreamException)
+            catch (Exception ex) when (connection is null && ex is EndOfStreamException or ObjectDisposedException or TimeoutException)
             {
-                connection.DisposeSync();
+                // 尚未租到连接，命令一个字节都没写出：重试安全，不受写重发开关限制。
+                continue;
+            }
+            catch (Exception ex) when (ex is EndOfStreamException or ObjectDisposedException)
+            {
+                connection?.DisposeSync();
 
                 // 整批管道按写处理：批内可能含 INCR/LPUSH，重发即可能二次生效。
                 if (!MayResendOnDisconnect(true))
                 {
-                    throw WriteRetrySuppressed(new EndOfStreamException());
+                    throw WriteRetrySuppressed(ex);
                 }
 
+                continue;
+            }
+            catch (SocketException) when (connection is null)
+            {
+                // 连接建立阶段失败，尚未写出任何字节：重试安全。
                 continue;
             }
             catch
             {
                 // 取消/解析异常可能留下半条未读回复：丢弃连接，不能带回连接池。
-                connection.DisposeSync();
+                connection?.DisposeSync();
                 throw;
             }
             finally
             {
-                pool.ReturnSync(connection);
+                if (connection is not null)
+                {
+                    pool!.ReturnSync(connection);
+                }
             }
         }
 
@@ -513,9 +545,11 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
 
             if (blocking)
             {
-                RedisConnection connection = await pool.RentAsync(cancellationToken);
+                RedisConnection? connection = null;
                 try
                 {
+                    // 租用放进 try：故障切换后旧池抛 ODE、新建连接抛 SocketException 都应按断连语义重试。
+                    connection = await pool.RentAsync(cancellationToken);
                     return await connection.SendResultAsync(command, cancellationToken);
                 }
                 catch (RedisServerException ex) when (TryParseRedirect(ex.RedisMessage, out char kind, out int redirectedSlot, out string endpoint))
@@ -545,25 +579,57 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                     // 普通服务端错误：回复已完整读取，连接健康，直接抛给调用方。
                     throw;
                 }
-                catch (EndOfStreamException)
+                catch (Exception ex) when (connection is null && ex is EndOfStreamException or ObjectDisposedException or TimeoutException)
                 {
-                    await connection.DisposeAsync();
-                    if (!MayResendOnDisconnect(write))
+                    // 尚未租到连接，命令一个字节都没写出：重试安全，不受写重发开关限制。
+                    continue;
+                }
+                catch (Exception ex) when (ex is EndOfStreamException or ObjectDisposedException)
+                {
+                    if (connection is not null)
                     {
-                        throw WriteRetrySuppressed(new EndOfStreamException());
+                        await connection.DisposeAsync();
                     }
 
+                    if (!MayResendOnDisconnect(write))
+                    {
+                        throw WriteRetrySuppressed(ex);
+                    }
+
+                    await TryRefreshAfterFailoverAsync(cancellationToken);
+                    continue;
+                }
+                catch (SocketException) when (connection is null)
+                {
+                    // 连接建立阶段失败，尚未写出任何字节：重试安全。
+                    continue;
+                }
+                catch (SocketException) when (write && !failoverRetried && _router is SentinelRouter)
+                {
+                    if (!await TryRefreshAfterFailoverAsync(cancellationToken))
+                    {
+                        throw;
+                    }
+
+                    failoverRetried = true;
                     continue;
                 }
                 catch (Exception)
                 {
                     // 取消/解析异常可能留下半条未读回复：必须丢弃连接，不能带回连接池。
-                    await connection.DisposeAsync();
+                    if (connection is not null)
+                    {
+                        await connection.DisposeAsync();
+                    }
+
                     throw;
                 }
                 finally
                 {
-                    await pool.ReturnAsync(connection);
+                    if (connection is not null)
+                    {
+                        await pool.ReturnAsync(connection);
+                    }
                 }
             }
 
@@ -677,6 +743,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         CancellationToken cancellationToken
     )
     {
+        ThrowIfDisposed();
         RedisConnectionPool pool = await _router.ResolveEndpointAsync(endpoint, cancellationToken);
         // ASKING 只作用于紧随其后的命令：两条命令必须同批原子写出。
         RedisResult[] results = await pool.SendBatchAsync([RespWriter.Encode("ASKING"), command], cancellationToken);

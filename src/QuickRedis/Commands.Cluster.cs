@@ -21,6 +21,7 @@ public sealed partial class QuickRedisClient
         [EnumeratorCancellation] CancellationToken cancellationToken = default
     )
     {
+        ThrowIfDisposed();
         IReadOnlyList<RedisConnectionPool> masters = await _router.ResolveAllMastersAsync(cancellationToken);
         foreach (RedisConnectionPool pool in masters)
         {
@@ -60,6 +61,7 @@ public sealed partial class QuickRedisClient
     /// <summary>同步版全键空间遍历（集群下扇出到全部主节点，逐节点独占连接同步 I/O）。</summary>
     public string[] ScanKeys(string? match = null, long count = 100, string? type = null, CancellationToken cancellationToken = default)
     {
+        ThrowIfDisposed();
         IReadOnlyList<RedisConnectionPool> masters = Task.Run(
             async () => await _router.ResolveAllMastersAsync(cancellationToken)).GetAwaiter().GetResult();
 
@@ -116,16 +118,36 @@ public sealed partial class QuickRedisClient
 
     internal RedisResult ExecuteBySlotSync(string[] arguments, int slot, bool write, CancellationToken cancellationToken)
     {
-        RedisConnectionPool pool = ResolvePoolSync(write, slot, cancellationToken);
-        RedisConnection connection = pool.RentSync(cancellationToken);
-        try
+        for (int attempt = 0; attempt < 2; attempt++)
         {
-            return connection.SendResultSync(RespWriter.Encode(arguments), cancellationToken);
+            RedisConnectionPool pool = ResolvePoolSync(write, slot, cancellationToken);
+            RedisConnection connection;
+            try
+            {
+                connection = pool.RentSync(cancellationToken);
+            }
+            catch (ObjectDisposedException) when (attempt == 0)
+            {
+                // 拓扑刷新替换了池：重新解析一次，避免把 ODE 直接抛给调用方。
+                continue;
+            }
+
+            try
+            {
+                return connection.SendResultSync(RespWriter.Encode(arguments), cancellationToken);
+            }
+            catch (RedisServerException ex) when (attempt == 0 && TryParseRedirect(ex.RedisMessage, out _, out _, out _))
+            {
+                // 与异步版一致：MOVED/ASK 时刷新拓扑后重试一次。
+                Task.Run(async () => await _router.RefreshAsync(cancellationToken)).GetAwaiter().GetResult();
+            }
+            finally
+            {
+                pool.ReturnSync(connection);
+            }
         }
-        finally
-        {
-            pool.ReturnSync(connection);
-        }
+
+        throw new RedisException("按槽命令重试次数已用尽");
     }
 
     internal static string[] BuildKeyScanArgs(long cursor, string? match, long count, string? type)

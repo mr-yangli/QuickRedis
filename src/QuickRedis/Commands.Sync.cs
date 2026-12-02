@@ -27,9 +27,10 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        if (keepTtl && (expiry.HasValue || onlyIfNotExists))
+        if (keepTtl && expiry.HasValue)
         {
-            throw new ArgumentException("KEEPTTL 不能与过期时间或 NX 同时使用", nameof(keepTtl));
+            // Redis 允许 NX/XX 与 KEEPTTL 组合，只拒绝 KEEPTTL 与 EX/PX/EXAT/PXAT 同时出现。
+            throw new ArgumentException("KEEPTTL 不能与过期时间同时使用", nameof(keepTtl));
         }
 
         var args = new List<RedisValueInput> { "SET", key, value };
@@ -725,6 +726,11 @@ public sealed partial class QuickRedisClient
     /// <summary>SUNION：并集</summary>
     public RedisValue[] SUnion(params string[] keys)
     {
+        if (keys.Length == 0)
+        {
+            throw new ArgumentException("至少需要一个 key", nameof(keys));
+        }
+
         RedisResult result = ExecuteResultSync(["SUNION", .. keys], keys[0]);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
@@ -732,6 +738,11 @@ public sealed partial class QuickRedisClient
     /// <summary>SINTER：交集</summary>
     public RedisValue[] SInter(params string[] keys)
     {
+        if (keys.Length == 0)
+        {
+            throw new ArgumentException("至少需要一个 key", nameof(keys));
+        }
+
         RedisResult result = ExecuteResultSync(["SINTER", .. keys], keys[0]);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
@@ -739,6 +750,11 @@ public sealed partial class QuickRedisClient
     /// <summary>SDIFF：差集</summary>
     public RedisValue[] SDiff(params string[] keys)
     {
+        if (keys.Length == 0)
+        {
+            throw new ArgumentException("至少需要一个 key", nameof(keys));
+        }
+
         RedisResult result = ExecuteResultSync(["SDIFF", .. keys], keys[0]);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
@@ -1469,8 +1485,15 @@ public sealed partial class QuickRedisClient
         ExecuteResultSync(["PFADD", key, .. elements], key, true).AsValue().ToInt64();
 
     /// <summary>PFCOUNT：估算基数</summary>
-    public long PfCount(params string[] keys) =>
-        ExecuteResultSync(["PFCOUNT", .. keys], keys[0]).AsValue().ToInt64();
+    public long PfCount(params string[] keys)
+    {
+        if (keys.Length == 0)
+        {
+            throw new ArgumentException("至少需要一个 key", nameof(keys));
+        }
+
+        return ExecuteResultSync(["PFCOUNT", .. keys], keys[0]).AsValue().ToInt64();
+    }
 
     /// <summary>PFMERGE：合并多个 HyperLogLog</summary>
     public bool PfMerge(string destination, params string[] sources) =>
@@ -1678,7 +1701,8 @@ public sealed partial class QuickRedisClient
     /// <summary>EXPIRE 带条件（Redis 7.0+）。</summary>
     public bool Expire(string key, TimeSpan expiry, ExpireCondition condition, CancellationToken cancellationToken = default) =>
         ExecuteResultSync(
-            ["EXPIRE", key, ((long)expiry.TotalSeconds).ToString(CultureInfo.InvariantCulture), .. QuickRedisClient.ConditionArgs(condition)],
+            // 与不带条件的 Expire 一致使用毫秒，避免亚秒 TTL 被截断为 0 后立即删键。
+            ["PEXPIRE", key, ((long)expiry.TotalMilliseconds).ToString(CultureInfo.InvariantCulture), .. QuickRedisClient.ConditionArgs(condition)],
             key,
             true,
             cancellationToken).AsValue().ToBoolean();
@@ -1715,6 +1739,11 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("EXAT 与 PXAT 不能同时使用", nameof(options));
         }
 
+        if (options.KeepTtl && (options.ExpireAt.HasValue || options.ExpireAtMs.HasValue))
+        {
+            throw new ArgumentException("KEEPTTL 不能与 EXAT/PXAT 同时使用", nameof(options));
+        }
+
         var args = new List<RedisValueInput> { "SET", key, value };
         if (options.OnlyIfExists)
         {
@@ -1743,6 +1772,11 @@ public sealed partial class QuickRedisClient
     /// <summary>SET … GET（Redis 6.2+）：写入并返回旧值。</summary>
     public RedisValue SetGet(string key, RedisValueInput value, TimeSpan? expiry = null, bool onlyIfNotExists = false, bool onlyIfExists = false, CancellationToken cancellationToken = default)
     {
+        if (onlyIfNotExists && onlyIfExists)
+        {
+            throw new ArgumentException("NX 与 XX 不能同时使用", nameof(onlyIfExists));
+        }
+
         var args = new List<RedisValueInput> { "SET", key, value };
         if (expiry.HasValue)
         {
@@ -2474,6 +2508,7 @@ public sealed partial class QuickRedisClient
     /// </summary>
     private string LoadOnAllMasters(string kind, string payload, bool replace, CancellationToken cancellationToken)
     {
+        ThrowIfDisposed();
         ArgumentException.ThrowIfNullOrEmpty(payload);
         string[] command = kind == "SCRIPT"
             ? ["SCRIPT", "LOAD", payload]
@@ -2807,6 +2842,7 @@ public sealed class QuickRedisTransactionSync : IDisposable
     private readonly List<byte[]> _commands = [];
     private int _disposed;
     private int _finished;
+    private int _execAttempted;
 
     internal QuickRedisTransactionSync(RedisConnection connection, RedisConnectionPool pool)
     {
@@ -2814,10 +2850,25 @@ public sealed class QuickRedisTransactionSync : IDisposable
         _pool = pool;
     }
 
+    /// <summary>事务已 Exec/Discard 后禁止继续入队或重试执行。</summary>
+    private void ThrowIfFinished()
+    {
+        if (Volatile.Read(ref _finished) != 0)
+        {
+            throw new InvalidOperationException("事务已结束，不能再入队或执行；请重新开启事务。");
+        }
+
+        if (Volatile.Read(ref _execAttempted) != 0)
+        {
+            throw new InvalidOperationException("事务已执行过，请重新开启事务。");
+        }
+    }
+
     /// <summary>把命令入队到已开启的事务</summary>
     public QuickRedisTransactionSync Queue(string[] arguments)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ThrowIfFinished();
         _commands.Add(RespWriter.Encode(arguments));
         return this;
     }
@@ -2838,12 +2889,15 @@ public sealed class QuickRedisTransactionSync : IDisposable
     public RedisValue[]? Exec(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ThrowIfFinished();
         if (_commands.Count == 0)
         {
             Discard(cancellationToken);
             return [];
         }
 
+        // 标记“已尝试执行”：失败后允许 Discard/Dispose 清场，但禁止重试 Exec。
+        Volatile.Write(ref _execAttempted, 1);
         RedisResult[] queued = _connection.SendPipelineResultsSync(_commands, cancellationToken);
         foreach (RedisResult item in queued)
         {
@@ -2863,6 +2917,11 @@ public sealed class QuickRedisTransactionSync : IDisposable
     /// <summary>DISCARD：放弃事务并归还连接</summary>
     public void Discard(CancellationToken cancellationToken = default)
     {
+        if (Volatile.Read(ref _finished) != 0)
+        {
+            throw new InvalidOperationException("事务已结束，不能重复 DISCARD。");
+        }
+
         _connection.SendResultSync(RespWriter.Encode("DISCARD"), cancellationToken);
         Volatile.Write(ref _finished, 1);
     }

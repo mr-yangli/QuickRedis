@@ -40,7 +40,9 @@ public sealed partial class QuickRedisClient
     /// <summary>EXPIRE 带条件（Redis 7.0+）。</summary>
     public async ValueTask<bool> ExpireAsync(string key, TimeSpan expiry, ExpireCondition condition, CancellationToken cancellationToken = default) =>
         (await ExecuteAsync(
-            ["EXPIRE", key, ((long)expiry.TotalSeconds).ToString(CultureInfo.InvariantCulture), .. ConditionArgs(condition)],
+            // 与不带条件的 ExpireAsync 一致使用毫秒：EXPIRE 的秒精度会把 500ms 截断成 0，
+            // 而 EXPIRE key 0 会立即删除键。
+            ["PEXPIRE", key, ((long)expiry.TotalMilliseconds).ToString(CultureInfo.InvariantCulture), .. ConditionArgs(condition)],
             key,
             true,
             cancellationToken)).ToBoolean();
@@ -82,6 +84,11 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("EXAT 与 PXAT 不能同时使用", nameof(options));
         }
 
+        if (options.KeepTtl && (options.ExpireAt.HasValue || options.ExpireAtMs.HasValue))
+        {
+            throw new ArgumentException("KEEPTTL 不能与 EXAT/PXAT 同时使用", nameof(options));
+        }
+
         var args = new List<RedisValueInput> { "SET", key, value };
         if (options.OnlyIfExists)
         {
@@ -117,6 +124,11 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
+        if (onlyIfNotExists && onlyIfExists)
+        {
+            throw new ArgumentException("NX 与 XX 不能同时使用", nameof(onlyIfExists));
+        }
+
         var args = new List<RedisValueInput> { "SET", key, value };
         if (expiry.HasValue)
         {

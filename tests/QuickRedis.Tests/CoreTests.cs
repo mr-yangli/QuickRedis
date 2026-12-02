@@ -135,6 +135,11 @@ public class CoreTests
         Assert.True(new RedisValue(Encoding.UTF8.GetBytes("1")).ToBoolean());
         RedisValue ok = "OK";
         Assert.Equal("OK", ok.ToString());
+
+        // Utf8Parser 默认接受前缀（"12abc" → 12）；整串必须是合法十进制才算解析成功。
+        Assert.Equal(0, new RedisValue(Encoding.UTF8.GetBytes("12abc")).ToInt64());
+        Assert.Equal(0, new RedisValue(Encoding.UTF8.GetBytes(" 12")).ToInt64());
+        Assert.False(new RedisValue(Encoding.UTF8.GetBytes("1abc")).ToBoolean());
     }
 
     [Fact]
@@ -215,6 +220,10 @@ public class CoreTests
         // maxPoolSize=0 以前靠 SemaphoreSlim 抛看不懂的构造异常
         Assert.Throws<ArgumentOutOfRangeException>(() => RedisEndPoint.Parse("127.0.0.1:6379,maxPoolSize=0"));
         Assert.Throws<ArgumentOutOfRangeException>(() => RedisEndPoint.Parse("127.0.0.1:6379,minPoolSize=2,maxPoolSize=1"));
+
+        // 全是分隔符：Split 后没有任何片段，不能直接索引 segments[0]
+        Assert.Throws<FormatException>(() => RedisEndPoint.Parse(",,,"));
+        Assert.Throws<FormatException>(() => RedisEndPoint.Parse(" , , "));
     }
 
     [Fact]
@@ -230,13 +239,68 @@ public class CoreTests
     }
 
     [Fact]
+    public void value_input_equality_and_hash_are_representation_agnostic()
+    {
+        RedisValueInput fromString = "abc";
+        RedisValueInput fromChars = "abc".AsMemory();
+        RedisValueInput fromBytes = Encoding.UTF8.GetBytes("abc");
+
+        Assert.Equal(fromString, fromChars);
+        Assert.Equal(fromString, fromBytes);
+        Assert.Equal(fromChars, fromBytes);
+        Assert.Equal(fromString.GetHashCode(), fromChars.GetHashCode());
+        Assert.Equal(fromString.GetHashCode(), fromBytes.GetHashCode());
+
+        Assert.NotEqual(fromString, (RedisValueInput)"abd");
+        Assert.NotEqual(fromString, (RedisValueInput)Encoding.UTF8.GetBytes("ab"));
+        Assert.NotEqual(RedisValueInput.Empty, (RedisValueInput)"");
+
+        // 超过栈缓冲阈值（256 字节）的跨表示比较与哈希。
+        string longText = new string('键', 200);
+        RedisValueInput longFromString = longText;
+        RedisValueInput longFromBytes = Encoding.UTF8.GetBytes(longText);
+        Assert.Equal(longFromString, longFromBytes);
+        Assert.Equal(longFromString.GetHashCode(), longFromBytes.GetHashCode());
+    }
+
+    [Fact]
+    public async Task set_ops_reject_empty_key_arrays()
+    {
+        await using var client = QuickRedisClient.Standalone("127.0.0.1:6379"); // 靶无关：参数校验在请求发出前抛出
+        await Assert.ThrowsAsync<ArgumentException>(async () => await client.SUnionAsync());
+        await Assert.ThrowsAsync<ArgumentException>(async () => await client.SInterAsync());
+        await Assert.ThrowsAsync<ArgumentException>(async () => await client.SDiffAsync());
+        await Assert.ThrowsAsync<ArgumentException>(async () => await client.PfCountAsync());
+        Assert.Throws<ArgumentException>(() => client.Sync.SUnion());
+        Assert.Throws<ArgumentException>(() => client.Sync.SInter());
+        Assert.Throws<ArgumentException>(() => client.Sync.SDiff());
+        Assert.Throws<ArgumentException>(() => client.Sync.PfCount());
+    }
+
+    [Fact]
     public async Task set_rejects_keepTtl_conflicts()
     {
         await using var client = QuickRedisClient.Standalone("127.0.0.1:6379"); // 靶无关：参数校验在请求发出前抛出
         await Assert.ThrowsAsync<ArgumentException>(() =>
             client.SetAsync("k", "v", TimeSpan.FromSeconds(1), keepTtl: true).AsTask());
+
+        // NX/XX 与 KEEPTTL 在 Redis 7.4 的 SET 解析器里是合法组合，只拒绝 KEEPTTL 与过期时间共存。
+        // 传已取消的令牌：校验若通过，得到的应是取消/连接异常而不是 ArgumentException。
+        Exception notValidation = await Assert.ThrowsAnyAsync<Exception>(() =>
+            client.SetAsync("k", "v", onlyIfNotExists: true, keepTtl: true, cancellationToken: new CancellationToken(canceled: true)).AsTask());
+        Assert.IsNotType<ArgumentException>(notValidation);
+    }
+
+    [Fact]
+    public async Task set_options_and_set_get_reject_conflicting_flags_before_io()
+    {
+        await using var client = QuickRedisClient.Standalone("127.0.0.1:6379"); // 靶无关：参数校验在请求发出前抛出
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            client.SetAsync("k", "v", onlyIfNotExists: true, keepTtl: true).AsTask());
+            client.SetAsync("k", "v", new SetOptions(KeepTtl: true, ExpireAt: DateTimeOffset.UtcNow)).AsTask());
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.SetAsync("k", "v", new SetOptions(KeepTtl: true, ExpireAtMs: 1)).AsTask());
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.SetGetAsync("k", "v", onlyIfNotExists: true, onlyIfExists: true).AsTask());
     }
 
     [Fact]

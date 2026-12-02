@@ -41,11 +41,17 @@ public readonly struct RedisValue
     public override string ToString() => _bytes is null ? string.Empty : Encoding.UTF8.GetString(_bytes);
 
     /// <summary>
-    /// 按十进制解析为 long；解析失败返回 0。
+    /// 按十进制解析为 long；解析失败或含尾随字符返回 0。
     /// 直接从字节解析，避免每次 ToString() 的 UTF-8 字符串分配（热路径）。
     /// </summary>
-    public long ToInt64() =>
-        Utf8Parser.TryParse(AsSpan, out long value, out _) ? value : 0;
+    public long ToInt64()
+    {
+        ReadOnlySpan<byte> span = AsSpan;
+        // Utf8Parser 只要求前缀可解析（"12abc" 会得到 12），必须消费完整个 span 才算成功。
+        return Utf8Parser.TryParse(span, out long value, out int consumed) && consumed == span.Length
+            ? value
+            : 0;
+    }
 
     /// <summary>按整数/OK/PONG/QUEUED 判定真假</summary>
     public bool ToBoolean() =>

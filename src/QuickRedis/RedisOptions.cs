@@ -138,6 +138,12 @@ public sealed record RedisEndPoint(
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
 
         string[] segments = connectionString.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (segments.Length == 0)
+        {
+            // 例如 ",,,"：全是分隔符，Split 后没有任何片段，直接索引会得到 IndexOutOfRangeException。
+            throw new FormatException($"连接串 \"{connectionString}\" 缺少主机段");
+        }
+
         (string host, int port) = ParseHostPort(segments[0]);
 
         string? password = null, user = null, clientName = null;

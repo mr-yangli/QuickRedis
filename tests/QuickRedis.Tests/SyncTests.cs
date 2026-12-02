@@ -146,6 +146,33 @@ public class SyncTests
     }
 
     [Fact]
+    public async Task sync_transaction_rejects_queue_and_second_exec_after_finish()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(Connection);
+        ISyncRedisClient sync = client.Sync;
+        string counter = K("txonce");
+        try
+        {
+            using var tx = sync.BeginTransaction();
+            tx.QueueIncr(counter);
+            RedisValue[]? results = tx.Exec();
+            Assert.NotNull(results);
+            Assert.Equal("1", results![0].ToString());
+
+            Assert.Throws<InvalidOperationException>(() => { tx.QueueIncr(counter); });
+            Assert.Throws<InvalidOperationException>(() => tx.Exec());
+            Assert.Throws<InvalidOperationException>(() => tx.Discard());
+
+            Assert.Equal(1, sync.Get(counter).ToInt64());
+        }
+        finally
+        {
+            sync.Del(counter);
+        }
+    }
+
+    [Fact]
     public async Task sync_transaction_watch_aborts_on_concurrent_modification()
     {
         await RedisTestServer.SkipUnlessAvailableAsync();

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net.Sockets;
 using System.Text;
 using QuickRedis.Internal;
 
@@ -226,8 +227,15 @@ public sealed partial class QuickRedisClient
         (await ExecuteAsync(["PFADD", key, .. elements], key, true)).ToInt64();
 
     /// <summary>PFCOUNT：估算基数</summary>
-    public async ValueTask<long> PfCountAsync(params string[] keys) =>
-        (await ExecuteAsync(["PFCOUNT", .. keys], keys[0])).ToInt64();
+    public async ValueTask<long> PfCountAsync(params string[] keys)
+    {
+        if (keys.Length == 0)
+        {
+            throw new ArgumentException("至少需要一个 key", nameof(keys));
+        }
+
+        return (await ExecuteAsync(["PFCOUNT", .. keys], keys[0])).ToInt64();
+    }
 
     /// <summary>PFMERGE：合并多个 HyperLogLog</summary>
     public async ValueTask<bool> PfMergeAsync(string destination, params string[] sources) =>
@@ -452,6 +460,7 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
+        ThrowIfDisposed();
         if (commands.Count == 0)
         {
             return [];
@@ -465,38 +474,74 @@ public sealed partial class QuickRedisClient
         byte[] batch = RespWriter.EncodeBatch(commands);
         for (int attempt = 0; attempt < 4; attempt++)
         {
-            RedisConnectionPool pool = await _router.ResolveAsync(true, slot, cancellationToken);
-            RedisConnection connection = await pool.RentAsync(cancellationToken);
+            RedisConnectionPool? pool = null;
+            RedisConnection? connection = null;
             try
             {
+                // 解析与租用也放进 try：故障切换期间旧池可能已被释放（ODE），
+                // 新建连接也可能抛 SocketException/EndOfStreamException，这些都应走重试而不是直接冒泡。
+                pool = await _router.ResolveAsync(true, slot, cancellationToken);
+                connection = await pool.RentAsync(cancellationToken);
                 return await connection.SendPipelineResultsAsync(batch, commands.Count, cancellationToken);
+            }
+            catch (RedisServerException ex) when (
+                attempt == 0
+                && TryParseRedirect(ex.RedisMessage, out char kind, out int redirectedSlot, out string endpoint)
+                && kind == 'M'
+            )
+            {
+                // 槽位缓存过期：刷新拓扑后整批重试。MOVED 表示该槽的命令未被目标节点执行，
+                // 同一槽管道的重发不会产生副作用；跨槽管道本身违反“同一路由节点”的约定。
+                await _router.HandleRedirectAsync(new RedisRedirectException(kind, redirectedSlot, endpoint), cancellationToken);
+                slot = redirectedSlot;
+                continue;
             }
             catch (RedisServerException)
             {
                 // 错误回复已完整读取，连接健康：直接抛给调用方（与多路复用语义一致）。
                 throw;
             }
-            catch (EndOfStreamException)
+            catch (Exception ex) when (connection is null && ex is EndOfStreamException or ObjectDisposedException or TimeoutException)
             {
-                await connection.DisposeAsync();
+                // 尚未租到连接，命令一个字节都没写出：重试安全，不受写重发开关限制。
+                continue;
+            }
+            catch (Exception ex) when (ex is EndOfStreamException or ObjectDisposedException)
+            {
+                if (connection is not null)
+                {
+                    await connection.DisposeAsync();
+                }
 
                 // 整批管道按写处理：批内可能含 INCR/LPUSH，重发即可能二次生效。
                 if (!MayResendOnDisconnect(true))
                 {
-                    throw WriteRetrySuppressed(new EndOfStreamException());
+                    throw WriteRetrySuppressed(ex);
                 }
 
+                continue;
+            }
+            catch (SocketException) when (connection is null)
+            {
+                // 连接建立阶段失败，尚未写出任何字节：换节点/重连重试是安全的。
                 continue;
             }
             catch
             {
                 // 取消/解析异常可能留下半条未读回复：必须丢弃连接，不能带回连接池。
-                await connection.DisposeAsync();
+                if (connection is not null)
+                {
+                    await connection.DisposeAsync();
+                }
+
                 throw;
             }
             finally
             {
-                await pool.ReturnAsync(connection);
+                if (connection is not null)
+                {
+                    await pool!.ReturnAsync(connection);
+                }
             }
         }
 

@@ -46,6 +46,7 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken
     )
     {
+        ThrowIfDisposed();
         byte[] encoded = RespWriter.Encode(command);
         string? result = null;
         foreach (RedisConnectionPool pool in await _router.ResolveAllMastersAsync(cancellationToken))

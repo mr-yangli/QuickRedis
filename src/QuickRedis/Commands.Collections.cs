@@ -111,6 +111,11 @@ public sealed partial class QuickRedisClient
     /// <summary>SUNION：并集</summary>
     public async ValueTask<RedisValue[]> SUnionAsync(params string[] keys)
     {
+        if (keys.Length == 0)
+        {
+            throw new ArgumentException("至少需要一个 key", nameof(keys));
+        }
+
         RedisResult result = await ExecuteResultAsync(["SUNION", .. keys], keys[0]);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
@@ -118,6 +123,11 @@ public sealed partial class QuickRedisClient
     /// <summary>SINTER：交集</summary>
     public async ValueTask<RedisValue[]> SInterAsync(params string[] keys)
     {
+        if (keys.Length == 0)
+        {
+            throw new ArgumentException("至少需要一个 key", nameof(keys));
+        }
+
         RedisResult result = await ExecuteResultAsync(["SINTER", .. keys], keys[0]);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }
@@ -125,6 +135,11 @@ public sealed partial class QuickRedisClient
     /// <summary>SDIFF：差集</summary>
     public async ValueTask<RedisValue[]> SDiffAsync(params string[] keys)
     {
+        if (keys.Length == 0)
+        {
+            throw new ArgumentException("至少需要一个 key", nameof(keys));
+        }
+
         RedisResult result = await ExecuteResultAsync(["SDIFF", .. keys], keys[0]);
         return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
     }

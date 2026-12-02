@@ -15,6 +15,7 @@ public sealed partial class QuickRedisClient
     /// </summary>
     public async ValueTask<QuickRedisTransaction> BeginTransactionAsync(IEnumerable<string> watchKeys, CancellationToken cancellationToken = default)
     {
+        ThrowIfDisposed();
         string[] keys = watchKeys.ToArray();
         RedisConnectionPool pool = await _router.ResolveAsync(true, keys.Length > 0 ? RedisSlotOf(keys[0]) : 0, cancellationToken);
         RedisConnection connection = await pool.RentAsync(cancellationToken);
@@ -58,6 +59,7 @@ public sealed class QuickRedisTransaction : IAsyncDisposable
     private readonly List<byte[]> _commands = [];
     private int _disposed;
     private int _finished;
+    private int _execAttempted;
 
     internal QuickRedisTransaction(RedisConnection connection, RedisConnectionPool pool)
     {
@@ -65,10 +67,25 @@ public sealed class QuickRedisTransaction : IAsyncDisposable
         _pool = pool;
     }
 
+    /// <summary>事务已 Exec/Discard 后禁止继续入队或重试执行。</summary>
+    private void ThrowIfFinished()
+    {
+        if (Volatile.Read(ref _finished) != 0)
+        {
+            throw new InvalidOperationException("事务已结束，不能再入队或执行；请重新开启事务。");
+        }
+
+        if (Volatile.Read(ref _execAttempted) != 0)
+        {
+            throw new InvalidOperationException("事务已执行过，请重新开启事务。");
+        }
+    }
+
     /// <summary>把命令入队到已开启的事务</summary>
     public QuickRedisTransaction Queue(string[] arguments)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ThrowIfFinished();
         _commands.Add(RespWriter.Encode(arguments));
         return this;
     }
@@ -95,12 +112,16 @@ public sealed class QuickRedisTransaction : IAsyncDisposable
     public async ValueTask<RedisValue[]?> ExecAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ThrowIfFinished();
         if (_commands.Count == 0)
         {
             await DiscardAsync(cancellationToken);
             return [];
         }
 
+        // 标记“已尝试执行”：Exec 失败后 MULTI 状态可能仍在，允许 Dispose/Discard 清场，
+        // 但禁止再次 Exec——重发同一批命令会在没有 MULTI 的情况下逐条真实执行，造成重复副作用。
+        Volatile.Write(ref _execAttempted, 1);
         RedisResult[] queued = await _connection.SendPipelineResultsAsync(_commands, cancellationToken);
         foreach (RedisResult item in queued)
         {
@@ -120,6 +141,11 @@ public sealed class QuickRedisTransaction : IAsyncDisposable
     /// <summary>DISCARD：放弃事务并归还连接</summary>
     public async ValueTask DiscardAsync(CancellationToken cancellationToken = default)
     {
+        if (Volatile.Read(ref _finished) != 0)
+        {
+            throw new InvalidOperationException("事务已结束，不能重复 DISCARD。");
+        }
+
         await _connection.SendResultAsync(RespWriter.Encode("DISCARD"), cancellationToken);
         Volatile.Write(ref _finished, 1);
     }

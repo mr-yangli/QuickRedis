@@ -802,6 +802,34 @@ public class CommandTests
     }
 
     [Fact]
+    public async Task transaction_rejects_queue_and_second_exec_after_finish()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.SingleConnection);
+        string counter = K("tx:once");
+        try
+        {
+            await using QuickRedisTransaction tx = await client.BeginTransactionAsync();
+            tx.QueueIncr(counter);
+            RedisValue[]? results = await tx.ExecAsync();
+            Assert.NotNull(results);
+            Assert.Equal("1", results![0].ToString());
+
+            Assert.Throws<InvalidOperationException>(() => { tx.QueueIncr(counter); });
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await tx.ExecAsync());
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await tx.DiscardAsync());
+
+            // 第二次 Exec 若真的重发命令，计数会变成 2。
+            Assert.Equal("1", (await client.GetAsync(counter)).ToString());
+            Assert.True(await client.PingAsync());
+        }
+        finally
+        {
+            await client.DelAsync(counter);
+        }
+    }
+
+    [Fact]
     public async Task hash_sync_helpers_roundtrip_without_multiplexed_reader()
     {
         await RedisTestServer.SkipUnlessAvailableAsync();

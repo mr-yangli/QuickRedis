@@ -23,9 +23,10 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        if (keepTtl && (expiry.HasValue || onlyIfNotExists))
+        if (keepTtl && expiry.HasValue)
         {
-            throw new ArgumentException("KEEPTTL 不能与过期时间或 NX 同时使用", nameof(keepTtl));
+            // Redis 允许 NX/XX 与 KEEPTTL 组合，只拒绝 KEEPTTL 与 EX/PX/EXAT/PXAT 同时出现。
+            throw new ArgumentException("KEEPTTL 不能与过期时间同时使用", nameof(keepTtl));
         }
 
         var args = new List<RedisValueInput> { "SET", key, value };

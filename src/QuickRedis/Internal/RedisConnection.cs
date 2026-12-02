@@ -698,14 +698,27 @@ internal sealed class RedisConnection : IAsyncDisposable
     private void FailAll(Exception exception)
     {
         _fault ??= exception;
-        while (_pending.TryDequeue(out PendingCommand? pending))
-        {
-            pending.TrySetException(exception);
-        }
 
+        // 必须在 _enqueueLock 内重新排空 _pending：入队方是在同一把锁里先
+        // ThrowIfFaulted 再 Enqueue 的。若只在锁外排空，一条刚通过故障检查、
+        // 尚未入队的命令会在排空之后才进入队列，之后再也没有读者/写者完成它，
+        // 调用方将永久等待。锁内排空保证“通过检查的入队”要么已经入队并被取走，
+        // 要么之后看到 _fault 直接失败。
+        List<PendingCommand> failed = [];
         lock (_enqueueLock)
         {
+            while (_pending.TryDequeue(out PendingCommand? pending))
+            {
+                failed.Add(pending);
+            }
+
             ReturnUnsentBuffersLocked();
+        }
+
+        // 完成动作放到锁外，避免用户续体在持锁时同步执行。
+        foreach (PendingCommand pending in failed)
+        {
+            pending.TrySetException(exception);
         }
     }
 
@@ -799,6 +812,14 @@ internal sealed class RedisConnection : IAsyncDisposable
 
             return results;
         }
+        catch (Exception ex) when (ex is not RedisServerException)
+        {
+            // 写一半或读一半失败时，连接字节流可能已错帧（例如取消发生在读完部分
+            // QUEUED 回复之后）。必须与 SendResult* 一样判死连接，否则事务 Dispose
+            // 时的 DISCARD 会读到残留回复，把错帧连接放回池。
+            FailAll(ex);
+            throw;
+        }
         finally
         {
             _gate.Release();
@@ -860,6 +881,14 @@ internal sealed class RedisConnection : IAsyncDisposable
 
             return results;
         }
+        catch (Exception ex) when (ex is not RedisServerException)
+        {
+            // 写一半或读一半失败时，连接字节流可能已错帧（例如取消发生在读完部分
+            // QUEUED 回复之后）。必须与 SendResult* 一样判死连接，否则事务 Dispose
+            // 时的 DISCARD 会读到残留回复，把错帧连接放回池。
+            FailAll(ex);
+            throw;
+        }
         finally
         {
             _gate.Release();
@@ -892,6 +921,14 @@ internal sealed class RedisConnection : IAsyncDisposable
             }
 
             return results;
+        }
+        catch (Exception ex) when (ex is not RedisServerException)
+        {
+            // 写一半或读一半失败时，连接字节流可能已错帧（例如取消发生在读完部分
+            // QUEUED 回复之后）。必须与 SendResult* 一样判死连接，否则事务 Dispose
+            // 时的 DISCARD 会读到残留回复，把错帧连接放回池。
+            FailAll(ex);
+            throw;
         }
         finally
         {
@@ -930,6 +967,14 @@ internal sealed class RedisConnection : IAsyncDisposable
             }
 
             return results;
+        }
+        catch (Exception ex) when (ex is not RedisServerException)
+        {
+            // 写一半或读一半失败时，连接字节流可能已错帧（例如取消发生在读完部分
+            // QUEUED 回复之后）。必须与 SendResult* 一样判死连接，否则事务 Dispose
+            // 时的 DISCARD 会读到残留回复，把错帧连接放回池。
+            FailAll(ex);
+            throw;
         }
         finally
         {
@@ -1140,6 +1185,7 @@ internal sealed class RedisConnection : IAsyncDisposable
         private const int MaxPooled = 1024;
         private static int _pooled;
 
+        private readonly Lock _sync = new();
         private ManualResetValueTaskSourceCore<RedisResult> _core;
         private int _completed;
         private bool _canceled;
@@ -1189,17 +1235,23 @@ internal sealed class RedisConnection : IAsyncDisposable
 
         public void TrySetCanceled(int generation)
         {
-            if (generation != Volatile.Read(ref _generation))
+            // 代际判断与 _completed 抢占必须和 ResetForLease 的代际递增互斥。
+            // 否则回调可能在“判断通过”之后被抢占，期间对象完成、回池、被新命令租走，
+            // 回调恢复后就会把新租约误判为取消。
+            lock (_sync)
             {
-                return;
-            }
+                if (generation != _generation)
+                {
+                    return;
+                }
 
-            if (Interlocked.Exchange(ref _completed, 1) == 0)
-            {
-                // ManualResetValueTaskSourceCore 没有 SetCanceled：用 OCE 表达取消，await 侧语义一致。
-                // 取消完成的对象不入池（否则迟到取消与新租约竞态），交由 GC 回收。
-                _canceled = true;
-                _core.SetException(new OperationCanceledException());
+                if (Interlocked.Exchange(ref _completed, 1) == 0)
+                {
+                    // ManualResetValueTaskSourceCore 没有 SetCanceled：用 OCE 表达取消，await 侧语义一致。
+                    // 取消完成的对象不入池（否则迟到取消与新租约竞态），交由 GC 回收。
+                    _canceled = true;
+                    _core.SetException(new OperationCanceledException());
+                }
             }
         }
 
@@ -1223,15 +1275,16 @@ internal sealed class RedisConnection : IAsyncDisposable
 
         private void ResetForLease(bool runContinuationsAsynchronously)
         {
-            // 代际必须**先于**其它字段对新读者可见：迟到的取消回调按 Volatile.Read(_generation)
-            // 判代、再用 Interlocked 抢占 _completed。两次普通写在弱序架构（ARM64）上可以颠倒可见，
-            // 于是"上一代"的取消可能命中刚复用的对象——正是这个代际号本该挡住的事。
-            // Volatile.Write 自带 release 语义，后续写入不会被重排到它之前；x86 上零额外成本。
-            Volatile.Write(ref _generation, _generation + 1);
-            _completed = 0;
-            _canceled = false;
-            _core.Reset();
-            _core.RunContinuationsAsynchronously = runContinuationsAsynchronously;
+            // 与 TrySetCanceled 共用 _sync：代际递增、_completed 复位和 core 复位必须
+            // 对取消回调原子可见，避免“旧回调判断通过后，对象已被新租约复用”的窗口。
+            lock (_sync)
+            {
+                _generation++;
+                _completed = 0;
+                _canceled = false;
+                _core.Reset();
+                _core.RunContinuationsAsynchronously = runContinuationsAsynchronously;
+            }
         }
 
         RedisResult IValueTaskSource<RedisResult>.GetResult(short token)
@@ -1501,9 +1554,13 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
 
     public RedisConnection RentSync(CancellationToken cancellationToken = default)
     {
+        // 池被拓扑刷新替换后不能再新建到旧端点的连接：调用方会捕获 ODE 并重新解析。
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         _limiter.Wait(cancellationToken);
         try
         {
+            // 等许可期间池可能被释放，拿到许可后必须再确认一次。
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (_idleExclusive.TryTake(out RedisConnection? connection))
             {
                 if (connection.IsConnected)
@@ -1555,12 +1612,16 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
 
     public async ValueTask<RedisConnection> RentAsync(CancellationToken cancellationToken = default)
     {
+        // 池被拓扑刷新替换后不能再新建到旧端点的连接：调用方会捕获 ODE 并重新解析。
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (!_limiter.Wait(0, cancellationToken))
         {
             await _limiter.WaitAsync(cancellationToken);
         }
         try
         {
+            // 等许可期间池可能被释放，拿到许可后必须再确认一次。
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (_idleExclusive.TryTake(out RedisConnection? connection))
             {
                 if (connection.IsConnected)

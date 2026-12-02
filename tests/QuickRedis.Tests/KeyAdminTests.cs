@@ -32,6 +32,13 @@ public class KeyAdminTests
             Assert.False(await client.ExpireAsync(key, TimeSpan.FromSeconds(500), ExpireCondition.LessThan));
             Assert.True(client.Sync.Expire(key, TimeSpan.FromSeconds(60), ExpireCondition.OnlyIfHasTtl));
 
+            // 亚秒 TTL 必须按毫秒下发：按秒截断时 500ms 会变成 EXPIRE 0 直接删键。
+            Assert.True(await client.ExpireAsync(key, TimeSpan.FromMilliseconds(1500), ExpireCondition.OnlyIfHasTtl));
+            long pttlMs = await client.PTtlAsync(key);
+            Assert.True(pttlMs is > 0 and <= 1500, $"PTTL 应约 1.5s，实际 {pttlMs}");
+            Assert.True(await client.ExistsAsync(key));
+            Assert.True(client.Sync.Expire(key, TimeSpan.FromMilliseconds(1500), ExpireCondition.OnlyIfHasTtl));
+
             long ttl = await client.TtlAsync(key);
             Assert.True(ttl is > 0 and <= 60, $"TTL 应约 60s，实际 {ttl}");
 
@@ -80,13 +87,21 @@ public class KeyAdminTests
             Assert.Equal("v6", client.Sync.SetGet(key, "v7").ToString());
             Assert.True((await client.SetGetAsync(K("setopt-new"), "first")).IsNull);
 
+            // NX + KEEPTTL 是合法组合（KEEPTTL 只与 EX/PX/EXAT/PXAT 互斥）。
+            Assert.True(await client.SetAsync(K("setopt-nx-ttl"), "nx", onlyIfNotExists: true, keepTtl: true));
+
             await Assert.ThrowsAsync<ArgumentException>(async () =>
                 await client.SetAsync(key, "x", new SetOptions(ExpireAt: DateTimeOffset.UtcNow, ExpireAtMs: 1)));
+            await Assert.ThrowsAsync<ArgumentException>(async () =>
+                await client.SetAsync(key, "x", new SetOptions(KeepTtl: true, ExpireAt: DateTimeOffset.UtcNow)));
+            await Assert.ThrowsAsync<ArgumentException>(async () =>
+                await client.SetGetAsync(key, "x", onlyIfNotExists: true, onlyIfExists: true));
         }
         finally
         {
             await client.DelAsync(key);
             await client.DelAsync(K("setopt-new"));
+            await client.DelAsync(K("setopt-nx-ttl"));
         }
     }
 
