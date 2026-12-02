@@ -16,8 +16,17 @@
     <!-- 库工程要求公开成员全部带 XML 注释（CS1591 不再屏蔽）；测试/基准工程在各自 props 里关闭 -->
     <InvariantGlobalization>false</InvariantGlobalization>
 
-    <Version>10.4.0</Version>
+    <Version>10.4.1</Version>
     <PackageReadmeFile>quickredis-usage.md</PackageReadmeFile>
+    <!--
+      包内发布说明（NuGet 页面与 IDE 更新提示都会显示）。
+      这里刻意只放"版本锚定的一句摘要 + 完整记录链接"，不复制 CHANGELOG 正文：
+      正文有两百行，塞进 nuspec 会让包体积与页面都变噪声，而且两份文字必然互相漂移。
+      三处一致（props 的 Version、CHANGELOG 顶部小节、这段文字里的版本号）由
+      DocConsistencyTests.package_metadata_matches_changelog 把关，之前正是因为没有这道闸，
+      10.4.0 及以前的包根本没有 Release Notes 栏。
+    -->
+    <PackageReleaseNotes>10.4.1 包元数据补丁：补上 PackageReleaseNotes（此前发布的包在 NuGet 页面上没有"Release Notes"栏）。行为与 API 与 10.4.0 完全一致：哨兵/集群故障切换自愈、入队-编码顺序的 P0 修复、分片订阅、逐节点脚本预加载、AOT 冒烟真跑编解码等都在 10.4.0 已完成。完整变更记录见 https://github.com/mr-yangli/QuickRedis/blob/main/CHANGELOG.md</PackageReleaseNotes>
     <PackageTags>redis;client;connection;high-performance;aot;sentinel;cluster</PackageTags>
   </PropertyGroup>
 

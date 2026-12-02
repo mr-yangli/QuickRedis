@@ -18,6 +18,35 @@ public class DocConsistencyTests
     private static readonly Regex BookCount = new(@"分 (\d+) 册", RegexOptions.Compiled);
     private static readonly Regex ReadmeRun = new(@"本机 (\d+) 例：(\d+) 通过 / (\d+) 跳过", RegexOptions.Compiled);
     private static readonly Regex ChangelogCounts = new(@"加上既有各册共 (\d+) 例.*?本机 (\d+) 过 / (\d+) 跳，7\.4\.9 全 (\d+) 过", RegexOptions.Compiled | RegexOptions.Singleline);
+    private static readonly Regex PropsVersion = new(@"<Version>([0-9][0-9A-Za-z.\-]*)</Version>", RegexOptions.Compiled);
+    private static readonly Regex ChangelogTop = new(@"^##\s+([0-9][0-9A-Za-z.\-]*)", RegexOptions.Compiled | RegexOptions.Multiline);
+    private static readonly Regex ReleaseNotes = new(@"<PackageReleaseNotes>(.*?)</PackageReleaseNotes>", RegexOptions.Compiled | RegexOptions.Singleline);
+
+    /// <summary>
+    /// 发布元数据一致性：props 的 Version、CHANGELOG 顶部小节、包内发布说明三处必须指向同一版本。
+    /// 10.4.0 发布后复查发现包根本没有 Release Notes 栏——缺的就是这道闸。
+    /// </summary>
+    [Fact]
+    public void package_metadata_matches_changelog()
+    {
+        string root = FindRepoRoot();
+        string props = ReadDoc(root, "Directory.Build.props");
+        string changelog = ReadDoc(root, "CHANGELOG.md");
+
+        string current = Single(PropsVersion, props, "Directory.Build.props", "<Version>x.y.z</Version>").Groups[1].Value;
+
+        // 顶部小节 = 第一个 ## 版本头（历史版本头有 10 来个，不能按唯一性要求）；
+        // 但要保证同一版本不会在两个小节里出现（复制粘贴 CHANGELOG 的典型后果）。
+        MatchCollection sections = ChangelogTop.Matches(changelog);
+        Assert.True(sections.Count > 0, "CHANGELOG 没有任何版本小节");
+        Assert.Equal(current, sections[0].Groups[1].Value);
+        Assert.Equal(1, sections.Cast<Match>().Count(m => m.Groups[1].Value == current));
+
+        string text = Single(ReleaseNotes, props, "Directory.Build.props", "<PackageReleaseNotes>").Groups[1].Value.Trim();
+        Assert.True(text.Length >= 80, $"包内发布说明过短（{text.Length} 字），等于没写");
+        Assert.Contains(current, text, StringComparison.Ordinal);
+        Assert.Contains("CHANGELOG.md", text, StringComparison.Ordinal);
+    }
 
     /// <summary>
     /// 哨兵故障切换演练册要关停节点，只在 run-sentinel-tests.ps1 -Drill 的一次性靶上运行；
@@ -39,7 +68,9 @@ public class DocConsistencyTests
 
         string readme = ReadDoc(root, "README.md");
         string usage = ReadDoc(root, "docs/quickredis-usage.md");
-        string changelog = CurrentSection(ReadDoc(root, "CHANGELOG.md"));
+        // 数量口径扫全文（而不是只看顶部小节）：版本 bump 后顶部小节会变成"本补丁版"，
+        // 只查顶部就会漏掉真正的数字段；Single() 同时保证全文只有一处该口径句。
+        string changelog = ReadDoc(root, "CHANGELOG.md");
 
         Match usageMatch = Single(UsageCounts, usage, "使用文档", "共 N 个测试方法（xunit.v3，双 TFM 跑满 N 例）");
         Assert.Equal(methods, int.Parse(usageMatch.Groups[1].Value, CultureInfo.InvariantCulture));
@@ -151,13 +182,5 @@ public class DocConsistencyTests
         string path = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
         Assert.True(File.Exists(path), $"文档不存在：{relative}");
         return File.ReadAllText(path, Encoding.UTF8);
-    }
-
-    private static string CurrentSection(string changelog)
-    {
-        int start = changelog.IndexOf("## ", StringComparison.Ordinal);
-        Assert.True(start >= 0, "CHANGELOG 缺少版本段落");
-        int next = changelog.IndexOf("\n## ", start + 1, StringComparison.Ordinal);
-        return next < 0 ? changelog[start..] : changelog[start..next];
     }
 }

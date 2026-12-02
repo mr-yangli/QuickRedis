@@ -1,5 +1,10 @@
 # 变更记录
 
+## 10.4.1
+
+- **包元数据补丁（无代码变化）**：`Directory.Build.props` 补上 `<PackageReleaseNotes>`，此前发布的包（含 10.4.0）在 NuGet 页面上根本没有"Release Notes"栏，IDE 的更新提示里也只有一行版本号、用户无从知道这一版修了什么。摘要里明确写出行为与 API 同 10.4.0，并指向本文件。
+- **加了三处一致的门禁**（`DocConsistencyTests.package_metadata_matches_changelog`）：`props` 里的 `Version`、CHANGELOG 顶部的版本小节、以及包内 `nuspec` 的发布说明必须指向同一个版本号——缺任何一处（比如发了新版本却忘了加 CHANGELOG 小节，或者写了小节却没同步 props）都直接编译期失败。这条正是 10.4.0 发布后复查发现的缺口。
+
 ## 10.4.0
 
 - **性能（本轮唯一有数据支撑的改动）**：多路复用路径不再让调用方等 socket 写完才把 ValueTask 交回去——调用方要的是回复（由读循环交付），等写完只是多挂两层会挂起的异步状态机；字节顺序仍由写门保证，写失败照旧由 `FailAll` 归到所有在途命令，所以本条命令拿到的错误不变。实测（同机 BDN，40 迭代）：`GetAsync` 50.6 µs / 1116 B → **45.4 µs / 1016 B**（−10% 延迟、−9% 分配），`PingAsync` 同幅，32 并发 140.0 µs / 29.9 KB → **136.7 µs / 26.8 KB**；**没有被触碰的同步面与批量路径只漂 1–3%**，作为内置对照说明收益超出机器漂移。
@@ -84,7 +89,7 @@
   - 键/过期：`ExpireCondition`（NX/XX/GT/LT）+ 四个过期命令的条件重载、`SetOptions`（XX/EXAT/PXAT/KEEPTTL）、`SetGet`、`GetEx` 的 EXAT/PXAT、`Copy` 带 DB、`Object Encoding/IdleTime/RefCount/Freq`、`Memory Usage/Doctor/Stats`、`Sort` 与 `SortStore` 拆开（`SORT … STORE` 返回计数而非数组，混在一个返回类型里会丢结果）、`SortRo`、`Lcs`/`LcsIdx`、`Wait`、`FlushAll`、`SwapDb`。
   - 集群与分片：`ScanKeys`/`ScanKeysAsync`（IAsyncEnumerable）按主节点扇出——既有 `ScanAsync` 是节点本地命令，集群下只能看到一个节点的键；`CLUSTER SLOTS/SHARDS/KEYSLOT/COUNTKEYSINSLOT/GETKEYSINSLOT/REPLICAS/MYID`，其中 COUNT/GET 走新增的按槽路由通路（节点本地命令按空键路由会随机落点、只返回该节点份额）；`SPublish`、`PUBSUB SHARDCHANNELS/SHARDNUMSUB/NUMPAT`。`SSUBSCRIBE` 需要按槽分布的常驻订阅连接，属订阅者改造，本轮未做。
   - 管理面：`SLOWLOG GET/LEN/RESET`、`ACL WHOAMI/LIST/GETUSER/CAT`、`CLIENT LIST/ID/INFO/GETREDIR/UNBLOCK`、`COMMAND COUNT/INFO`、`LATENCY LATEST/HISTORY/RESET`。
-- **测试册新增 10 册**：ClusterTests、ScriptingTests、SortedSetTests、StreamTests、ListSetTests、GeoBitFieldTests、KeyAdminTests、AdminTests、DisconnectRetryTests，加上既有各册共 388 例；本机 Windows 5.0.14 与 LAN 7.4.9 双靶验证，高版本命令按服务器版本动态跳过（本机 316 过 / 72 跳，7.4.9 全 192 过，哨兵演练册 2 例只在 -Drill 一次性靶上跑）。新增 `DocConsistencyTests` 把 README / 使用文档 / 本版变更说明里的测试数量与反射发现数对账（此前 314 / 322 / 346 三套数字并存），并要求写死地址的用例就地标注「靶无关」——否则 QUICKREDIS_TEST_CONNECTION 指到别处时跳过判断与被测服务器会分叉。
+- **测试册新增 10 册**：ClusterTests、ScriptingTests、SortedSetTests、StreamTests、ListSetTests、GeoBitFieldTests、KeyAdminTests、AdminTests、DisconnectRetryTests，加上既有各册共 390 例；本机 Windows 5.0.14 与 LAN 7.4.9 双靶验证，高版本命令按服务器版本动态跳过（本机 318 过 / 72 跳，7.4.9 全 193 过，哨兵演练册 2 例只在 -Drill 一次性靶上跑）。新增 `DocConsistencyTests` 把 README / 使用文档 / 本版变更说明里的测试数量与反射发现数对账（此前 314 / 322 / 346 三套数字并存），并要求写死地址的用例就地标注「靶无关」——否则 QUICKREDIS_TEST_CONNECTION 指到别处时跳过判断与被测服务器会分叉。
 - **哨兵与主从路径补覆盖**：此前 0 测试。新增 `SentinelTests`（主节点发现、写入落到真主——用直连同库核对、副本被发现、同步面走通、缺 masterName/哨兵节点时构造期报错）与 `MasterReplicaTests`（写落主池、读轮询到副本池——副本上可见复制后的值、无副本时读回退主池、多键命令）；`MasterReplicaRouter` / `SentinelRouter` 增加只读诊断访问器 `PrimaryPool` / `ReplicaPools` 作为读路由证据，不在热路径加计数器。一键靶脚本 `scripts/run-sentinel-tests.ps1`（起副本 6380 + 哨兵 26379，`-Stop` 只关自己拉起的节点）与 `scripts/run-cluster-tests.ps1`（起三主集群 7001-7003）。真实故障切换演练需关停主节点、会影响同靶其它用例，未纳入常规册，已写进"已知限制"。
 
 ## 10.3.1
