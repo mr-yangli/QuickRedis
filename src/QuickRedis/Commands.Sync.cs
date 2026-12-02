@@ -2896,8 +2896,13 @@ public sealed class QuickRedisTransactionSync : IDisposable
             return [];
         }
 
-        // 标记“已尝试执行”：失败后允许 Discard/Dispose 清场，但禁止重试 Exec。
-        Volatile.Write(ref _execAttempted, 1);
+        // 原子抢占"已尝试执行"闩锁（判读与置位一步完成，并发双 Exec 只有一个能进）：
+        // 失败后允许 Discard/Dispose 清场，但禁止重试 Exec。
+        if (Interlocked.CompareExchange(ref _execAttempted, 1, 0) != 0)
+        {
+            throw new InvalidOperationException("事务已执行过，请重新开启事务。");
+        }
+
         RedisResult[] queued = _connection.SendPipelineResultsSync(_commands, cancellationToken);
         foreach (RedisResult item in queued)
         {

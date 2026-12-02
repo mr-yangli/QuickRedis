@@ -26,7 +26,7 @@
       DocConsistencyTests.package_metadata_matches_changelog 把关，之前正是因为没有这道闸，
       10.4.0 及以前的包根本没有 Release Notes 栏。
     -->
-    <PackageReleaseNotes>10.4.2 正确性补丁版：修多路复用故障清退的永久等待窗口与取消回调的代际竞争；独占/管道路径写一半失败一律判死连接；池释放与连接建立失败纳入重试面；RedisValue.ToInt64 改严格全串解析；RedisValueInput 相等与哈希改跨表示一致；条件 Expire 改按毫秒下发；SET 参数校验对齐服务器真语法；事务结束后拒绝重放。完整变更记录见 https://github.com/mr-yangli/QuickRedis/blob/main/CHANGELOG.md</PackageReleaseNotes>
+    <PackageReleaseNotes>10.4.2 正确性 + 热路径分配：修多路复用故障清退的永久等待窗口与取消回调的代际竞争；独占/管道路径写一半失败一律判死连接；池释放与连接建立失败纳入重试面；RedisValue.ToInt64 改严格全串解析；RedisValueInput 相等与哈希改跨表示一致；条件 Expire 改按毫秒下发；SET 参数校验对齐服务器真语法；事务结束后防重放（原子闩锁）；多路复用命令面改尾返回 + 写出段 scratch 复用（net10 单命令分配实测 −256 B/调用，net11 −8 B 并少一层续体接续）。完整变更记录见 https://github.com/mr-yangli/QuickRedis/blob/main/CHANGELOG.md</PackageReleaseNotes>
     <PackageTags>redis;client;connection;high-performance;aot;sentinel;cluster</PackageTags>
   </PropertyGroup>
 

@@ -21,6 +21,9 @@ internal sealed class RedisConnection : IAsyncDisposable
     private readonly object _enqueueLock = new();
     private readonly ConcurrentQueue<PendingCommand> _pending = [];
     private readonly Queue<WriteSegment> _unsent = new();
+    // DrainAndWrite 的段落快照复用缓冲：写门保证同一时刻只有一个写者，数组天然独占；
+    // 槽位在写完后统一清掉，不能让 scratch 攥着已归还 ArrayPool 的缓冲引用。
+    private WriteSegment[] _drainScratch = [];
     // 共享写缓冲：多路复用路径的命令在入队锁内直接编码进这块缓冲（同 SE.Redis 模型），
     // 缓冲段落化后一次写出——消除每命令 byte[] 与写循环合并拷贝。
     private byte[]? _accumBuffer;
@@ -523,15 +526,23 @@ internal sealed class RedisConnection : IAsyncDisposable
     private async ValueTask DrainAndWriteAsync()
     {
         WriteSegment[] segments;
+        int count;
         lock (_enqueueLock)
         {
             FlushAccumulatedLocked();
-            if (_unsent.Count == 0)
+            count = _unsent.Count;
+            if (count == 0)
             {
                 return;
             }
 
-            segments = new WriteSegment[_unsent.Count];
+            segments = _drainScratch;
+            if (segments.Length < count)
+            {
+                segments = new WriteSegment[Math.Max(count, segments.Length == 0 ? 16 : segments.Length * 2)];
+                _drainScratch = segments;
+            }
+
             int index = 0;
             while (_unsent.TryDequeue(out WriteSegment segment))
             {
@@ -539,25 +550,33 @@ internal sealed class RedisConnection : IAsyncDisposable
             }
         }
 
-        foreach (WriteSegment segment in segments)
+        try
         {
-            try
+            for (int i = 0; i < count; i++)
             {
-                if (_stream is null)
+                WriteSegment segment = segments[i];
+                try
                 {
-                    throw new InvalidOperationException("连接尚未建立");
-                }
+                    if (_stream is null)
+                    {
+                        throw new InvalidOperationException("连接尚未建立");
+                    }
 
-                await _stream.WriteAsync(segment.Buffer.AsMemory(0, segment.Length), _loopCts.Token);
-            }
-            finally
-            {
-                // 写完成（或失败——故障连接的缓冲本就不可复用）即归还。
-                if (segment.Pooled)
+                    await _stream.WriteAsync(segment.Buffer.AsMemory(0, segment.Length), _loopCts.Token);
+                }
+                finally
                 {
-                    ArrayPool<byte>.Shared.Return(segment.Buffer);
+                    // 写完成（或失败——故障连接的缓冲本就不可复用）即归还。
+                    if (segment.Pooled)
+                    {
+                        ArrayPool<byte>.Shared.Return(segment.Buffer);
+                    }
                 }
             }
+        }
+        finally
+        {
+            Array.Clear(segments, 0, count);
         }
     }
 
@@ -1379,29 +1398,65 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
 
     // ---- 多路复用路径 ----------------------------------------------------------------
 
-    public async ValueTask<RedisResult> SendAsync(byte[] command, CancellationToken cancellationToken = default)
+    // 尾返回而非 async：共享连接的挑选几乎总是同步完成，async 包装只为这一层多挂一个会挂起的
+    // 状态机盒子（回复未到时 await 必挂）。挂起成本挪到调用方本来就存在的那个状态机上。
+    // 慢路径 helper 必须按命令类型分重载——泛型 <T> 的参数静态类型匹配不上 SendMultiplexedAsync 的任何一个重载。
+
+    public ValueTask<RedisResult> SendAsync(byte[] command, CancellationToken cancellationToken = default)
     {
-        RedisConnection connection = await PickSharedAsync(cancellationToken);
-        return await connection.SendMultiplexedAsync(command, cancellationToken);
+        ValueTask<RedisConnection> picked = PickSharedAsync(cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? picked.Result.SendMultiplexedAsync(command, cancellationToken)
+            : SendAfterPickAsync(picked, command, cancellationToken);
     }
 
-    public async ValueTask<RedisResult[]> SendBatchAsync(IReadOnlyList<byte[]> commands, CancellationToken cancellationToken = default)
+    public ValueTask<RedisResult[]> SendBatchAsync(IReadOnlyList<byte[]> commands, CancellationToken cancellationToken = default)
     {
-        RedisConnection connection = await PickSharedAsync(cancellationToken);
-        return await connection.SendBatchMultiplexedAsync(commands, cancellationToken);
+        ValueTask<RedisConnection> picked = PickSharedAsync(cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? picked.Result.SendBatchMultiplexedAsync(commands, cancellationToken)
+            : SendBatchAfterPickAsync(picked, commands, cancellationToken);
     }
 
-    public async ValueTask<RedisResult> SendAsync(string[] arguments, CancellationToken cancellationToken = default)
+    public ValueTask<RedisResult> SendAsync(string[] arguments, CancellationToken cancellationToken = default)
     {
-        RedisConnection connection = await PickSharedAsync(cancellationToken);
-        return await connection.SendMultiplexedAsync(arguments, cancellationToken);
+        ValueTask<RedisConnection> picked = PickSharedAsync(cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? picked.Result.SendMultiplexedAsync(arguments, cancellationToken)
+            : SendAfterPickAsync(picked, arguments, cancellationToken);
     }
 
-    public async ValueTask<RedisResult> SendAsync(RedisValueInput[] arguments, CancellationToken cancellationToken = default)
+    public ValueTask<RedisResult> SendAsync(RedisValueInput[] arguments, CancellationToken cancellationToken = default)
     {
-        RedisConnection connection = await PickSharedAsync(cancellationToken);
-        return await connection.SendMultiplexedAsync(arguments, cancellationToken);
+        ValueTask<RedisConnection> picked = PickSharedAsync(cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? picked.Result.SendMultiplexedAsync(arguments, cancellationToken)
+            : SendAfterPickAsync(picked, arguments, cancellationToken);
     }
+
+    private static async ValueTask<RedisResult> SendAfterPickAsync(
+        ValueTask<RedisConnection> picked,
+        byte[] command,
+        CancellationToken cancellationToken
+    ) => await (await picked.ConfigureAwait(false)).SendMultiplexedAsync(command, cancellationToken).ConfigureAwait(false);
+
+    private static async ValueTask<RedisResult> SendAfterPickAsync(
+        ValueTask<RedisConnection> picked,
+        string[] arguments,
+        CancellationToken cancellationToken
+    ) => await (await picked.ConfigureAwait(false)).SendMultiplexedAsync(arguments, cancellationToken).ConfigureAwait(false);
+
+    private static async ValueTask<RedisResult> SendAfterPickAsync(
+        ValueTask<RedisConnection> picked,
+        RedisValueInput[] arguments,
+        CancellationToken cancellationToken
+    ) => await (await picked.ConfigureAwait(false)).SendMultiplexedAsync(arguments, cancellationToken).ConfigureAwait(false);
+
+    private static async ValueTask<RedisResult[]> SendBatchAfterPickAsync(
+        ValueTask<RedisConnection> picked,
+        IReadOnlyList<byte[]> commands,
+        CancellationToken cancellationToken
+    ) => await (await picked.ConfigureAwait(false)).SendBatchMultiplexedAsync(commands, cancellationToken).ConfigureAwait(false);
 
     private async ValueTask<RedisConnection> PickSharedAsync(CancellationToken cancellationToken)
     {

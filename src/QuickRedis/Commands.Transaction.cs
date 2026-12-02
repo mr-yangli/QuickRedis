@@ -119,9 +119,14 @@ public sealed class QuickRedisTransaction : IAsyncDisposable
             return [];
         }
 
-        // 标记“已尝试执行”：Exec 失败后 MULTI 状态可能仍在，允许 Dispose/Discard 清场，
-        // 但禁止再次 Exec——重发同一批命令会在没有 MULTI 的情况下逐条真实执行，造成重复副作用。
-        Volatile.Write(ref _execAttempted, 1);
+        // 原子抢占"已尝试执行"闩锁（判读与置位一步完成，并发双 Exec 只有一个能进）：
+        // Exec 失败后 MULTI 状态可能仍在，允许 Dispose/Discard 清场，但禁止再次 Exec——
+        // 重发同一批命令会在没有 MULTI 的情况下逐条真实执行，造成重复副作用。
+        if (Interlocked.CompareExchange(ref _execAttempted, 1, 0) != 0)
+        {
+            throw new InvalidOperationException("事务已执行过，请重新开启事务。");
+        }
+
         RedisResult[] queued = await _connection.SendPipelineResultsAsync(_commands, cancellationToken);
         foreach (RedisResult item in queued)
         {

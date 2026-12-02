@@ -2,6 +2,9 @@
 
 ## 10.4.2
 
+- **热路径 await 链重构（本轮性能改动）**：多路复用 `pool.SendAsync`（byte[] / string[] / RedisValueInput[]）与 `SendBatchAsync` 从 `async` 改为尾返回——共享连接的挑选几乎总是同步完成，async 包装只为这一层多挂一个会挂起的状态机盒子；挑选未完成时走按命令类型分重载的慢路径 helper。分层探针（同进程、双轮、`GC.GetTotalAllocatedBytes`）实测：**net10 客户端面 −256 B/调用**（GetAsync 1272→1016 B、SetAsync 1768→1512 B，两轮完全复现）；net11 因 runtime-async 把挂起成本挪层，客户端面 −8 B/调用（BDN 同运行 1016→1008 / 1448→1440 吻合），32 并发 GET 每调用分配 26.8→24.3 KB。保留的另一个理由：少一层帧即少一跳续体接续。
+- **写出段快照改 scratch 复用**：`DrainAndWriteAsync` 不再每次 `new WriteSegment[_unsent.Count]`，复用连接上的数组（写门保证同一时刻单写者），写完 `Array.Clear` 清槽，不攥着已归还 ArrayPool 的缓冲引用。
+- **socket 读写方案复测后维持否决，且排除了"上次实验被污染"的怀疑**：这次在同一方法体内联分支、不加任何 async 包装层重测——net10/net11 客户端面依旧零收益（与纯流版本差 ≤1 B），net11 池侧反而 +143 B。结论：`NetworkStream` 的 Memory 异步路径本就落在同一套池化 overlapped 引擎上，10.4.0 记的"零变化"不是假象。方案整体撤掉，连带的"同一 socket 上混用 NetworkStream 与 Socket 两套 API"风险也就不存在了，无需把同步面改成 Socket 统一。
 - **修多路复用故障清退的永久等待窗口**：`FailAll` 原先在锁外排空 `_pending`——一条刚通过故障检查、还没挤进入队锁的命令会在排空之后才入队，之后再也没有读者或写者完成它，调用方无限挂起。现在排空移进入队锁内（与入队方的"先检查后入队"同一把锁），完成动作放到锁外，避免用户续体持锁执行。
 - **修 `PendingCommand` 取消回调与复用的代际竞争**：取消回调原先"判代→抢占"两步之间可被抢占——期间对象完成、回池、被新命令租走，恢复后会把新租约误判成取消。现在代际判断、完成抢占与 `ResetForLease` 的复位共用同一把锁互斥。
 - **独占路径写一半/读一半失败一律判死连接**：事务与管道的 `SendPipelineResults*` 此前只在 `SendResult*` 上判死——取消发生在读完部分 QUEUED 回复之后时，Dispose 的 DISCARD 会读到残留回复，把错帧连接放回池。`RedisServerException`（完整读完的错误回复，流仍对齐）仍豁免。
@@ -12,7 +15,7 @@
 - **条件重载的 `Expire` 改用 `PEXPIRE` 毫秒**：秒精度会把亚秒 TTL 截断成 0，而 `EXPIRE key 0` 是立即删键。异步同步两面同改。
 - **SET 参数校验对齐服务器真语法**：`KEEPTTL` 只与 EX/PX/EXAT/PXAT 互斥，此前误禁了 `NX + KEEPTTL` 组合；`SetOptions` 补上 `KEEPTTL + EXAT/PXAT` 拒绝；`SetGet` 补上 NX+XX 互斥拒绝（服务器会报 "NX and XX"，提前在客户端拒）。
 - **修 `RedisEndPoint.Parse(",,,")` 抛 IndexOutOfRange**：全分隔符的连接串 Split 后没有片段，现在报带原文的 FormatException。
-- **事务防重放**：`Exec` 半途失败后 `EXEC` 不再允许重发同一批命令——没有 MULTI 时逐条真实执行就是重复副作用；新增"已尝试执行"闩锁，已结束的事务禁止再 Queue/Exec/Discard，Dispose/Discard 清场路径不受影响。
+- **事务防重放**：`Exec` 半途失败后 `EXEC` 不再允许重发同一批命令——没有 MULTI 时逐条真实执行就是重复副作用；"已尝试执行"闩锁用 `Interlocked.CompareExchange` 原子抢占（判读与置位一步完成，并发双 `Exec` 只有一个能进），已结束的事务禁止再 Queue/Exec/Discard，Dispose/Discard 清场路径不受影响。
 - **基准靶一致性加固（不影响包）**：五方 `GlobalSetup` 写入探针键并由每家各读一次，连接串/库序号配错当场失败而不是拿两台服务器的数字对比；SharpRedis/NewLife 目标从同一连接串派生；并发项统一 `ValueTask`/`Task` 归一，消除某一家的额外状态机；新增 FreeRedis 同步 GET/SET 与 SE `CreateBatch` 显式批对照项；修复 `Convert.ToString` 对 SharpRedis `RedisValue` 的二义性（CS0121，基准工程编译失败）。
 - **新增 5 个回归用例**（双 TFM 各 1 次执行）：`RedisValueInput` 跨表示相等与哈希、空键数组参数校验（SUNION/SINTER/SDIFF/PFCOUNT 两面）、SET 冲突旗标校验（KEEPTTL+NX 合法、SetOptions/SetGet 互斥拒）、异步与同步事务结束后拒绝 Queue/Exec/Discard（断言第二次 Exec 不会重放命令）。文档口径（README / 使用文档 / 本版变更说明）随反射发现数同步。
 
