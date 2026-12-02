@@ -278,8 +278,9 @@ BenchmarkDotNet 0.16 InProcessEmit，**15 预热 + 40 迭代**，28 项全部出
 
 本轮相对上一轮（10.4.0 表）的变化与口径修正：
 
-- **热路径 await 链重构落地（10.4.2）**：多路复用 `pool.SendAsync` 改尾返回 + 写出段 scratch 复用。net10（编译器状态机）单命令分配实测 **−256 B/调用**（GetAsync 1272→1016、SetAsync 1768→1512，分层探针两轮复现）；net11 因 runtime-async 把挂起成本挪层，客户端面只 −8 B/调用（BDN 同运行 1016→1008、1448→1440 吻合），32 并发每调用分配 26.8→24.3 KB。保留的另一个理由：少一层帧就少一跳续体接续。
-- **socket 方案复测后维持否决，且这次排除了污染**：上一轮"改 `Socket.ReceiveAsync/SendAsync` 分配零变化"曾怀疑被一个多余的 async 包装吃平。本轮在**同一方法体内联分支**（无任何包装层）重测：net10/net11 的客户端面依旧零收益（GetAsync 944/1016 B，与纯流版本差 ≤1 B），net11 池侧反而 +143 B——证实 `NetworkStream` 的 Memory 异步路径本就走同一套池化 overlapped 引擎，零变化不是假象。方案已整体撤掉，连带的"同一 socket 混用 NetworkStream 与 Socket 两套 API"风险也无需处理。
+- **热路径 await 链重构落地（10.4.2）**：多路复用 `pool.SendAsync` 改尾返回 + 写出段 scratch 复用。多路层自身 net11 640→280、net10 760→503 B/调用；net11 因 runtime-async 把挂起成本挪进调用方新帧，客户端面只 −8 B/调用（BDN 同运行 1016→1008、1448→1440 吻合）；net10 单命令分配实测 **−256 B/调用**（GetAsync 1272→1016、SetAsync 1768→1512，分层探针两轮复现）。32 并发每调用分配 26.8→24.3 KB（**跨运行项，含基准 lambda 归一影响，只作佐证；主证是同进程探针**）。保留的另一个理由：少一层帧就少一跳续体接续。
+- **socket 方案复测后维持否决，且这次排除了污染**：上一轮"改 `Socket.ReceiveAsync/SendAsync` 分配零变化"曾怀疑被一个多余的 async 包装吃平。本轮在**同一方法体内联分支**（无任何包装层）重测：**net10/net11 的客户端面依旧零收益**（GetAsync 1016/944 B，与纯流版本差 ≤1 B）——证实 `NetworkStream` 的 Memory 异步路径本就走同一套池化 overlapped 引擎，零变化不是假象。方案已整体撤掉，连带的"同一 socket 混用 NetworkStream 与 Socket 两套 API"风险也无需处理。
+- **跨表对比时先看基准代码自身的规范化**（10.4.2 的基准工程改动，不是库变化）：SE 异步 GET 480→448 B 与同步面 152→120 B 来自取消 `(string?)` 中转解析；SharpRedis 并发 48.6→37.2 KB 与 QuickRedis 并发行的部分降幅来自 `AsTask` 归一（旧 async lambda 每任务多一层状态机）；QuickRedis 同步管道 13.4→8.5 KB 来自静态命令复用。同运行内的 Ratio 与探针才是可比口径。
 - **异步 GET/SET 单发我们延迟第一**（Ratio 0.81 / 1.21，NewLife 两项是同步 API 不参与该名次）；**分配第一仍是 StackExchange**：GET 448 B（我们的 0.44 倍）、SET 440 B（0.31 倍）。
 - **32 并发我们第三**：SE 100.9 µs / 10.6 KB、SharpRedis 109.0 µs、QuickRedis 130.2 µs / 24.3 KB。入队锁只占该场景墙钟 ~8% 的结论沿用上轮实测；剩余差距继续指向每次挂起的固定成本，net11 上这块要靠削减**新建挂起帧的个数**（GetAsync→ExecuteAsync→执行管线三层折叠）才动得了，不在本轮范围。
 - **显式管道我们延迟与分配双第一**（119.5 µs / 9.2 KB）；SE 的 `CreateBatch` 181.1 µs 与 AutoBatch 202.7 µs 语义都不等价于"一次写出 N 条"，列出只为完整，不计胜负。

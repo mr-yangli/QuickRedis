@@ -2,9 +2,9 @@
 
 ## 10.4.2
 
-- **热路径 await 链重构（本轮性能改动）**：多路复用 `pool.SendAsync`（byte[] / string[] / RedisValueInput[]）与 `SendBatchAsync` 从 `async` 改为尾返回——共享连接的挑选几乎总是同步完成，async 包装只为这一层多挂一个会挂起的状态机盒子；挑选未完成时走按命令类型分重载的慢路径 helper。分层探针（同进程、双轮、`GC.GetTotalAllocatedBytes`）实测：**net10 客户端面 −256 B/调用**（GetAsync 1272→1016 B、SetAsync 1768→1512 B，两轮完全复现）；net11 因 runtime-async 把挂起成本挪层，客户端面 −8 B/调用（BDN 同运行 1016→1008 / 1448→1440 吻合），32 并发 GET 每调用分配 26.8→24.3 KB。保留的另一个理由：少一层帧即少一跳续体接续。
-- **写出段快照改 scratch 复用**：`DrainAndWriteAsync` 不再每次 `new WriteSegment[_unsent.Count]`，复用连接上的数组（写门保证同一时刻单写者），写完 `Array.Clear` 清槽，不攥着已归还 ArrayPool 的缓冲引用。
-- **socket 读写方案复测后维持否决，且排除了"上次实验被污染"的怀疑**：这次在同一方法体内联分支、不加任何 async 包装层重测——net10/net11 客户端面依旧零收益（与纯流版本差 ≤1 B），net11 池侧反而 +143 B。结论：`NetworkStream` 的 Memory 异步路径本就落在同一套池化 overlapped 引擎上，10.4.0 记的"零变化"不是假象。方案整体撤掉，连带的"同一 socket 上混用 NetworkStream 与 Socket 两套 API"风险也就不存在了，无需把同步面改成 Socket 统一。
+- **热路径 await 链重构（本轮性能改动）**：多路复用 `pool.SendAsync`（byte[] / string[] / RedisValueInput[]）与 `SendBatchAsync` 从 `async` 改为尾返回——共享连接的挑选几乎总是同步完成，async 包装只为这一层多挂一个会挂起的状态机盒子；挑选未完成时走按命令类型分重载的慢路径 helper。分层探针（同进程、双轮、`GC.GetTotalAllocatedBytes`）实测：多路层自身 **net11 640→280 B/调用、net10 760→503 B/调用**；net11 上 runtime-async 把这笔挂起成本挪进了调用方的新帧，客户端面只省 **−8 B/调用**（BDN 同运行 1016→1008 / 1448→1440 吻合）；net10 的经典状态机在调用方已有的盒子上挂起，**−256 B/调用端到端保留**（GetAsync 1272→1016 B、SetAsync 1768→1512 B，两轮完全复现）。32 并发 GET 跨运行的 26.8→24.3 KB 含基准代码归一的影响（旧并发 lambda 每任务多一层 async 状态机），只作佐证，主证是同进程分层探针。保留的另一个理由：少一层帧即少一跳续体接续。
+- **写出段快照改 scratch 复用**：`DrainAndWriteAsync` 不再每次 `new WriteSegment[_unsent.Count]`，复用连接上的数组（写门保证同一时刻单写者），写完 `Array.Clear` 清槽，不攥着已归还 ArrayPool 的缓冲引用；写中途失败时，剩余尚未触及的已出队段也一并归还池——它们已离开 `_unsent`，`FailAll` 收不到，旧代码在故障路径上把它们直接漏给 GC。
+- **socket 读写方案复测后维持否决，且排除了"上次实验被污染"的怀疑**：这次在同一方法体内联分支、不加任何包装层重测——**net10/net11 客户端面依旧零收益**（GetAsync 1016/943 B，与纯流版本差 ≤1 B）。结论：`NetworkStream` 的 Memory 异步路径本就落在同一套池化 overlapped 引擎上，10.4.0 记的"零变化"不是假象。方案整体撤掉，连带的"同一 socket 上混用 NetworkStream 与 Socket 两套 API"风险也就不存在了，无需把同步面改成 Socket 统一。
 - **修多路复用故障清退的永久等待窗口**：`FailAll` 原先在锁外排空 `_pending`——一条刚通过故障检查、还没挤进入队锁的命令会在排空之后才入队，之后再也没有读者或写者完成它，调用方无限挂起。现在排空移进入队锁内（与入队方的"先检查后入队"同一把锁），完成动作放到锁外，避免用户续体持锁执行。
 - **修 `PendingCommand` 取消回调与复用的代际竞争**：取消回调原先"判代→抢占"两步之间可被抢占——期间对象完成、回池、被新命令租走，恢复后会把新租约误判成取消。现在代际判断、完成抢占与 `ResetForLease` 的复位共用同一把锁互斥。
 - **独占路径写一半/读一半失败一律判死连接**：事务与管道的 `SendPipelineResults*` 此前只在 `SendResult*` 上判死——取消发生在读完部分 QUEUED 回复之后时，Dispose 的 DISCARD 会读到残留回复，把错帧连接放回池。`RedisServerException`（完整读完的错误回复，流仍对齐）仍豁免。

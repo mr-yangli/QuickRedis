@@ -550,11 +550,16 @@ internal sealed class RedisConnection : IAsyncDisposable
             }
         }
 
+        // next = 下一个"缓冲区归还责任仍在外层"的段号：进入内层 try 即交给内层 finally 负责，
+        // 中途抛异常时外层只归还尚未触及的段——已出队的段不在 _unsent 里，FailAll 收不到它们。
+        int next = 0;
         try
         {
-            for (int i = 0; i < count; i++)
+            while (next < count)
             {
-                WriteSegment segment = segments[i];
+                int index = next;
+                WriteSegment segment = segments[index];
+                next++;
                 try
                 {
                     if (_stream is null)
@@ -576,6 +581,14 @@ internal sealed class RedisConnection : IAsyncDisposable
         }
         finally
         {
+            for (int i = next; i < count; i++)
+            {
+                if (segments[i].Pooled)
+                {
+                    ArrayPool<byte>.Shared.Return(segments[i].Buffer);
+                }
+            }
+
             Array.Clear(segments, 0, count);
         }
     }
