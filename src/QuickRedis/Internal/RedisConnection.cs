@@ -1195,7 +1195,11 @@ internal sealed class RedisConnection : IAsyncDisposable
 
         private void ResetForLease(bool runContinuationsAsynchronously)
         {
-            _generation++;
+            // 代际必须**先于**其它字段对新读者可见：迟到的取消回调按 Volatile.Read(_generation)
+            // 判代、再用 Interlocked 抢占 _completed。两次普通写在弱序架构（ARM64）上可以颠倒可见，
+            // 于是"上一代"的取消可能命中刚复用的对象——正是这个代际号本该挡住的事。
+            // Volatile.Write 自带 release 语义，后续写入不会被重排到它之前；x86 上零额外成本。
+            Volatile.Write(ref _generation, _generation + 1);
             _completed = 0;
             _canceled = false;
             _core.Reset();
