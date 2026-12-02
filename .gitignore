@@ -9,3 +9,6 @@ BenchmarkDotNet.Artifacts/
 *.user
 *.suo
 artifacts/
+
+# 本地打包产物（发 nuget.org 用，不入库）
+_nupkgs/
