@@ -110,6 +110,39 @@ public class DisposalTests
     }
 
     [Fact]
+    public async Task disposed_cluster_client_rejects_direct_router_entry_points()
+    {
+        await RedisClusterServer.SkipUnlessAvailableAsync();
+        QuickRedisClient client = QuickRedisClient.Cluster(RedisClusterServer.Nodes);
+        Assert.True(await client.PingAsync());
+        ClusterRouter router = (ClusterRouter)client.RouterForDiagnostics;
+
+        await client.DisposeAsync();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => client.PipelineAsync([["PING"]]).AsTask());
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => client.BeginTransactionAsync().AsTask());
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => client.ScriptLoadAllMastersAsync("return 1").AsTask());
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => client.ClusterCountKeysInSlotAsync(0).AsTask());
+        await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+            client.ShardSubscribeAsync("dispose:shard", static (_, _) => { }).AsTask());
+        await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+            client.SubscribeAndWaitAsync(["dispose:channel"], static (_, _) => { }).AsTask());
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () =>
+        {
+            await foreach (string _ in client.ScanKeysAsync())
+            {
+            }
+        });
+
+        Assert.Throws<ObjectDisposedException>(() => client.Sync.Pipeline([["PING"]]));
+        Assert.Throws<ObjectDisposedException>(() => client.Sync.BeginTransaction());
+        Assert.Throws<ObjectDisposedException>(() => client.Sync.ScriptLoadAllMasters("return 1"));
+        Assert.Throws<ObjectDisposedException>(() => client.Sync.ScanKeys());
+        Assert.Throws<ObjectDisposedException>(() => client.Sync.ClusterCountKeysInSlot(0));
+        Assert.Equal(0, router.PoolCountForDiagnostics);
+    }
+
+    [Fact]
     public async Task sync_dispose_closes_exclusive_connections()
     {
         await RedisTestServer.SkipUnlessAvailableAsync();

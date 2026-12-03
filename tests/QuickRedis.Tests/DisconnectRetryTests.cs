@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using QuickRedis;
+using QuickRedis.Internal;
 
 namespace QuickRedis.Tests;
 
@@ -236,6 +237,39 @@ public class DisconnectRetryTests
         {
             RedisException syncError = Assert.Throws<RedisException>(() => client.Sync.XAutoClaim("s", "g", "c", 0, "0-0"));
             Assert.Contains("结构异常", syncError.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task pipeline_read_failure_faults_all_exclusive_overloads()
+    {
+        byte[] batch = RespWriter.EncodeBatch([["PING"], ["PING"]]);
+        byte[][] commands = [RespWriter.Encode("PING"), RespWriter.Encode("PING")];
+
+        using FakeRedis asyncBatchFake = new(dropAtCommandIndex: 2);
+        await using (RedisConnection connection = new(RedisEndPoint.Parse(asyncBatchFake.ConnectionString)))
+        {
+            await connection.ConnectAsync();
+            await Assert.ThrowsAsync<EndOfStreamException>(() =>
+                connection.SendPipelineResultsAsync(batch, 2).AsTask());
+            Assert.True(connection.IsFaulted);
+        }
+
+        using FakeRedis asyncListFake = new(dropAtCommandIndex: 2);
+        await using (RedisConnection connection = new(RedisEndPoint.Parse(asyncListFake.ConnectionString)))
+        {
+            await connection.ConnectAsync();
+            await Assert.ThrowsAsync<EndOfStreamException>(() =>
+                connection.SendPipelineResultsAsync(commands).AsTask());
+            Assert.True(connection.IsFaulted);
+        }
+
+        using FakeRedis syncFake = new(dropAtCommandIndex: 2);
+        await using (RedisConnection connection = new(RedisEndPoint.Parse(syncFake.ConnectionString)))
+        {
+            await connection.ConnectAsync();
+            Assert.Throws<EndOfStreamException>(() => connection.SendPipelineResultsSync(batch, 2));
+            Assert.True(connection.IsFaulted);
         }
     }
 

@@ -157,6 +157,9 @@ internal sealed class SentinelRouter : ITopologyRouter
     private readonly Lock _stateLock = new();
     private RedisConnectionPool? _primary;
     private IReadOnlyList<RedisConnectionPool> _replicas = [];
+    private bool _disposed;
+
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
 
     /// <summary>单飞：切换风暴里几十上百条命令同时要求刷新时，只让一条真去问哨兵，其余等同一个任务。</summary>
     private Task? _refreshInFlight;
@@ -208,6 +211,7 @@ internal sealed class SentinelRouter : ITopologyRouter
         bool stale;
         lock (_stateLock)
         {
+            ThrowIfDisposed();
             primary = _primary;
             replicas = _replicas;
             stale = primary is null || !Fresh;
@@ -218,6 +222,7 @@ internal sealed class SentinelRouter : ITopologyRouter
             await RefreshAsync(cancellationToken);
             lock (_stateLock)
             {
+                ThrowIfDisposed();
                 primary = _primary;
                 replicas = _replicas;
             }
@@ -236,6 +241,7 @@ internal sealed class SentinelRouter : ITopologyRouter
         RedisConnectionPool? primary;
         lock (_stateLock)
         {
+            ThrowIfDisposed();
             primary = _primary is null || !Fresh ? null : _primary;
         }
 
@@ -244,6 +250,7 @@ internal sealed class SentinelRouter : ITopologyRouter
             await RefreshAsync(cancellationToken);
             lock (_stateLock)
             {
+                ThrowIfDisposed();
                 primary = _primary;
             }
         }
@@ -255,6 +262,7 @@ internal sealed class SentinelRouter : ITopologyRouter
     {
         lock (_stateLock)
         {
+            ThrowIfDisposed();
             // 同 ClusterRouter：时效窗口保留，窗口过期由异步回退触发刷新自愈。
             if (_primary is null || !Fresh)
             {
@@ -286,6 +294,7 @@ internal sealed class SentinelRouter : ITopologyRouter
         Task inFlight;
         lock (_stateLock)
         {
+            ThrowIfDisposed();
             if (_refreshInFlight is Task running)
             {
                 inFlight = running;
@@ -302,6 +311,7 @@ internal sealed class SentinelRouter : ITopologyRouter
 
         // 调用方只按自己的令牌退出；后台那次刷新继续跑完，别人照样受益。
         await inFlight.WaitAsync(cancellationToken);
+        ThrowIfDisposed();
     }
 
     private async Task RefreshCoreAsync(long seq)
@@ -326,6 +336,11 @@ internal sealed class SentinelRouter : ITopologyRouter
     {
         foreach (RedisEndPoint sentinel in _sentinels)
         {
+            if (Volatile.Read(ref _disposed))
+            {
+                return false;
+            }
+
             try
             {
                 await using var connection = new RedisConnection(sentinel);
@@ -358,6 +373,11 @@ internal sealed class SentinelRouter : ITopologyRouter
                 bool superseded = false;
                 lock (_stateLock)
                 {
+                    if (_disposed)
+                    {
+                        return false;
+                    }
+
                     if (seq < _appliedSeq)
                     {
                         // 已经有更新的刷新落地：本轮（更早发起、可能拿的是切换前的答案）直接作废，
@@ -393,6 +413,11 @@ internal sealed class SentinelRouter : ITopologyRouter
                     await oldPrimary.DisposeAsync();
                 }
 
+                if (Volatile.Read(ref _disposed))
+                {
+                    return false;
+                }
+
                 // 副本池按端点复用：此前每轮刷新都 new 一个新池，而下面的释放只针对"端点已消失"的旧池，
                 // 于是端点没变的旧池（连接 + 清扫定时器）被直接丢弃泄漏。
                 IReadOnlyList<RedisConnectionPool> previousReplicas;
@@ -402,6 +427,7 @@ internal sealed class SentinelRouter : ITopologyRouter
                 }
 
                 var pools = new List<RedisConnectionPool>();
+                var createdPools = new List<RedisConnectionPool>();
                 RedisResult slaves = await connection.SendResultAsync(
                     RespWriter.Encode("SENTINEL", "slaves", _masterName),
                     cancellationToken
@@ -433,9 +459,13 @@ internal sealed class SentinelRouter : ITopologyRouter
                     replicaEndPoint.Validate("sentinel");
                     RedisConnectionPool? reused = previousReplicas.FirstOrDefault(p => p.EndPoint == replicaEndPoint);
                     RedisConnectionPool candidate = reused ?? new RedisConnectionPool(replicaEndPoint);
-                    if (reused is null && _clientName is not null)
+                    if (reused is null)
                     {
-                        candidate.ClientNameOverride = _clientName;
+                        createdPools.Add(candidate);
+                        if (_clientName is not null)
+                        {
+                            candidate.ClientNameOverride = _clientName;
+                        }
                     }
 
                     if (!pools.Contains(candidate))
@@ -445,10 +475,29 @@ internal sealed class SentinelRouter : ITopologyRouter
                 }
 
                 IReadOnlyList<RedisConnectionPool> oldReplicas;
+                bool disposed;
                 lock (_stateLock)
                 {
-                    oldReplicas = _replicas;
-                    _replicas = pools;
+                    disposed = _disposed;
+                    if (disposed)
+                    {
+                        oldReplicas = [];
+                    }
+                    else
+                    {
+                        oldReplicas = _replicas;
+                        _replicas = pools;
+                    }
+                }
+
+                if (disposed)
+                {
+                    foreach (RedisConnectionPool created in createdPools)
+                    {
+                        await created.DisposeAsync();
+                    }
+
+                    return false;
                 }
 
                 // 按引用判定"本轮没再被用到"才释放，避免把并发刷新刚复用的池关掉。
@@ -475,12 +524,32 @@ internal sealed class SentinelRouter : ITopologyRouter
     {
         RedisConnectionPool? primary;
         IReadOnlyList<RedisConnectionPool> replicas;
+        Task? refresh;
         lock (_stateLock)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
             primary = _primary;
             replicas = _replicas;
+            refresh = _refreshInFlight;
             _primary = null;
             _replicas = [];
+        }
+
+        if (refresh is not null)
+        {
+            try
+            {
+                await refresh;
+            }
+            catch
+            {
+                // 刷新任务内部已消化异常；释放继续执行。
+            }
         }
 
         if (primary is not null)
@@ -500,6 +569,12 @@ internal sealed class SentinelRouter : ITopologyRouter
         IReadOnlyList<RedisConnectionPool> replicas;
         lock (_stateLock)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
             primary = _primary;
             replicas = _replicas;
             _primary = null;
@@ -521,6 +596,11 @@ internal sealed class SentinelRouter : ITopologyRouter
     {
         lock (_stateLock)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             _clientName = name;
             if (_primary is not null)
             {
@@ -557,6 +637,9 @@ internal sealed class ClusterRouter : ITopologyRouter
     private readonly Lock _stateLock = new();
     private Dictionary<int, RedisEndPoint> _slotMap = [];
     private readonly Dictionary<string, RedisConnectionPool> _pools = new(StringComparer.OrdinalIgnoreCase);
+    private bool _disposed;
+
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
 
     /// <summary>下一次允许全量刷新的时刻（TickCount64）。成功推后 60s，失败只推后 1s——旧实现失败时不推进，拓扑不可用时每条命令都重跑一遍 CLUSTER SLOTS。</summary>
     private long _nextAllowedRefreshMs;
@@ -592,6 +675,7 @@ internal sealed class ClusterRouter : ITopologyRouter
         Dictionary<int, RedisEndPoint> slotMap;
         lock (_stateLock)
         {
+            ThrowIfDisposed();
             slotMap = _slotMap;
         }
 
@@ -600,6 +684,7 @@ internal sealed class ClusterRouter : ITopologyRouter
             await RefreshAsync(cancellationToken);
             lock (_stateLock)
             {
+                ThrowIfDisposed();
                 slotMap = _slotMap;
             }
         }
@@ -612,6 +697,7 @@ internal sealed class ClusterRouter : ITopologyRouter
         Dictionary<int, RedisEndPoint> slotMap;
         lock (_stateLock)
         {
+            ThrowIfDisposed();
             slotMap = _slotMap;
         }
 
@@ -620,6 +706,7 @@ internal sealed class ClusterRouter : ITopologyRouter
             await RefreshAsync(cancellationToken);
             lock (_stateLock)
             {
+                ThrowIfDisposed();
                 slotMap = _slotMap;
             }
         }
@@ -645,6 +732,7 @@ internal sealed class ClusterRouter : ITopologyRouter
         RedisEndPoint endPoint;
         lock (_stateLock)
         {
+            ThrowIfDisposed();
             // 刷新时效窗口必须保留：窗口过期返回 false 让同步 API 走异步回退，
             // 回退路径的 ResolveAsync 会顺手 RefreshAsync——这是同步命令在
             // 拓扑变化（如集群故障转移）后的唯一自愈机制。
@@ -663,6 +751,7 @@ internal sealed class ClusterRouter : ITopologyRouter
 
     public ValueTask<RedisConnectionPool> ResolveEndpointAsync(string endpoint, CancellationToken cancellationToken = default)
     {
+        ThrowIfDisposed();
         (string host, int port) = ParseEndPoint(endpoint);
         return ValueTask.FromResult(GetPool(_template with { Host = host, Port = port }));
     }
@@ -674,6 +763,7 @@ internal sealed class ClusterRouter : ITopologyRouter
             (string host, int port) = ParseEndPoint(exception.Endpoint);
             lock (_stateLock)
             {
+                ThrowIfDisposed();
                 // 复制再写，避免修改正在被其他线程读取的快照。
                 var updated = new Dictionary<int, RedisEndPoint>(_slotMap)
                 {
@@ -691,6 +781,7 @@ internal sealed class ClusterRouter : ITopologyRouter
         Task inFlight;
         lock (_stateLock)
         {
+            ThrowIfDisposed();
             if (_refreshInFlight is Task running)
             {
                 inFlight = running;
@@ -704,6 +795,7 @@ internal sealed class ClusterRouter : ITopologyRouter
         }
 
         await inFlight.WaitAsync(cancellationToken);
+        ThrowIfDisposed();
     }
 
     private async Task RefreshCoreAsync()
@@ -728,6 +820,11 @@ internal sealed class ClusterRouter : ITopologyRouter
     {
         foreach (RedisEndPoint seed in _seedNodes)
         {
+            if (Volatile.Read(ref _disposed))
+            {
+                return false;
+            }
+
             try
             {
                 await using var connection = new RedisConnection(seed);
@@ -772,6 +869,11 @@ internal sealed class ClusterRouter : ITopologyRouter
                 {
                     lock (_stateLock)
                     {
+                        if (_disposed)
+                        {
+                            return false;
+                        }
+
                         _slotMap = newMap;
                     }
 
@@ -792,6 +894,7 @@ internal sealed class ClusterRouter : ITopologyRouter
         string key = endPoint.HostAndPort;
         lock (_stateLock)
         {
+            ThrowIfDisposed();
             if (!_pools.TryGetValue(key, out RedisConnectionPool? pool))
             {
                 pool = new RedisConnectionPool(endPoint);
@@ -824,11 +927,31 @@ internal sealed class ClusterRouter : ITopologyRouter
     public async ValueTask DisposeAsync()
     {
         RedisConnectionPool[] pools;
+        Task? refresh;
         lock (_stateLock)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
             pools = [.. _pools.Values];
+            refresh = _refreshInFlight;
             _pools.Clear();
             _slotMap = [];
+        }
+
+        if (refresh is not null)
+        {
+            try
+            {
+                await refresh;
+            }
+            catch
+            {
+                // 刷新任务内部已消化异常；释放继续执行。
+            }
         }
 
         foreach (RedisConnectionPool pool in pools)
@@ -842,6 +965,12 @@ internal sealed class ClusterRouter : ITopologyRouter
         RedisConnectionPool[] pools;
         lock (_stateLock)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
             pools = [.. _pools.Values];
             _pools.Clear();
             _slotMap = [];
@@ -857,6 +986,11 @@ internal sealed class ClusterRouter : ITopologyRouter
     {
         lock (_stateLock)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             _clientName = name;
             foreach (RedisConnectionPool pool in _pools.Values)
             {

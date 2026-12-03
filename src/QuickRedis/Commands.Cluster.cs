@@ -100,6 +100,7 @@ public sealed partial class QuickRedisClient
     /// </summary>
     internal async ValueTask<RedisResult> ExecuteBySlotResultAsync(string[] arguments, int slot, bool write, CancellationToken cancellationToken)
     {
+        ThrowIfDisposed();
         for (int attempt = 0; attempt < 2; attempt++)
         {
             RedisConnectionPool pool = await _router.ResolveAsync(write, slot, cancellationToken);

@@ -305,7 +305,7 @@ BenchmarkDotNet 0.16 InProcessEmit，**15 预热 + 40 迭代**，28 项全部出
 
 ## 测试覆盖
 
-共 200 个测试方法（xunit.v3，双 TFM 跑满 400 例），分 23 册 + AOT 冒烟 + 集群/哨兵一键靶：
+共 204 个测试方法（xunit.v3，双 TFM 跑满 408 例），分 24 册 + AOT 冒烟 + 集群/哨兵一键靶：
 
 | 册 | 内容 |
 |---|---|
@@ -324,6 +324,7 @@ BenchmarkDotNet 0.16 InProcessEmit，**15 预热 + 40 迭代**，28 项全部出
 | SentinelTests | 哨兵主节点发现、写入落到真主（直连同库核对）、副本被发现、同步面走通；缺 masterName 或哨兵节点时构造期报错；刷新复用连接池不泄漏；**并发取消的调用方不得拖垮单飞刷新**（一半请求带已取消令牌，另一半必须照常拿到拓扑） |
 | MasterReplicaTests | 写落主池、读轮询到副本池（副本上可见复制后的值）、无副本时读回退主池、多键命令 |
 | DisconnectRetryTests | 进程内假 RESP 服务器做故障注入：写已生效而回复丢失时按 `RetryWritesOnDisconnect` 决定重发/抛出，并断言服务器收到的命令词序列（同一条 SET 到两次 / 只有一次 / 读重发的是 GET） |
+| ConnectionTimeoutTests | 假 TCP/TLS 服务端验证同步建连的 `connectTimeout` 与取消令牌生效 |
 | DocConsistencyTests | 文档口径防漂移：测试数量与册数对账反射发现数、写死地址的用例必须标注「靶无关」 |
 | SentinelFailoverTests | **真故障切换演练**（只在 `run-sentinel-tests.ps1 -Drill` 的一次性靶上跑）：人工提升副本与主节点 SHUTDOWN 两种切换，全程并发持续写，断言"哨兵报出新主之后多久有写成功落地"——实测修复后 14 ms / 约 1.8 s（修复前 7.9 s 与 5.9 s） |
 

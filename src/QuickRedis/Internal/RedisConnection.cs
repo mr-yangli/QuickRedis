@@ -151,37 +151,35 @@ internal sealed class RedisConnection : IAsyncDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         var client = new TcpClient();
-        Task connect = client.ConnectAsync(_endPoint.Host, _endPoint.Port);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (_endPoint.ConnectTimeoutMs > 0)
+        {
+            timeoutCts.CancelAfter(_endPoint.ConnectTimeoutMs);
+        }
+
+        SslStream? ssl = null;
         try
         {
-            if (_endPoint.ConnectTimeoutMs > 0 && !connect.Wait(_endPoint.ConnectTimeoutMs))
+            client.ConnectAsync(_endPoint.Host, _endPoint.Port, timeoutCts.Token)
+                .AsTask()
+                .GetAwaiter()
+                .GetResult();
+
+            client.NoDelay = true;
+            if (_endPoint.ReceiveTimeoutMs > 0)
             {
-                throw new TimeoutException($"连接 {_endPoint.HostAndPort} 超时（{_endPoint.ConnectTimeoutMs}ms）");
+                client.ReceiveTimeout = _endPoint.ReceiveTimeoutMs;
+                client.SendTimeout = _endPoint.ReceiveTimeoutMs;
             }
 
-            connect.GetAwaiter().GetResult();
-            cancellationToken.ThrowIfCancellationRequested();
-        }
-        catch
-        {
-            client.Dispose();
-            throw;
-        }
-
-        client.NoDelay = true;
-        if (_endPoint.ReceiveTimeoutMs > 0)
-        {
-            client.ReceiveTimeout = _endPoint.ReceiveTimeoutMs;
-            client.SendTimeout = _endPoint.ReceiveTimeoutMs;
-        }
-
-        try
-        {
             Stream stream = client.GetStream();
             if (_endPoint.Ssl)
             {
-                var ssl = new SslStream(stream, leaveInnerStreamOpen: false);
-                ssl.AuthenticateAsClient(_endPoint.Host);
+                ssl = new SslStream(stream, leaveInnerStreamOpen: false);
+                ssl.AuthenticateAsClientAsync(
+                    new SslClientAuthenticationOptions { TargetHost = _endPoint.Host },
+                    timeoutCts.Token
+                ).GetAwaiter().GetResult();
                 stream = ssl;
             }
 
@@ -189,8 +187,15 @@ internal sealed class RedisConnection : IAsyncDisposable
             _stream = stream;
             _reader = new RespReader(stream);
         }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            ssl?.Dispose();
+            client.Dispose();
+            throw new TimeoutException($"连接 {_endPoint.HostAndPort} 超时（{_endPoint.ConnectTimeoutMs}ms）");
+        }
         catch
         {
+            ssl?.Dispose();
             client.Dispose();
             throw;
         }
