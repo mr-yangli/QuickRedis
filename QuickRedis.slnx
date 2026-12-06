@@ -7,7 +7,7 @@
     <Project Path="tests/QuickRedis.Tests.AotSmoke/QuickRedis.Tests.AotSmoke.csproj" />
   </Folder>
   <Folder Name="/samples/">
-    <Project Path="samples/QuickRedis.Sample/QuickRedis.Sample.csproj" />
+    <Project Path="src/QuickRedis.Sample/QuickRedis.Sample.csproj" />
   </Folder>
   <Folder Name="/benchmarks/">
     <Project Path="benchmarks/QuickRedis.Benchmarks/QuickRedis.Benchmarks.csproj" />

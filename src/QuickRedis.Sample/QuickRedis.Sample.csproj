@@ -5,6 +5,6 @@
     <RootNamespace>QuickRedis.Sample</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\..\src\QuickRedis\QuickRedis.csproj" />
+    <ProjectReference Include="..\QuickRedis\QuickRedis.csproj" />
   </ItemGroup>
 </Project>
