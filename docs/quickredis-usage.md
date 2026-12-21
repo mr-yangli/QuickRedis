@@ -18,7 +18,7 @@ IPv6 用方括号：`[::1]:6379`（`HostAndPort` 也会带方括号回显，便�
 - 报错信息只标注来源（"来自连接串"），不回显整串，避免把口令写进日志。
 
 - `ssl=true` 走 `SslStream`（TLS 客户端握手，目标主机名取连接串 host）。
-- `connectTimeout` 生效于 TCP 连接与 TLS 握手；`receiveTimeout` 是**同步读**的 socket 超时。异步路径不受它限制；同步面的阻塞命令（`BLPop`/`BZPopMin`/`BLMove`/`XRead BLOCK` 等）在独占连接上等待期间会临时放开该超时、读完恢复，因此合法的长阻塞不会被 5 秒掐断（此前 `Sync.BLPop(keys, 30)` 会在 5.0s 抛 `IOException`）。
+- `connectTimeout` 生效于 TCP 连接与 TLS 握手；`receiveTimeout` 同时约束同步读与异步路径：多路复用连接上最早在途命令等待超过该值即判死整条连接并抛 `TimeoutException`（半开连接/服务端不回包不再永久挂起），异步独占连接的非阻塞读与建连握手也以它封顶；设为 0 关闭该限制。同步面的阻塞命令（`BLPop`/`BZPopMin`/`BLMove`/`XRead BLOCK` 等）在独占连接上等待期间会临时放开该超时、读完恢复，因此合法的长阻塞不会被 5 秒掐断（此前 `Sync.BLPop(keys, 30)` 会在 5.0s 抛 `IOException`）；阻塞期间传入的取消令牌会关闭底层传输以打断同步阻塞读（连接随之判死），异步阻塞命令则直接由取消令牌中断（不套 `receiveTimeout`，等待时长以服务器端阻塞参数为准）。
 - `minPoolSize` 在首次使用时后台补齐多路复用连接；`maxPoolSize` 是多路复用连接与独占连接各自的上限。
 - `idleseconds`（默认 300，0 关闭）：空闲连接逐出。突发期撑起的连接超过该时长无使用后由后台清扫逐出（共享逐出到 `minPoolSize` 下限，独占空闲全逐出——突发资源重连成本低），回收 socket 与每连接缓冲（读 4KB + 写缓冲 ≤16KB）；在用与刚被选中的连接不会误逐（Pick 预留即 Touch）。突发型应用保持默认，常驻高吞吐应用可设 0 关闭以免重连抖动。
 - `name=`（别名 `clientname=`）：**池级连接名**。每条新建连接在握手阶段自动 `CLIENT SETNAME`，因此 `CLIENT LIST` 里能看到自己的全部连接——这是让连接可识别的正确做法。运行期的 `ClientSetName` 等价（命名当前连接 + 之后每条新连接），但它无法追认已经建好的连接，所以启动时就带上 `name=` 最可靠。
@@ -305,7 +305,7 @@ BenchmarkDotNet 0.16 InProcessEmit，**15 预热 + 40 迭代**，28 项全部出
 
 ## 测试覆盖
 
-共 204 个测试方法（xunit.v3，双 TFM 跑满 408 例），分 24 册 + AOT 冒烟 + 集群/哨兵一键靶：
+共 210 个测试方法（xunit.v3，双 TFM 跑满 420 例），分 24 册 + AOT 冒烟 + 集群/哨兵一键靶：
 
 | 册 | 内容 |
 |---|---|

@@ -379,10 +379,31 @@ public sealed class QuickRedisLock : IAsyncDisposable, IDisposable
         _stopRenew.Cancel();
         if (_renewTask is not null)
         {
-            await _renewTask;
+            try
+            {
+                // 看门狗正常会随取消快速退出；等待设上限，悬住的续期任务不阻塞释放。
+                await _renewTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+                // 超时或任务异常都按已尽力收尾处理
+            }
         }
 
-        _stopRenew.Dispose();
+        if (_renewTask is null || _renewTask.IsCompleted)
+        {
+            _stopRenew.Dispose();
+        }
+        else
+        {
+            _ = _renewTask.ContinueWith(
+                static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                _stopRenew,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
+        }
     }
 
     private void StopRenewalSync()

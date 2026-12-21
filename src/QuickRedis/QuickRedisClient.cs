@@ -550,7 +550,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                 {
                     // 租用放进 try：故障切换后旧池抛 ODE、新建连接抛 SocketException 都应按断连语义重试。
                     connection = await pool.RentAsync(cancellationToken);
-                    return await connection.SendResultAsync(command, cancellationToken);
+                    return await connection.SendResultAsync(command, cancellationToken, blocking: true);
                 }
                 catch (RedisServerException ex) when (TryParseRedirect(ex.RedisMessage, out char kind, out int redirectedSlot, out string endpoint))
                 {

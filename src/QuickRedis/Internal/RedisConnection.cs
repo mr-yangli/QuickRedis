@@ -38,6 +38,7 @@ internal sealed class RedisConnection : IAsyncDisposable
     private RespReader? _reader;
     private Task? _readerLoop;
     private Task? _writerLoop;
+    private Task? _watchdogLoop;
     private int _flushRequested;
     private int _burstScore;
     private Exception? _fault;
@@ -92,15 +93,17 @@ internal sealed class RedisConnection : IAsyncDisposable
         }
 
         client.NoDelay = true;
+        EnableKeepAlive(client);
         if (_endPoint.ReceiveTimeoutMs > 0)
         {
             client.ReceiveTimeout = _endPoint.ReceiveTimeoutMs;
             client.SendTimeout = _endPoint.ReceiveTimeoutMs;
         }
 
+        Stream? stream = null;
         try
         {
-            Stream stream = client.GetStream();
+            stream = client.GetStream();
             if (_endPoint.Ssl)
             {
                 var ssl = new SslStream(stream, leaveInnerStreamOpen: false);
@@ -115,35 +118,103 @@ internal sealed class RedisConnection : IAsyncDisposable
             _stream = stream;
             _reader = new RespReader(stream);
         }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            await DisposeFailedConnectAsync(stream, client);
+            throw new TimeoutException($"连接 {_endPoint.HostAndPort} 超时（{_endPoint.ConnectTimeoutMs}ms）");
+        }
         catch
         {
-            client.Dispose();
+            await DisposeFailedConnectAsync(stream, client);
             throw;
         }
 
-        if (!string.IsNullOrEmpty(_endPoint.Password))
+        // 握手命令的应答读走异步流，socket 的 ReceiveTimeout 对它无效：服务端接受 TCP
+        // 却不回包时必须自己封顶，否则建连永远挂起并一直占住池的创建权（_createGate）。
+        int handshakeTimeoutMs = _endPoint.ReceiveTimeoutMs > 0
+            ? _endPoint.ReceiveTimeoutMs
+            : _endPoint.ConnectTimeoutMs;
+        using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (handshakeTimeoutMs > 0)
         {
-            string[] authArgs = string.IsNullOrEmpty(_endPoint.User)
-                ? ["AUTH", _endPoint.Password]
-                : ["AUTH", _endPoint.User, _endPoint.Password];
-            await SendCoreAsync(RespWriter.Encode(authArgs), cancellationToken);
+            handshakeCts.CancelAfter(handshakeTimeoutMs);
         }
 
-        if (_endPoint.Database != 0)
+        try
         {
-            await SendCoreAsync(RespWriter.Encode("SELECT", _endPoint.Database.ToString()), cancellationToken);
-        }
+            if (!string.IsNullOrEmpty(_endPoint.Password))
+            {
+                string[] authArgs = string.IsNullOrEmpty(_endPoint.User)
+                    ? ["AUTH", _endPoint.Password]
+                    : ["AUTH", _endPoint.User, _endPoint.Password];
+                await SendCoreAsync(RespWriter.Encode(authArgs), handshakeCts.Token);
+            }
 
-        // 池级连接名：每条新连接自己命名，调用方无需（也无法）靠 CLIENT SETNAME 去追某一条池化连接
-        if (!string.IsNullOrEmpty(_endPoint.ClientName))
+            if (_endPoint.Database != 0)
+            {
+                await SendCoreAsync(RespWriter.Encode("SELECT", _endPoint.Database.ToString()), handshakeCts.Token);
+            }
+
+            // 池级连接名：每条新连接自己命名，调用方无需（也无法）靠 CLIENT SETNAME 去追某一条池化连接
+            if (!string.IsNullOrEmpty(_endPoint.ClientName))
+            {
+                await SendCoreAsync(RespWriter.Encode("CLIENT", "SETNAME", _endPoint.ClientName), handshakeCts.Token);
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            await SendCoreAsync(RespWriter.Encode("CLIENT", "SETNAME", _endPoint.ClientName), cancellationToken);
+            await DisposeFailedConnectAsync(stream, client);
+            throw new TimeoutException($"连接 {_endPoint.HostAndPort} 握手超时（{handshakeTimeoutMs}ms）");
+        }
+        catch
+        {
+            await DisposeFailedConnectAsync(stream, client);
+            throw;
         }
 
         if (_multiplexed)
         {
             _writerLoop = Task.Run(WriteLoopAsync);
             _readerLoop = Task.Run(ReadLoopAsync);
+            if (_endPoint.ReceiveTimeoutMs > 0)
+            {
+                _watchdogLoop = Task.Run(WatchdogLoopAsync);
+            }
+        }
+    }
+
+    private async ValueTask DisposeFailedConnectAsync(Stream? stream, TcpClient client)
+    {
+        _client = null;
+        _stream = null;
+        _reader = null;
+        if (stream is not null)
+        {
+            try
+            {
+                await stream.DisposeAsync();
+            }
+            catch
+            {
+                // 已失联的传输释放失败不影响原始错误上抛
+            }
+        }
+
+        client.Dispose();
+    }
+
+    private static void EnableKeepAlive(TcpClient client)
+    {
+        try
+        {
+            client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 30);
+            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 10);
+            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
+        }
+        catch (Exception ex) when (ex is SocketException or PlatformNotSupportedException or NotSupportedException)
+        {
+            // 平台不支持细粒度保活参数时保留基础设置结果
         }
     }
 
@@ -166,6 +237,7 @@ internal sealed class RedisConnection : IAsyncDisposable
                 .GetResult();
 
             client.NoDelay = true;
+            EnableKeepAlive(client);
             if (_endPoint.ReceiveTimeoutMs > 0)
             {
                 client.ReceiveTimeout = _endPoint.ReceiveTimeoutMs;
@@ -307,12 +379,11 @@ internal sealed class RedisConnection : IAsyncDisposable
             bool idle = _pending.Count == 0;
             UpdateBurstScore(idle);
             inline = idle;
-            bool asyncCompletion = !idle;
             // 批量段直写 _unsent：先冲刷 accum，保住与 _pending 一致的线上序。
             FlushAccumulatedLocked();
             for (int i = 0; i < commands.Count; i++)
             {
-                var pending = PendingCommand.Lease(asyncCompletion);
+                var pending = PendingCommand.Lease();
                 pendings[i] = pending;
                 _pending.Enqueue(pending);
                 _unsent.Enqueue(new WriteSegment(commands[i], commands[i].Length, pooled: false));
@@ -347,7 +418,7 @@ internal sealed class RedisConnection : IAsyncDisposable
             // 空闲且近期无积压：调用方直写（单发延迟关键路径，无写循环唤醒）；
             // 并发在途或突发余温未退：交给写循环合并，避免每批首条命令单独写一次。
             inline = idle && _burstScore == 0;
-            pending = PendingCommand.Lease(!idle);
+            pending = PendingCommand.Lease();
             _pending.Enqueue(pending);
             try
             {
@@ -382,7 +453,7 @@ internal sealed class RedisConnection : IAsyncDisposable
             bool idle = _pending.Count == 0;
             UpdateBurstScore(idle);
             inline = idle && _burstScore == 0;
-            pending = PendingCommand.Lease(!idle);
+            pending = PendingCommand.Lease();
             _pending.Enqueue(pending);
             try
             {
@@ -422,7 +493,7 @@ internal sealed class RedisConnection : IAsyncDisposable
             bool idle = _pending.Count == 0;
             UpdateBurstScore(idle);
             inline = idle && _burstScore == 0;
-            pending = PendingCommand.Lease(!idle);
+            pending = PendingCommand.Lease();
             _pending.Enqueue(pending);
             try
             {
@@ -607,6 +678,45 @@ internal sealed class RedisConnection : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 多路复用连接的命令超时看门狗：最早入队的命令等待超过 receiveTimeout 就判死整条连接，
+    /// 避免半开连接（无 FIN/RST）或服务端不回包时读循环永久阻塞、连接仍被判为健康继续分发。
+    /// </summary>
+    private async Task WatchdogLoopAsync()
+    {
+        int timeoutMs = _endPoint.ReceiveTimeoutMs;
+        int intervalMs = Math.Clamp(timeoutMs / 4, 10, 1000);
+        try
+        {
+            while (!_loopCts.IsCancellationRequested)
+            {
+                await Task.Delay(intervalMs, _loopCts.Token).ConfigureAwait(false);
+                if (!_pending.TryPeek(out PendingCommand? oldest))
+                {
+                    continue;
+                }
+
+                long waited = Environment.TickCount64 - oldest.EnqueuedAtTicks;
+                if (waited < timeoutMs)
+                {
+                    continue;
+                }
+
+                FailAll(new TimeoutException($"Redis 命令响应超时（{timeoutMs}ms）：{_endPoint.HostAndPort}"));
+                _loopCts.Cancel();
+                return;
+            }
+        }
+        catch (OperationCanceledException) when (_loopCts.IsCancellationRequested)
+        {
+            // 正常停止
+        }
+        catch (ObjectDisposedException)
+        {
+            // 同步释放路径已 Dispose CTS
+        }
+    }
+
     private void ThrowIfFaulted()
     {
         if (Volatile.Read(ref _disposed) != 0)
@@ -774,6 +884,17 @@ internal sealed class RedisConnection : IAsyncDisposable
             _client!.ReceiveTimeout = Timeout.Infinite;
         }
 
+        // 阻塞期间 socket 读超时已放开，同步 Read 阻塞时不会响应取消令牌；
+        // 只能注册回调关闭底层传输来打断阻塞读（连接随后判死，不再回池）。
+        CancellationTokenRegistration abortRegistration = default;
+        if (blocking && cancellationToken.CanBeCanceled)
+        {
+            abortRegistration = cancellationToken.Register(
+                static state => ((RedisConnection)state!).AbortTransport(),
+                this
+            );
+        }
+
         try
         {
             WriteSync(command, cancellationToken);
@@ -787,27 +908,97 @@ internal sealed class RedisConnection : IAsyncDisposable
             // 下一位借用者拿到的是从中间开始的回复。
             // RedisServerException 不在此列——那是一条完整读完的错误回复，流仍然对齐。
             FailAll(ex);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException("Redis 阻塞命令已取消", ex, cancellationToken);
+            }
+
             throw;
         }
         finally
         {
+            abortRegistration.Dispose();
             if (restoreTimeout)
             {
-                _client!.ReceiveTimeout = savedTimeout;
+                try
+                {
+                    _client!.ReceiveTimeout = savedTimeout;
+                }
+                catch
+                {
+                    // 取消打断或故障已释放底层传输（TcpClient 释放后其属性设置会抛空引用/释放异常）
+                }
             }
 
             _gate.Release();
         }
     }
 
-    public async ValueTask<RedisResult> SendResultAsync(byte[] command, CancellationToken cancellationToken = default)
+    private void AbortTransport()
+    {
+        FailAll(new OperationCanceledException("Redis 阻塞命令已取消"));
+        try
+        {
+            _stream?.Dispose();
+        }
+        catch
+        {
+            // 关闭传输只为唤醒阻塞读
+        }
+
+        try
+        {
+            _client?.Dispose();
+        }
+        catch
+        {
+            // 同上
+        }
+    }
+
+    /// <summary>
+    /// 强制中断在途操作（池释放时对已租出的独占连接调用）：只判死并关闭传输以唤醒阻塞读写，
+    /// 信号量等托管资源留给持有方归还连接时随 Dispose 收尾，避免并发释放把正在退出的路径打成释放异常。
+    /// </summary>
+    internal void Abort()
+    {
+        try
+        {
+            _loopCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // 并发释放路径已收尾
+        }
+
+        FailAll(new ObjectDisposedException(nameof(RedisConnection)));
+        try
+        {
+            _stream?.Dispose();
+        }
+        catch
+        {
+            // 关闭传输只为唤醒阻塞读写
+        }
+
+        try
+        {
+            _client?.Dispose();
+        }
+        catch
+        {
+            // 同上
+        }
+    }
+
+    public async ValueTask<RedisResult> SendResultAsync(byte[] command, CancellationToken cancellationToken = default, bool blocking = false)
     {
         Touch();
         await AcquireGateAsync(cancellationToken);
         try
         {
             await WriteAsync(command, cancellationToken);
-            RedisResult result = await _reader!.ReadAsync(cancellationToken);
+            RedisResult result = await ReadExclusiveAsync(blocking, cancellationToken);
             return result.IsError ? throw new RedisServerException(result.ErrorMessage!) : result;
         }
         catch (Exception ex) when (ex is not RedisServerException)
@@ -822,6 +1013,67 @@ internal sealed class RedisConnection : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 独占连接的应答读取：非阻塞操作套一层 receiveTimeout（异步流不认 socket.ReceiveTimeout），
+    /// 阻塞命令不套（由服务器端阻塞时长决定）。超时按传输失败处理，由调用方判死连接。
+    /// </summary>
+    private async ValueTask<RedisResult> ReadExclusiveAsync(bool blocking, CancellationToken cancellationToken)
+    {
+        int timeoutMs = _endPoint.ReceiveTimeoutMs;
+        if (blocking || timeoutMs <= 0)
+        {
+            return await _reader!.ReadAsync(cancellationToken);
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeoutMs);
+        try
+        {
+            return await _reader!.ReadAsync(timeoutCts.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Redis 命令响应超时（{timeoutMs}ms）：{_endPoint.HostAndPort}");
+        }
+    }
+
+    /// <summary>
+    /// 管道批量回复读取：整批共用一只联动 CTS，每次读前重置截止时间，避免逐条回复分配
+    /// CTS/定时器（该路径的设计前提就是无逐命令开销），每条回复各自享有完整的 receiveTimeout。
+    /// </summary>
+    private async ValueTask<RedisResult[]> ReadPipelineRepliesAsync(int count, CancellationToken cancellationToken)
+    {
+        int timeoutMs = _endPoint.ReceiveTimeoutMs;
+        var results = new RedisResult[count];
+        if (timeoutMs <= 0)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                results[i] = await _reader!.ReadAsync(cancellationToken);
+            }
+
+            return results;
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        for (int i = 0; i < count; i++)
+        {
+            timeoutCts.CancelAfter(timeoutMs);
+            try
+            {
+                results[i] = await _reader!.ReadAsync(timeoutCts.Token);
+                // 读完即停表：下一条回复的计时从下一轮开始，避免回复间隔里的线程调度停顿造成误判
+                timeoutCts.CancelAfter(Timeout.Infinite);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Redis 命令响应超时（{timeoutMs}ms）：{_endPoint.HostAndPort}");
+            }
+        }
+
+        return results;
+    }
+
     public async ValueTask<RedisResult[]> SendPipelineResultsAsync(
         IReadOnlyList<byte[]> commands,
         CancellationToken cancellationToken = default
@@ -832,12 +1084,7 @@ internal sealed class RedisConnection : IAsyncDisposable
         try
         {
             await WriteBatchAsync(commands, cancellationToken);
-
-            var results = new RedisResult[commands.Count];
-            for (int i = 0; i < commands.Count; i++)
-            {
-                results[i] = await _reader!.ReadAsync(cancellationToken);
-            }
+            RedisResult[] results = await ReadPipelineRepliesAsync(commands.Count, cancellationToken);
 
             foreach (RedisResult result in results)
             {
@@ -988,12 +1235,7 @@ internal sealed class RedisConnection : IAsyncDisposable
         try
         {
             await WriteAsync(batch, cancellationToken);
-
-            var results = new RedisResult[commandCount];
-            for (int i = 0; i < commandCount; i++)
-            {
-                results[i] = await _reader!.ReadAsync(cancellationToken);
-            }
+            RedisResult[] results = await ReadPipelineRepliesAsync(commandCount, cancellationToken);
 
             foreach (RedisResult result in results)
             {
@@ -1176,6 +1418,7 @@ internal sealed class RedisConnection : IAsyncDisposable
         _loopCts.Cancel();
         await WaitLoopAsync(_readerLoop);
         await WaitLoopAsync(_writerLoop);
+        await WaitLoopAsync(_watchdogLoop);
 
         _gate.Dispose();
         _writeGate.Dispose();
@@ -1211,7 +1454,8 @@ internal sealed class RedisConnection : IAsyncDisposable
     /// <summary>
     /// 多路复用下的一条在途命令：读循环按 FIFO 完成；调用方取消不破坏连接（回复仍会被消费）。
     /// 用 <see cref="IValueTaskSource{T}"/> 承载完成（无 Task/TCS 分配）；
-    /// 完成回调按场景选择同步/异步——单发同步（省线程池调度），并发异步（避免读循环被续体拖延）。
+    /// 完成回调统一异步执行，避免用户续体内联在读循环线程上（续体同步等待同连接命令会自锁，
+    /// 耗时续体也会阻塞该连接上所有其它命令）。
     /// 对象经 <see cref="Lease"/> 池化复用（软上限 1024，超出走 GC）：归还发生在消费者
     /// <see cref="IValueTaskSource{RedisResult}.GetResult"/> 之后；代际号保证迟到的取消回调
     /// 不会毒化已复用的新租约。
@@ -1227,6 +1471,10 @@ internal sealed class RedisConnection : IAsyncDisposable
         private int _completed;
         private bool _canceled;
         private int _generation;
+        private long _enqueuedAtTicks;
+
+        /// <summary>入队时刻（TickCount64），多路复用看门狗据此判定命令响应超时。</summary>
+        internal long EnqueuedAtTicks => Volatile.Read(ref _enqueuedAtTicks);
 
         public ValueTask<RedisResult> WaitAsync(CancellationToken cancellationToken)
         {
@@ -1293,7 +1541,7 @@ internal sealed class RedisConnection : IAsyncDisposable
         }
 
         /// <summary>从池中租取（或新建）一条在途命令并完成复位。</summary>
-        public static PendingCommand Lease(bool runContinuationsAsynchronously)
+        public static PendingCommand Lease()
         {
             PendingCommand command;
             if (Pool.TryTake(out PendingCommand? pooled))
@@ -1306,11 +1554,11 @@ internal sealed class RedisConnection : IAsyncDisposable
                 command = new PendingCommand();
             }
 
-            command.ResetForLease(runContinuationsAsynchronously);
+            command.ResetForLease();
             return command;
         }
 
-        private void ResetForLease(bool runContinuationsAsynchronously)
+        private void ResetForLease()
         {
             // 与 TrySetCanceled 共用 _sync：代际递增、_completed 复位和 core 复位必须
             // 对取消回调原子可见，避免“旧回调判断通过后，对象已被新租约复用”的窗口。
@@ -1319,8 +1567,9 @@ internal sealed class RedisConnection : IAsyncDisposable
                 _generation++;
                 _completed = 0;
                 _canceled = false;
+                _enqueuedAtTicks = Environment.TickCount64;
                 _core.Reset();
-                _core.RunContinuationsAsynchronously = runContinuationsAsynchronously;
+                _core.RunContinuationsAsynchronously = true;
             }
         }
 
@@ -1361,6 +1610,8 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
     private const int SharedBatchThreshold = 16;
 
     private readonly ConcurrentBag<RedisConnection> _idleExclusive = [];
+    private readonly ConcurrentDictionary<RedisConnection, byte> _rentedExclusive = new();
+    private readonly CancellationTokenSource _disposeCts = new();
     private readonly SemaphoreSlim _limiter;
     private readonly object _sharedLock = new();
     private readonly List<RedisConnection> _shared = [];
@@ -1535,7 +1786,16 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
 
     private async ValueTask<RedisConnection> CreateSharedAsync(bool warmup, CancellationToken cancellationToken)
     {
-        await _createGate.WaitAsync(cancellationToken);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+        try
+        {
+            await _createGate.WaitAsync(linked.Token);
+        }
+        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(nameof(RedisConnectionPool));
+        }
+
         try
         {
             if (Volatile.Read(ref _disposed) != 0)
@@ -1629,7 +1889,16 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
     {
         // 池被拓扑刷新替换后不能再新建到旧端点的连接：调用方会捕获 ODE 并重新解析。
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        _limiter.Wait(cancellationToken);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+        try
+        {
+            _limiter.Wait(linked.Token);
+        }
+        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(nameof(RedisConnectionPool));
+        }
+
         try
         {
             // 等许可期间池可能被释放，拿到许可后必须再确认一次。
@@ -1638,6 +1907,14 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
             {
                 if (connection.IsConnected)
                 {
+                    _rentedExclusive[connection] = 0;
+                    if (Volatile.Read(ref _disposed) != 0)
+                    {
+                        _rentedExclusive.TryRemove(connection, out _);
+                        connection.DisposeSync();
+                        throw new ObjectDisposedException(nameof(RedisConnectionPool));
+                    }
+
                     return connection;
                 }
 
@@ -1649,6 +1926,15 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
             try
             {
                 connection.ConnectSync(cancellationToken);
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                _rentedExclusive[connection] = 0;
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    _rentedExclusive.TryRemove(connection, out _);
+                    connection.DisposeSync();
+                    throw new ObjectDisposedException(nameof(RedisConnectionPool));
+                }
+
                 return connection;
             }
             catch
@@ -1666,6 +1952,7 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
 
     public void ReturnSync(RedisConnection connection)
     {
+        _rentedExclusive.TryRemove(connection, out _);
         try
         {
             if (connection.IsConnected && Volatile.Read(ref _disposed) == 0)
@@ -1687,10 +1974,19 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
     {
         // 池被拓扑刷新替换后不能再新建到旧端点的连接：调用方会捕获 ODE 并重新解析。
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (!_limiter.Wait(0, cancellationToken))
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+        try
         {
-            await _limiter.WaitAsync(cancellationToken);
+            if (!_limiter.Wait(0, linked.Token))
+            {
+                await _limiter.WaitAsync(linked.Token);
+            }
         }
+        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(nameof(RedisConnectionPool));
+        }
+
         try
         {
             // 等许可期间池可能被释放，拿到许可后必须再确认一次。
@@ -1699,6 +1995,14 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
             {
                 if (connection.IsConnected)
                 {
+                    _rentedExclusive[connection] = 0;
+                    if (Volatile.Read(ref _disposed) != 0)
+                    {
+                        _rentedExclusive.TryRemove(connection, out _);
+                        await connection.DisposeAsync();
+                        throw new ObjectDisposedException(nameof(RedisConnectionPool));
+                    }
+
                     return connection;
                 }
 
@@ -1710,6 +2014,15 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
             try
             {
                 await connection.ConnectAsync(cancellationToken);
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                _rentedExclusive[connection] = 0;
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    _rentedExclusive.TryRemove(connection, out _);
+                    await connection.DisposeAsync();
+                    throw new ObjectDisposedException(nameof(RedisConnectionPool));
+                }
+
                 return connection;
             }
             catch
@@ -1727,6 +2040,7 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
 
     public async ValueTask ReturnAsync(RedisConnection connection)
     {
+        _rentedExclusive.TryRemove(connection, out _);
         try
         {
             if (connection.IsConnected && Volatile.Read(ref _disposed) == 0)
@@ -1831,6 +2145,8 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
             return;
         }
 
+        // 唤醒等许可/等创建权的调用方，避免持有者卡在阻塞命令上时等待者永不被唤醒。
+        _disposeCts.Cancel();
         _sweepTimer?.Dispose();
 
         RedisConnection[] shared;
@@ -1848,6 +2164,12 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
         while (_idleExclusive.TryTake(out RedisConnection? connection))
         {
             await connection.DisposeAsync();
+        }
+
+        foreach (RedisConnection connection in _rentedExclusive.Keys)
+        {
+            _rentedExclusive.TryRemove(connection, out _);
+            connection.Abort();
         }
     }
 
@@ -1862,6 +2184,7 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
             return;
         }
 
+        _disposeCts.Cancel();
         _sweepTimer?.Dispose();
 
         RedisConnection[] shared;
@@ -1879,6 +2202,12 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
         while (_idleExclusive.TryTake(out RedisConnection? connection))
         {
             connection.DisposeSync();
+        }
+
+        foreach (RedisConnection connection in _rentedExclusive.Keys)
+        {
+            _rentedExclusive.TryRemove(connection, out _);
+            connection.Abort();
         }
     }
 }

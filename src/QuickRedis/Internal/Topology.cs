@@ -303,9 +303,13 @@ internal sealed class SentinelRouter : ITopologyRouter
             {
                 // 共享任务绝不能绑在发起方的取消令牌上：一个被取消的调用方会让所有等这次刷新的命令
                 // 一起失败，还会白烧退避窗口。核心任务自己带超时兜底。
+                // 先挂占位任务再启动：同步跑完的刷新在收尾里清 _refreshInFlight 时，
+                // 不会反过来被字段赋值把已完成的旧任务写回（那会让后续刷新永远空转）。
                 long seq = ++_refreshSeq;
-                inFlight = RefreshCoreAsync(seq);
+                var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                inFlight = completion.Task;
                 _refreshInFlight = inFlight;
+                _ = RunRefreshAsync(seq, completion);
             }
         }
 
@@ -314,13 +318,17 @@ internal sealed class SentinelRouter : ITopologyRouter
         ThrowIfDisposed();
     }
 
-    private async Task RefreshCoreAsync(long seq)
+    private async Task RunRefreshAsync(long seq, TaskCompletionSource completion)
     {
         bool applied = false;
         try
         {
             using var bound = new CancellationTokenSource(RefreshTimeoutMs);
             applied = await RefreshOnceAsync(seq, bound.Token);
+        }
+        catch
+        {
+            // 刷新内部已按哨兵逐个消化异常；兜底保证等待方一定被唤醒
         }
         finally
         {
@@ -329,6 +337,8 @@ internal sealed class SentinelRouter : ITopologyRouter
                 _refreshInFlight = null;
                 _nextAllowedRefreshMs = Environment.TickCount64 + (applied ? 10_000 : 1_000);
             }
+
+            completion.TrySetResult();
         }
     }
 
@@ -789,8 +799,11 @@ internal sealed class ClusterRouter : ITopologyRouter
             else
             {
                 // 同哨兵面：共享任务不绑发起方的令牌，避免一个取消拖垮所有等拓扑的命令。
-                inFlight = RefreshCoreAsync();
+                // 先挂占位任务再启动，避免同步跑完的刷新被随后的字段赋值写成"永不过期的已完成任务"。
+                var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                inFlight = completion.Task;
                 _refreshInFlight = inFlight;
+                _ = RunRefreshAsync(completion);
             }
         }
 
@@ -798,13 +811,17 @@ internal sealed class ClusterRouter : ITopologyRouter
         ThrowIfDisposed();
     }
 
-    private async Task RefreshCoreAsync()
+    private async Task RunRefreshAsync(TaskCompletionSource completion)
     {
         bool applied = false;
         try
         {
             using var bound = new CancellationTokenSource(5000);
             applied = await RefreshOnceAsync(bound.Token);
+        }
+        catch
+        {
+            // 刷新内部已按种子节点逐个消化异常；兜底保证等待方一定被唤醒
         }
         finally
         {
@@ -813,6 +830,8 @@ internal sealed class ClusterRouter : ITopologyRouter
                 _refreshInFlight = null;
                 _nextAllowedRefreshMs = Environment.TickCount64 + (applied ? 60_000 : 1_000);
             }
+
+            completion.TrySetResult();
         }
     }
 

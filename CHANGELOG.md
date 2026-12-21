@@ -20,6 +20,8 @@
 - **事务防重放**：`Exec` 半途失败后 `EXEC` 不再允许重发同一批命令——没有 MULTI 时逐条真实执行就是重复副作用；"已尝试执行"闩锁用 `Interlocked.CompareExchange` 原子抢占（判读与置位一步完成，并发双 `Exec` 只有一个能进），已结束的事务禁止再 Queue/Exec/Discard，Dispose/Discard 清场路径不受影响。
 - **基准靶一致性加固（不影响包）**：五方 `GlobalSetup` 写入探针键并由每家各读一次，连接串/库序号配错当场失败而不是拿两台服务器的数字对比；SharpRedis/NewLife 目标从同一连接串派生；并发项统一 `ValueTask`/`Task` 归一，消除某一家的额外状态机；新增 FreeRedis 同步 GET/SET 与 SE `CreateBatch` 显式批对照项；修复 `Convert.ToString` 对 SharpRedis `RedisValue` 的二义性（CS0121，基准工程编译失败）。
 - **新增 9 个回归用例**（双 TFM 各 1 次执行）：`RedisValueInput` 跨表示相等与哈希、空键数组参数校验（SUNION/SINTER/SDIFF/PFCOUNT 两面）、SET 冲突旗标校验（KEEPTTL+NX 合法、SetOptions/SetGet 互斥拒）、异步与同步事务结束后拒绝 Queue/Exec/Discard（断言第二次 Exec 不会重放命令）、集群释放后直接路由入口全部拒绝且不重建池、独占管道读失败判死连接、同步 TLS 握手遵守超时与取消。文档口径（README / 使用文档 / 本版变更说明）随反射发现数同步。
+- **`receiveTimeout` 覆盖异步路径**：多路复用连接增加看门狗，最早在途命令等待超过 `receiveTimeout` 即判死整条连接并抛 `TimeoutException`，半开连接或服务端不回包不再永久挂起；异步握手与非阻塞独占读同样以它封顶，设为 0 关闭该限制。同步阻塞命令等待期间的取消令牌会关闭底层传输以打断阻塞读（连接随之判死）。
+- **释放与拓扑刷新生命周期收口**：锁看门狗收尾与订阅释放等待设 5 秒上限，挂住的续期/接收任务不再阻塞释放；哨兵与集群刷新先挂占位任务再启动，避免同步完成的刷新被字段写回成永不过期的已完成任务；哨兵/集群回退路径的阻塞命令透传 `blocking: true`，不再占用共享连接。新增静默服务端超时、取消与释放回归用例。
 
 ## 10.4.1
 
@@ -110,7 +112,7 @@
   - 键/过期：`ExpireCondition`（NX/XX/GT/LT）+ 四个过期命令的条件重载、`SetOptions`（XX/EXAT/PXAT/KEEPTTL）、`SetGet`、`GetEx` 的 EXAT/PXAT、`Copy` 带 DB、`Object Encoding/IdleTime/RefCount/Freq`、`Memory Usage/Doctor/Stats`、`Sort` 与 `SortStore` 拆开（`SORT … STORE` 返回计数而非数组，混在一个返回类型里会丢结果）、`SortRo`、`Lcs`/`LcsIdx`、`Wait`、`FlushAll`、`SwapDb`。
   - 集群与分片：`ScanKeys`/`ScanKeysAsync`（IAsyncEnumerable）按主节点扇出——既有 `ScanAsync` 是节点本地命令，集群下只能看到一个节点的键；`CLUSTER SLOTS/SHARDS/KEYSLOT/COUNTKEYSINSLOT/GETKEYSINSLOT/REPLICAS/MYID`，其中 COUNT/GET 走新增的按槽路由通路（节点本地命令按空键路由会随机落点、只返回该节点份额）；`SPublish`、`PUBSUB SHARDCHANNELS/SHARDNUMSUB/NUMPAT`。`SSUBSCRIBE` 需要按槽分布的常驻订阅连接，属订阅者改造，本轮未做。
   - 管理面：`SLOWLOG GET/LEN/RESET`、`ACL WHOAMI/LIST/GETUSER/CAT`、`CLIENT LIST/ID/INFO/GETREDIR/UNBLOCK`、`COMMAND COUNT/INFO`、`LATENCY LATEST/HISTORY/RESET`。
-- **测试册新增 10 册**：ClusterTests、ScriptingTests、SortedSetTests、StreamTests、ListSetTests、GeoBitFieldTests、KeyAdminTests、AdminTests、DisconnectRetryTests，加上既有各册共 408 例；本机 Windows 5.0.14 与 LAN 7.4.9 双靶验证，高版本命令按服务器版本动态跳过（本机 336 过 / 72 跳，7.4.9 全 202 过，哨兵演练册 2 例只在 -Drill 一次性靶上跑）。新增 `DocConsistencyTests` 把 README / 使用文档 / 本版变更说明里的测试数量与反射发现数对账（此前 314 / 322 / 346 三套数字并存），并要求写死地址的用例就地标注「靶无关」——否则 QUICKREDIS_TEST_CONNECTION 指到别处时跳过判断与被测服务器会分叉。
+- **测试册新增 10 册**：ClusterTests、ScriptingTests、SortedSetTests、StreamTests、ListSetTests、GeoBitFieldTests、KeyAdminTests、AdminTests、DisconnectRetryTests，加上既有各册共 420 例；本机 Windows 5.0.14 与 LAN 7.4.9 双靶验证，高版本命令按服务器版本动态跳过（本机 348 过 / 72 跳，7.4.9 全 208 过，哨兵演练册 2 例只在 -Drill 一次性靶上跑）。新增 `DocConsistencyTests` 把 README / 使用文档 / 本版变更说明里的测试数量与反射发现数对账（此前 314 / 322 / 346 三套数字并存），并要求写死地址的用例就地标注「靶无关」——否则 QUICKREDIS_TEST_CONNECTION 指到别处时跳过判断与被测服务器会分叉。
 - **哨兵与主从路径补覆盖**：此前 0 测试。新增 `SentinelTests`（主节点发现、写入落到真主——用直连同库核对、副本被发现、同步面走通、缺 masterName/哨兵节点时构造期报错）与 `MasterReplicaTests`（写落主池、读轮询到副本池——副本上可见复制后的值、无副本时读回退主池、多键命令）；`MasterReplicaRouter` / `SentinelRouter` 增加只读诊断访问器 `PrimaryPool` / `ReplicaPools` 作为读路由证据，不在热路径加计数器。一键靶脚本 `scripts/run-sentinel-tests.ps1`（起副本 6380 + 哨兵 26379，`-Stop` 只关自己拉起的节点）与 `scripts/run-cluster-tests.ps1`（起三主集群 7001-7003）。真实故障切换演练需关停主节点、会影响同靶其它用例，未纳入常规册，已写进"已知限制"。
 
 ## 10.3.1

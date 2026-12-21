@@ -293,15 +293,29 @@ public sealed class QuickRedisSubscriber : IAsyncDisposable
         _stop.Cancel();
         try
         {
-            await _receiveLoop;
+            // 回调可能长时间阻塞或底层流取消不生效：等待设上限，不能让释放永久挂起。
+            await _receiveLoop.WaitAsync(TimeSpan.FromSeconds(5));
         }
         catch
         {
-            // 循环内部已消化异常
+            // 循环内部已消化异常；超时也继续走连接关闭
         }
 
         await _connection.DisposeAsync();
         await _pool.ReturnAsync(_connection);
-        _stop.Dispose();
+        if (_receiveLoop.IsCompleted)
+        {
+            _stop.Dispose();
+        }
+        else
+        {
+            _ = _receiveLoop.ContinueWith(
+                static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                _stop,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
+        }
     }
 }

@@ -34,6 +34,97 @@ public sealed class ConnectionTimeoutTests
             Task.Run(() => client.Sync.Ping(cts.Token)));
     }
 
+    [Fact]
+    public async Task async_command_times_out_on_silent_server()
+    {
+        using SilentTcpServer server = new();
+        await using QuickRedisClient client = QuickRedisClient.Standalone(
+            $"127.0.0.1:{server.Port},connectTimeout=1000,receiveTimeout=250,idleseconds=0,maxPoolSize=1");
+
+        Stopwatch sw = Stopwatch.StartNew();
+        await Assert.ThrowsAsync<TimeoutException>(() => client.PingAsync().AsTask());
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"异步命令超时耗时异常：{sw.Elapsed}");
+    }
+
+    [Fact]
+    public async Task async_handshake_times_out_on_silent_server()
+    {
+        using SilentTcpServer server = new();
+        await using QuickRedisClient client = QuickRedisClient.Standalone(
+            $"127.0.0.1:{server.Port},password=secret,connectTimeout=1000,receiveTimeout=250,idleseconds=0,maxPoolSize=1");
+
+        Stopwatch sw = Stopwatch.StartNew();
+        await Assert.ThrowsAsync<TimeoutException>(() => client.PingAsync().AsTask());
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"异步握手超时耗时异常：{sw.Elapsed}");
+    }
+
+    [Fact]
+    public async Task async_pipeline_times_out_on_silent_server()
+    {
+        using SilentTcpServer server = new();
+        await using QuickRedisClient client = QuickRedisClient.Standalone(
+            $"127.0.0.1:{server.Port},connectTimeout=1000,receiveTimeout=250,idleseconds=0,maxPoolSize=1");
+
+        Stopwatch sw = Stopwatch.StartNew();
+        await Assert.ThrowsAsync<TimeoutException>(() => client.PipelineAsync([["PING"]]).AsTask());
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"异步管道超时耗时异常：{sw.Elapsed}");
+    }
+
+    [Fact]
+    public async Task sync_blocking_command_honors_cancellation_on_silent_server()
+    {
+        using SilentTcpServer server = new();
+        using QuickRedisClient client = QuickRedisClient.Standalone(
+            $"127.0.0.1:{server.Port},connectTimeout=1000,receiveTimeout=5000,idleseconds=0,maxPoolSize=1");
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(250));
+
+        Stopwatch sw = Stopwatch.StartNew();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            Task.Run(() => client.Sync.BLPop(["queue"], 0, cts.Token)));
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"同步阻塞命令取消耗时异常：{sw.Elapsed}");
+    }
+
+    [Fact]
+    public async Task async_blocking_command_honors_cancellation_on_silent_server()
+    {
+        using SilentTcpServer server = new();
+        await using QuickRedisClient client = QuickRedisClient.Standalone(
+            $"127.0.0.1:{server.Port},connectTimeout=1000,receiveTimeout=5000,idleseconds=0,maxPoolSize=1");
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(250));
+
+        Stopwatch sw = Stopwatch.StartNew();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            client.BLPopAsync(["queue"], 0, cts.Token).AsTask());
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"异步阻塞命令取消耗时异常：{sw.Elapsed}");
+    }
+
+    [Fact]
+    public async Task dispose_unblocks_inflight_blocking_command_and_limiter_waiters()
+    {
+        using SilentTcpServer server = new();
+        QuickRedisClient client = QuickRedisClient.Standalone(
+            $"127.0.0.1:{server.Port},connectTimeout=1000,receiveTimeout=5000,idleseconds=0,maxPoolSize=1");
+
+        Task<Exception?> first = Task.Run(() => Record.Exception(() => client.Sync.BLPop(["queue"], 0)));
+        Task<Exception?> second = Task.Run(() => Record.Exception(() => client.Sync.BLPop(["queue"], 0)));
+        await Task.Delay(200);
+        client.Dispose();
+
+        await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.NotNull(await first);
+        Assert.NotNull(await second);
+    }
+
     private sealed class SilentTcpServer : IDisposable
     {
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
