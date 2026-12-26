@@ -256,7 +256,19 @@ internal sealed class RespReader(Stream stream)
 
     public async ValueTask<RedisResult> ReadAsync(CancellationToken cancellationToken = default)
     {
-        int marker = await ReadByteAsync(cancellationToken);
+        // 首字节的补缓冲就地 await，不再经 ReadByteAsync→FillAsync 两层 async 转发：
+        // 每层挂起都会在每次读回复时多建一层状态机（单发 GET 实测多分配约 136 B）。
+        if (_position == _length)
+        {
+            _length = await stream.ReadAsync(_buffer, cancellationToken);
+            _position = 0;
+            if (_length == 0)
+            {
+                throw new EndOfStreamException("Redis 连接已关闭");
+            }
+        }
+
+        int marker = _buffer[_position++];
         switch (marker)
         {
             case '+':

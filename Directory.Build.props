@@ -26,7 +26,7 @@
       DocConsistencyTests.package_metadata_matches_changelog 把关，之前正是因为没有这道闸，
       10.4.0 及以前的包根本没有 Release Notes 栏。
     -->
-    <PackageReleaseNotes>10.4.3 性能与正确性收口：修独占租用的固定分配并重做参数编组（同步面参数不再分配，BDN 同步 GET 32 B / SET 0 B、100 条管道 5.56 KB）；锁争用在同一客户端内改为释放即唤醒（8 方争用 160 次交接 123–153→22–25 ms），退避可配；大值直读目标数组（1 MB GET 的 CPU 时间约减半）；事务固定两次往返；端点 ToString 不再带出密码；看门狗空闲长睡且入队即唤醒；修复 SORT 多 GET 参数槽溢出与 null 参数数组编码成空多批，新增 13 个回归用例。完整变更记录见 https://github.com/mr-yangli/QuickRedis/blob/main/CHANGELOG.md</PackageReleaseNotes>
+    <PackageReleaseNotes>10.4.3 性能与正确性收口：修独占租用的固定分配并重做参数编组（同步面参数不再分配，BDN 同步 GET 32 B / SET 0 B、100 条管道 5.56 KB）；锁争用在同一客户端内改为释放即唤醒（8 方争用 160 次交接 123–153→22–25 ms），退避可配；大值直读目标数组（1 MB GET 的 CPU 时间约减半）；事务固定两次往返；端点 ToString 不再带出密码；看门狗空闲长睡且入队即唤醒；异步读路径首段扁平化（单发 GET 分配 936→800 B、PING 1111→976 B）；修复 SORT 多 GET 参数槽溢出与 null 参数数组编码成空多批，新增 13 个回归用例。完整变更记录见 https://github.com/mr-yangli/QuickRedis/blob/main/CHANGELOG.md</PackageReleaseNotes>
     <PackageTags>redis;client;connection;high-performance;aot;sentinel;cluster</PackageTags>
   </PropertyGroup>
 
