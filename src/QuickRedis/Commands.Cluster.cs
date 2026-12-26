@@ -41,7 +41,7 @@ public sealed partial class QuickRedisClient
         }
     }
 
-    /// <summary>ScanKeysAsync 的收集版（一次性拿到全部键）。</summary>
+    /// <summary>ScanKeysAsync 的收集版（一次性拿到全部键）。各主节点并行 SCAN：总时长取决于最慢的节点，而不是各节点之和。</summary>
     public async ValueTask<string[]> ScanKeysAllAsync(
         string? match = null,
         long count = 100,
@@ -49,13 +49,46 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        var keys = new List<string>();
-        await foreach (string key in ScanKeysAsync(match, count, type, cancellationToken))
+        ThrowIfDisposed();
+        IReadOnlyList<RedisConnectionPool> masters = await _router.ResolveAllMastersAsync(cancellationToken);
+        List<string>[] perMaster = await Task.WhenAll(
+            masters.Select(pool => ScanPoolKeysAsync(pool, match, count, type, cancellationToken))
+        );
+        string[] keys = new string[perMaster.Sum(list => list.Count)];
+        int offset = 0;
+        foreach (List<string> list in perMaster)
         {
-            keys.Add(key);
+            list.CopyTo(keys, offset);
+            offset += list.Count;
         }
 
-        return [.. keys];
+        return keys;
+    }
+
+    private static async Task<List<string>> ScanPoolKeysAsync(
+        RedisConnectionPool pool,
+        string? match,
+        long count,
+        string? type,
+        CancellationToken cancellationToken
+    )
+    {
+        var keys = new List<string>();
+        long cursor = 0;
+        do
+        {
+            (long next, RedisValue[] items) = ParseScanReply(
+                await pool.SendAsync(BuildKeyScanArgs(cursor, match, count, type), cancellationToken));
+            foreach (RedisValue item in items)
+            {
+                keys.Add(item.ToString());
+            }
+
+            cursor = next;
+        }
+        while (cursor != 0);
+
+        return keys;
     }
 
     /// <summary>同步版全键空间遍历（集群下扇出到全部主节点，逐节点独占连接同步 I/O）。</summary>
@@ -153,7 +186,7 @@ public sealed partial class QuickRedisClient
 
     internal static string[] BuildKeyScanArgs(long cursor, string? match, long count, string? type)
     {
-        var args = new List<string> { "SCAN", cursor.ToString(CultureInfo.InvariantCulture) };
+        var args = StackArgs.Of<string>("SCAN", cursor.ToString(CultureInfo.InvariantCulture));
         if (match is not null)
         {
             args.Add("MATCH");
@@ -172,7 +205,7 @@ public sealed partial class QuickRedisClient
             args.Add(type);
         }
 
-        return [.. args];
+        return args.Written.ToArray();
     }
 
     // ---- CLUSTER 子命令 ---------------------------------------------------------------------
@@ -202,14 +235,14 @@ public sealed partial class QuickRedisClient
             false,
             cancellationToken
         );
-        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>CLUSTER REPLICAS：列出某主节点的副本。</summary>
     public async ValueTask<RedisValue[]> ClusterReplicasAsync(string nodeId, CancellationToken cancellationToken = default)
     {
         RedisResult result = await ExecuteResultAsync(["CLUSTER", "REPLICAS", nodeId], string.Empty, false, false, cancellationToken);
-        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>CLUSTER MYID：本节点 ID。</summary>
@@ -229,7 +262,7 @@ public sealed partial class QuickRedisClient
     {
         string[] args = pattern is null ? ["PUBSUB", "SHARDCHANNELS"] : ["PUBSUB", "SHARDCHANNELS", pattern];
         RedisResult result = await ExecuteResultAsync(args, string.Empty, false, false, cancellationToken);
-        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>PUBSUB SHARDNUMSUB：分片频道订阅者数（扁平 频道/数量 数组）。</summary>

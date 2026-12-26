@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 
 namespace QuickRedis;
 
@@ -34,6 +35,62 @@ public sealed record RedisEndPoint(
     int IdleSeconds = 300,
     string? ClientName = null)
 {
+    /// <summary>
+    /// 记录类型合成的 ToString 会把 Password 原样打出来，而端点对象常被写进日志与异常消息；
+    /// 这里保持记录类型的字段罗列格式，只把密码换成打码（sealed record 的 PrintMembers 是私有的，只能换 ToString）。
+    /// </summary>
+    public override string ToString()
+    {
+        var builder = new StringBuilder(192);
+        builder.Append("RedisEndPoint { ");
+        AppendMembers(builder);
+        builder.Append(" }");
+        return builder.ToString();
+    }
+
+    private void AppendMembers(StringBuilder builder)
+    {
+        builder.Append("Host = ").Append(Host);
+        builder.Append(", Port = ").Append(Port.ToString(CultureInfo.InvariantCulture));
+        builder.Append(", Password = ");
+        if (Password is not null)
+        {
+            builder.Append("***");
+        }
+        else
+        {
+            builder.Append("null");
+        }
+
+        builder.Append(", Database = ").Append(Database.ToString(CultureInfo.InvariantCulture));
+        builder.Append(", User = ");
+        if (User is not null)
+        {
+            builder.Append('"').Append(User).Append('"');
+        }
+        else
+        {
+            builder.Append("null");
+        }
+
+        builder.Append(", Ssl = ").Append(Ssl);
+        builder.Append(", ConnectTimeoutMs = ").Append(ConnectTimeoutMs.ToString(CultureInfo.InvariantCulture));
+        builder.Append(", ReceiveTimeoutMs = ").Append(ReceiveTimeoutMs.ToString(CultureInfo.InvariantCulture));
+        builder.Append(", MinPoolSize = ").Append(MinPoolSize.ToString(CultureInfo.InvariantCulture));
+        builder.Append(", MaxPoolSize = ").Append(MaxPoolSize.ToString(CultureInfo.InvariantCulture));
+        builder.Append(", IdleSeconds = ").Append(IdleSeconds.ToString(CultureInfo.InvariantCulture));
+        builder.Append(", ClientName = ");
+        if (ClientName is not null)
+        {
+            builder.Append('"').Append(ClientName).Append('"');
+        }
+        else
+        {
+            builder.Append("null");
+        }
+
+    }
+
     /// <summary>
     /// 取值校验：连接串解析与 <see cref="QuickRedisClient.Create"/> 两个真实入口都会调用，
     /// 避免非法值拖到建连或 SemaphoreSlim 构造时才炸出看不懂的异常。
@@ -294,6 +351,16 @@ public sealed class RedisOptions
     /// 读命令始终重试（重发无副作用）。
     /// </summary>
     public bool RetryWritesOnDisconnect { get; set; } = true;
+
+    /// <summary>
+    /// 分布式锁（<c>Acquire</c> / <c>AcquireAsync</c>）争用时的退避起点：第一次重试前等这么久，之后按 2 的幂
+    /// 退避到 <see cref="LockRetryMax"/>，带 ±25% 抖动。默认 2 毫秒。同一客户端里持有者一释放，等待方会立即
+    /// 被唤醒重试；退避只决定感知不到释放方（别的进程持有）时的轮询节奏。
+    /// </summary>
+    public TimeSpan LockRetryBase { get; set; } = TimeSpan.FromMilliseconds(2);
+
+    /// <summary>分布式锁争用退避的上限，默认 50 毫秒；不能小于 <see cref="LockRetryBase"/>。</summary>
+    public TimeSpan LockRetryMax { get; set; } = TimeSpan.FromMilliseconds(50);
 
     /// <summary>单机拓扑选项</summary>
     public static RedisOptions Standalone(string connectionString) =>

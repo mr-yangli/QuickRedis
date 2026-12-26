@@ -33,7 +33,7 @@ public sealed partial class QuickRedisClient
     public async ValueTask<RedisValue[]> AclListAsync(CancellationToken cancellationToken = default)
     {
         RedisResult result = await ExecuteResultAsync(["ACL", "LIST"], string.Empty, false, false, cancellationToken);
-        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>ACL GETUSER：某用户的规则（扁平 map 数组）。</summary>
@@ -45,7 +45,7 @@ public sealed partial class QuickRedisClient
     {
         string[] args = category is null ? ["ACL", "CAT"] : ["ACL", "CAT", category];
         RedisResult result = await ExecuteResultAsync(args, string.Empty, false, false, cancellationToken);
-        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     // ---- CLIENT -----------------------------------------------------------------------------

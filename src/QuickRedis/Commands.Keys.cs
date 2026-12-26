@@ -1,4 +1,5 @@
 using System.Globalization;
+using QuickRedis.Internal;
 
 namespace QuickRedis;
 
@@ -38,38 +39,38 @@ public sealed partial class QuickRedisClient
     // ---- Key / 过期 补充 -------------------------------------------------------------------
 
     /// <summary>EXPIRE 带条件（Redis 7.0+）。</summary>
-    public async ValueTask<bool> ExpireAsync(string key, TimeSpan expiry, ExpireCondition condition, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(
-            // 与不带条件的 ExpireAsync 一致使用毫秒：EXPIRE 的秒精度会把 500ms 截断成 0，
-            // 而 EXPIRE key 0 会立即删除键。
-            ["PEXPIRE", key, ((long)expiry.TotalMilliseconds).ToString(CultureInfo.InvariantCulture), .. ConditionArgs(condition)],
-            key,
-            true,
-            cancellationToken)).ToBoolean();
+    public async ValueTask<bool> ExpireAsync(string key, TimeSpan expiry, ExpireCondition condition, CancellationToken cancellationToken = default)
+    {
+        // 与不带条件的 ExpireAsync 一致使用毫秒：EXPIRE 的秒精度会把 500ms 截断成 0，
+        // 而 EXPIRE key 0 会立即删除键。
+        var args = StackArgs.Of<string>("PEXPIRE", key, ((long)expiry.TotalMilliseconds).ToString(CultureInfo.InvariantCulture));
+        args.Advance(AppendCondition(args.Free, condition));
+        return (await ExecuteSpanAsync(args.Written, key, true, cancellationToken)).ToBoolean();
+    }
 
     /// <summary>PEXPIRE（毫秒）带条件（Redis 7.0+）。</summary>
-    public async ValueTask<bool> PExpireAsync(string key, long milliseconds, ExpireCondition condition = ExpireCondition.None, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(
-            ["PEXPIRE", key, milliseconds.ToString(CultureInfo.InvariantCulture), .. ConditionArgs(condition)],
-            key,
-            true,
-            cancellationToken)).ToBoolean();
+    public async ValueTask<bool> PExpireAsync(string key, long milliseconds, ExpireCondition condition = ExpireCondition.None, CancellationToken cancellationToken = default)
+    {
+        var args = StackArgs.Of<string>("PEXPIRE", key, milliseconds.ToString(CultureInfo.InvariantCulture));
+        args.Advance(AppendCondition(args.Free, condition));
+        return (await ExecuteSpanAsync(args.Written, key, true, cancellationToken)).ToBoolean();
+    }
 
     /// <summary>EXPIREAT 带条件（Redis 7.0+）。</summary>
-    public async ValueTask<bool> ExpireAtAsync(string key, DateTimeOffset when, ExpireCondition condition, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(
-            ["EXPIREAT", key, when.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), .. ConditionArgs(condition)],
-            key,
-            true,
-            cancellationToken)).ToBoolean();
+    public async ValueTask<bool> ExpireAtAsync(string key, DateTimeOffset when, ExpireCondition condition, CancellationToken cancellationToken = default)
+    {
+        var args = StackArgs.Of<string>("EXPIREAT", key, when.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture));
+        args.Advance(AppendCondition(args.Free, condition));
+        return (await ExecuteSpanAsync(args.Written, key, true, cancellationToken)).ToBoolean();
+    }
 
     /// <summary>PEXPIREAT（Unix 毫秒）带条件（Redis 7.0+）。</summary>
-    public async ValueTask<bool> PExpireAtAsync(string key, long unixMilliseconds, ExpireCondition condition = ExpireCondition.None, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(
-            ["PEXPIREAT", key, unixMilliseconds.ToString(CultureInfo.InvariantCulture), .. ConditionArgs(condition)],
-            key,
-            true,
-            cancellationToken)).ToBoolean();
+    public async ValueTask<bool> PExpireAtAsync(string key, long unixMilliseconds, ExpireCondition condition = ExpireCondition.None, CancellationToken cancellationToken = default)
+    {
+        var args = StackArgs.Of<string>("PEXPIREAT", key, unixMilliseconds.ToString(CultureInfo.InvariantCulture));
+        args.Advance(AppendCondition(args.Free, condition));
+        return (await ExecuteSpanAsync(args.Written, key, true, cancellationToken)).ToBoolean();
+    }
 
     /// <summary>
     /// SET 扩展选项：XX / EXAT / PXAT / KEEPTTL。
@@ -89,7 +90,7 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("KEEPTTL 不能与 EXAT/PXAT 同时使用", nameof(options));
         }
 
-        var args = new List<RedisValueInput> { "SET", key, value };
+        var args = StackArgs.Of<RedisValueInput>("SET", key, value);
         if (options.OnlyIfExists)
         {
             args.Add("XX");
@@ -111,7 +112,7 @@ public sealed partial class QuickRedisClient
             args.Add("KEEPTTL");
         }
 
-        return (await ExecuteInputsAsync(key, true, cancellationToken, [.. args])).AsValue().ToBoolean();
+        return (await ExecuteInputsSpanAsync(key, true, cancellationToken, args.Written)).AsValue().ToBoolean();
     }
 
     /// <summary>SET … GET（Redis 6.2+）：写入并返回旧值（键原本不存在时为 nil）。</summary>
@@ -129,7 +130,7 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("NX 与 XX 不能同时使用", nameof(onlyIfExists));
         }
 
-        var args = new List<RedisValueInput> { "SET", key, value };
+        var args = StackArgs.Of<RedisValueInput>("SET", key, value);
         if (expiry.HasValue)
         {
             args.Add("PX");
@@ -147,7 +148,7 @@ public sealed partial class QuickRedisClient
         }
 
         args.Add("GET");
-        return (await ExecuteInputsAsync(key, true, cancellationToken, [.. args])).AsValue();
+        return (await ExecuteInputsSpanAsync(key, true, cancellationToken, args.Written)).AsValue();
     }
 
     /// <summary>GETEX … EXAT（Unix 秒）。</summary>
@@ -161,13 +162,19 @@ public sealed partial class QuickRedisClient
     /// <summary>COPY 到指定 db（集群不支持跨 db）。</summary>
     public async ValueTask<bool> CopyAsync(string source, string destination, int database, bool replace = false, CancellationToken cancellationToken = default)
     {
-        var args = new List<string> { "COPY", source, destination, "DB", database.ToString(CultureInfo.InvariantCulture) };
+        var args = StackArgs.Of<string>(
+            "COPY",
+            source,
+            destination,
+            "DB",
+            database.ToString(CultureInfo.InvariantCulture)
+        );
         if (replace)
         {
             args.Add("REPLACE");
         }
 
-        return (await ExecuteAsync([.. args], source, true, cancellationToken)).ToBoolean();
+        return (await ExecuteSpanAsync(args.Written, source, true, cancellationToken)).ToBoolean();
     }
 
     // ---- OBJECT / MEMORY ------------------------------------------------------------------
@@ -232,7 +239,7 @@ public sealed partial class QuickRedisClient
             false,
             cancellationToken
         );
-        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>SORT … STORE：排序结果写入 destination，返回元素数。</summary>
@@ -276,7 +283,7 @@ public sealed partial class QuickRedisClient
             false,
             cancellationToken
         );
-        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>LCS：最长公共子序列（Redis 7.0+），返回子序列字符串。</summary>
@@ -286,7 +293,7 @@ public sealed partial class QuickRedisClient
     /// <summary>LCS IDX：返回匹配区间结构（Redis 7.0+）。</summary>
     public ValueTask<RedisResult> LcsIdxAsync(string key1, string key2, long? minMatchLen = null, bool withMatchLen = false, CancellationToken cancellationToken = default)
     {
-        var args = new List<string> { "LCS", key1, key2, "IDX" };
+        var args = StackArgs.Of<string>("LCS", key1, key2, "IDX");
         if (minMatchLen.HasValue)
         {
             args.Add("MINMATCHLEN");
@@ -298,7 +305,7 @@ public sealed partial class QuickRedisClient
             args.Add("WITHMATCHLEN");
         }
 
-        return ExecuteResultAsync([.. args], key1, false, false, cancellationToken);
+        return ExecuteResultSpanAsync(args.Written, key1, false, false, cancellationToken);
     }
 
     /// <summary>
@@ -344,7 +351,10 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("LIMIT 需要 offset 与 count 同时给出");
         }
 
-        var args = new List<string> { command, key };
+        // GET 模式数量由调用方决定、没有上界：用池化缓冲而不是 16 槽的栈上参数槽。
+        using var args = RentedArgs<string>.Rent(12 + (get?.Count ?? 0) * 2);
+        args.Add(command);
+        args.Add(key);
         if (!string.IsNullOrEmpty(by))
         {
             args.Add("BY");
@@ -383,32 +393,33 @@ public sealed partial class QuickRedisClient
             args.Add(store);
         }
 
-        return [.. args];
+        return args.ToArray();
     }
 
-    internal static string[] ConditionArgs(ExpireCondition condition)
+    /// <summary>把 EXPIRE 的条件词（NX/XX/GT/LT）写进 target，返回写入个数；调用方随后 Advance。</summary>
+    internal static int AppendCondition(Span<string> target, ExpireCondition condition)
     {
-        var args = new List<string>();
+        int count = 0;
         if ((condition & ExpireCondition.OnlyIfNoTtl) != 0)
         {
-            args.Add("NX");
+            target[count++] = "NX";
         }
 
         if ((condition & ExpireCondition.OnlyIfHasTtl) != 0)
         {
-            args.Add("XX");
+            target[count++] = "XX";
         }
 
         if ((condition & ExpireCondition.GreaterThan) != 0)
         {
-            args.Add("GT");
+            target[count++] = "GT";
         }
 
         if ((condition & ExpireCondition.LessThan) != 0)
         {
-            args.Add("LT");
+            target[count++] = "LT";
         }
 
-        return [.. args];
+        return count;
     }
 }

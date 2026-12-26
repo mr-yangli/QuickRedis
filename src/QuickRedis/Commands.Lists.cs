@@ -1,4 +1,5 @@
 using System.Globalization;
+using QuickRedis.Internal;
 
 namespace QuickRedis;
 
@@ -31,7 +32,13 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        var args = new List<string> { "LPOS", key, element, "COUNT", count.ToString(CultureInfo.InvariantCulture) };
+        var args = StackArgs.Of<string>(
+            "LPOS",
+            key,
+            element,
+            "COUNT",
+            count.ToString(CultureInfo.InvariantCulture)
+        );
         if (rank.HasValue)
         {
             args.Add("RANK");
@@ -44,8 +51,8 @@ public sealed partial class QuickRedisClient
             args.Add(maxLen.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        RedisResult result = await ExecuteResultAsync([.. args], key, false, false, cancellationToken);
-        return result.IsArray ? result.AsArray().Select(x => x.AsValue().ToInt64()).ToArray() : [];
+        RedisResult result = await ExecuteResultSpanAsync(args.Written, key, false, false, cancellationToken);
+        return QuickRedisClient.ToInt64s(result);
     }
 
     /// <summary>BLMOVE（Redis 6.2+）：阻塞版 LMOVE，超时返回 nil。</summary>
@@ -112,7 +119,7 @@ public sealed partial class QuickRedisClient
             false,
             cancellationToken
         );
-        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     private async ValueTask<(string Key, RedisValue[] Values)?> MultiPopAsync(
@@ -130,20 +137,10 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("至少需要一个 key", nameof(keys));
         }
 
-        var args = new List<string>();
-        if (timeoutSeconds.HasValue)
-        {
-            args.Add(timeoutSeconds.Value.ToString("R", CultureInfo.InvariantCulture));
-        }
-
-        args.Add(keyArray.Length.ToString(CultureInfo.InvariantCulture));
-        args.AddRange(keyArray);
-        args.Add(side);
-        args.Add("COUNT");
-        args.Add(count.ToString(CultureInfo.InvariantCulture));
+        string[] args = MultiPopArguments(command, timeoutSeconds, keyArray, side, count);
 
         RedisResult result = await ExecuteResultAsync(
-            [command, .. args],
+            args,
             keyArray[0],
             true,
             timeoutSeconds.HasValue,
@@ -160,7 +157,7 @@ public sealed partial class QuickRedisClient
             return null;
         }
 
-        return (parts[0].AsValue().ToString(), parts[1].AsArray().Select(x => x.AsValue()).ToArray());
+        return (parts[0].AsValue().ToString(), QuickRedisClient.ToValues(parts[1]));
     }
 
     private async ValueTask<(string Key, (string Member, double Score)[] Items)?> ZMultiPopAsync(
@@ -178,20 +175,10 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("至少需要一个 key", nameof(keys));
         }
 
-        var args = new List<string>();
-        if (timeoutSeconds.HasValue)
-        {
-            args.Add(timeoutSeconds.Value.ToString("R", CultureInfo.InvariantCulture));
-        }
-
-        args.Add(keyArray.Length.ToString(CultureInfo.InvariantCulture));
-        args.AddRange(keyArray);
-        args.Add(min ? "MIN" : "MAX");
-        args.Add("COUNT");
-        args.Add(count.ToString(CultureInfo.InvariantCulture));
+        string[] args = MultiPopArguments(command, timeoutSeconds, keyArray, min ? "MIN" : "MAX", count);
 
         RedisResult result = await ExecuteResultAsync(
-            [command, .. args],
+            args,
             keyArray[0],
             true,
             timeoutSeconds.HasValue,

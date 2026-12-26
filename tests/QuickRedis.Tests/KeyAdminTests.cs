@@ -208,6 +208,40 @@ public class KeyAdminTests
     }
 
     /// <summary>
+    /// 回归：SORT 的 GET 模式数量没有上界，参数拼装改用 16 槽的栈上参数槽后，
+    /// 多 GET（配合 LIMIT/ALPHA/DESC/STORE）会在客户端先抛“栈上参数槽已满”，服务器本身完全支持。
+    /// </summary>
+    [Fact]
+    public async Task sort_with_many_get_patterns_stays_within_parameter_budget()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        string key = K("sortmany"), dest = K("sortmanydst");
+        string[] get5 = ["#", "#", "#", "#", "#"];
+        try
+        {
+            await client.RPushAsync(key, "3", "1", "2");
+            string[] expectedDescLimitTwo = ["3", "3", "3", "3", "3", "2", "2", "2", "2", "2"];
+
+            // SORT key LIMIT 0 2 GET # ×5 ALPHA DESC：17 个参数
+            RedisValue[] asyncSorted = await client.SortAsync(key, get: get5, offset: 0, count: 2, alpha: true, desc: true);
+            Assert.Equal(expectedDescLimitTwo, asyncSorted.Select(v => v.ToString()).ToArray());
+            RedisValue[] syncSorted = client.Sync.Sort(key, get: get5, offset: 0, count: 2, alpha: true, desc: true);
+            Assert.Equal(expectedDescLimitTwo, syncSorted.Select(v => v.ToString()).ToArray());
+
+            // SORT … STORE 再多一个目标键：4 个 GET 模式同样越过旧的 16 槽上限
+            string[] get4 = ["#", "#", "#", "#"];
+            Assert.Equal(8, await client.SortStoreAsync(key, dest, get: get4, offset: 0, count: 2, alpha: true, desc: true));
+            Assert.Equal(8, client.Sync.SortStore(key, dest, get: get4, offset: 0, count: 2, alpha: true, desc: true));
+        }
+        finally
+        {
+            await client.DelAsync(key);
+            await client.DelAsync(dest);
+        }
+    }
+
+    /// <summary>
     /// 回归：TtlAsync/Ttl 曾发 PTTL，返回毫秒却叫 TTL（差 1000 倍）。
     /// TTL 必须是秒、PTTL 必须是毫秒，两者比值约 1000。
     /// </summary>

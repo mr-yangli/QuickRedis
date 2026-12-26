@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using QuickRedis.Internal;
 
 namespace QuickRedis;
 
@@ -29,7 +30,7 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("KEEPTTL 不能与过期时间同时使用", nameof(keepTtl));
         }
 
-        var args = new List<RedisValueInput> { "SET", key, value };
+        var args = StackArgs.Of<RedisValueInput>("SET", key, value);
         if (expiry.HasValue)
         {
             args.Add("PX");
@@ -46,10 +47,9 @@ public sealed partial class QuickRedisClient
             args.Add("KEEPTTL");
         }
 
-        RedisValue result = (
-            await ExecuteInputsAsync(key, true, cancellationToken, [.. args])
-        ).AsValue();
-        return result.ToString().Equals("OK", StringComparison.OrdinalIgnoreCase);
+        return (
+            await ExecuteInputsSpanAsync(key, true, cancellationToken, args.Written)
+        ).AsValue().AsSpan.SequenceEqual("OK"u8);
     }
 
     /// <summary>SETNX：仅在键不存在时写入并设过期</summary>
@@ -138,7 +138,7 @@ public sealed partial class QuickRedisClient
             keyArray[0],
             cancellationToken: cancellationToken
         );
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>MSET：批量写入（集群下需同槽）</summary>
@@ -147,25 +147,13 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        var args = new List<RedisValueInput> { "MSET" };
-        string firstKey = string.Empty;
-        foreach (KeyValuePair<string, RedisValueInput> item in items)
-        {
-            if (args.Count == 1)
-            {
-                firstKey = item.Key;
-            }
-
-            args.Add(item.Key);
-            args.Add(item.Value);
-        }
-
-        if (args.Count == 1)
+        RedisValueInput[] arguments = MSetArguments("MSET", items, out string firstKey);
+        if (arguments.Length == 1)
         {
             return;
         }
 
-        await ExecuteInputsAsync(firstKey, true, cancellationToken, [.. args]);
+        await ExecuteInputsAsync(firstKey, true, cancellationToken, arguments);
     }
 
     // ---- Hash --------------------------------------------------------------------------
@@ -204,14 +192,17 @@ public sealed partial class QuickRedisClient
             return;
         }
 
-        var args = new List<RedisValueInput> { "HSET", key };
+        RedisValueInput[] args = new RedisValueInput[2 + 2 * fields.Count];
+        args[0] = "HSET";
+        args[1] = key;
+        int count = 2;
         foreach (KeyValuePair<string, RedisValueInput> field in fields)
         {
-            args.Add(field.Key);
-            args.Add(field.Value);
+            args[count++] = field.Key;
+            args[count++] = field.Value;
         }
 
-        await ExecuteInputsAsync(key, true, cancellationToken, [.. args]);
+        await ExecuteInputsAsync(key, true, cancellationToken, args);
     }
 
     /// <summary>HSET 批量：一次设置多个字段（发 HSET；HMSET 自 4.0 起废弃，两面统一）</summary>
@@ -255,7 +246,7 @@ public sealed partial class QuickRedisClient
             key,
             cancellationToken: cancellationToken
         );
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>HGETALL：取全部字段与值</summary>
@@ -266,6 +257,78 @@ public sealed partial class QuickRedisClient
     {
         RedisResult result = await ExecuteResultAsync(["HGETALL", key], key, cancellationToken: cancellationToken);
         return ParseHashFields(result);
+    }
+
+    /// <summary>
+    /// 扁平回复逐元素取值；非数组回复给空数组。此前每处都写 LINQ 的 Select(...).ToArray()，
+    /// 每次白送一个迭代器对象。
+    /// </summary>
+    internal static RedisValue[] ToValues(RedisResult result) => result.IsArray ? ToValues(result.AsArray()) : [];
+
+    /// <summary>数组的每个元素取标量值。</summary>
+    internal static RedisValue[] ToValues(RedisResult[] items)
+    {
+        var values = new RedisValue[items.Length];
+        for (int i = 0; i < items.Length; i++)
+        {
+            values[i] = items[i].AsValue();
+        }
+
+        return values;
+    }
+
+    /// <summary>扁平回复逐元素按整数/OK 解析成布尔；非数组回复给空数组。</summary>
+    internal static bool[] ToBooleans(RedisResult result)
+    {
+        if (!result.IsArray)
+        {
+            return [];
+        }
+
+        RedisResult[] items = result.AsArray();
+        var values = new bool[items.Length];
+        for (int i = 0; i < items.Length; i++)
+        {
+            values[i] = items[i].AsValue().ToBoolean();
+        }
+
+        return values;
+    }
+
+    /// <summary>扁平回复逐元素解析成整数；非数组回复给空数组。</summary>
+    internal static long[] ToInt64s(RedisResult result)
+    {
+        if (!result.IsArray)
+        {
+            return [];
+        }
+
+        RedisResult[] items = result.AsArray();
+        var values = new long[items.Length];
+        for (int i = 0; i < items.Length; i++)
+        {
+            values[i] = items[i].AsValue().ToInt64();
+        }
+
+        return values;
+    }
+
+    /// <summary>扁平回复逐元素按 UTF-8 解码；非数组回复给空数组。</summary>
+    internal static string[] ToStrings(RedisResult result)
+    {
+        if (!result.IsArray)
+        {
+            return [];
+        }
+
+        RedisResult[] items = result.AsArray();
+        var values = new string[items.Length];
+        for (int i = 0; i < items.Length; i++)
+        {
+            values[i] = items[i].AsValue().ToString();
+        }
+
+        return values;
     }
 
     internal static Dictionary<string, RedisValue> ParseHashFields(RedisResult result)
@@ -331,7 +394,7 @@ public sealed partial class QuickRedisClient
             key,
             cancellationToken: cancellationToken
         );
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>HVALS：全部字段值</summary>
@@ -345,7 +408,7 @@ public sealed partial class QuickRedisClient
             key,
             cancellationToken: cancellationToken
         );
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>HINCRBY：哈希字段整数增减</summary>
@@ -460,13 +523,9 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        RedisValue result = await ExecuteAsync(
-            ["RENAME", key, newKey],
-            key,
-            true,
-            cancellationToken
-        );
-        return result.ToString().Equals("OK", StringComparison.OrdinalIgnoreCase);
+        return (
+            await ExecuteAsync(["RENAME", key, newKey], key, true, cancellationToken)
+        ).AsSpan.SequenceEqual("OK"u8);
     }
 
     // ---- String 补充 ---------------------------------------------------------------------
@@ -518,7 +577,7 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("过期时间与 PERSIST 不能同时使用", nameof(persist));
         }
 
-        List<string> args = ["GETEX", key];
+        var args = StackArgs.Of<string>("GETEX", key);
         if (expiry.HasValue)
         {
             args.Add("PX");
@@ -529,7 +588,7 @@ public sealed partial class QuickRedisClient
             args.Add("PERSIST");
         }
 
-        return await ExecuteAsync([.. args], key, true, cancellationToken);
+        return await ExecuteSpanAsync(args.Written, key, true, cancellationToken);
     }
 
     /// <summary>GETRANGE：取子串（含端点，支持负下标）</summary>
@@ -585,25 +644,13 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        var args = new List<RedisValueInput> { "MSETNX" };
-        string firstKey = string.Empty;
-        foreach (KeyValuePair<string, RedisValueInput> item in items)
-        {
-            if (args.Count == 1)
-            {
-                firstKey = item.Key;
-            }
-
-            args.Add(item.Key);
-            args.Add(item.Value);
-        }
-
-        if (args.Count == 1)
+        RedisValueInput[] arguments = MSetArguments("MSETNX", items, out string firstKey);
+        if (arguments.Length == 1)
         {
             return false;
         }
 
-        return (await ExecuteInputsAsync(firstKey, true, cancellationToken, [.. args]))
+        return (await ExecuteInputsAsync(firstKey, true, cancellationToken, arguments))
             .AsValue()
             .ToBoolean();
     }
@@ -653,18 +700,18 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        List<string> args = ["HRANDFIELD", key, count.ToString(CultureInfo.InvariantCulture)];
+        var args = StackArgs.Of<string>("HRANDFIELD", key, count.ToString(CultureInfo.InvariantCulture));
         if (withValues)
         {
             args.Add("WITHVALUES");
         }
 
-        RedisResult result = await ExecuteResultAsync(
-            [.. args],
+        RedisResult result = await ExecuteResultSpanAsync(
+            args.Written,
             key,
             cancellationToken: cancellationToken
         );
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>
@@ -712,7 +759,7 @@ public sealed partial class QuickRedisClient
             string.Empty,
             cancellationToken: cancellationToken
         );
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>
@@ -725,7 +772,7 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        List<string> args = ["SCAN", cursor.ToString(CultureInfo.InvariantCulture)];
+        var args = StackArgs.Of<string>("SCAN", cursor.ToString(CultureInfo.InvariantCulture));
         if (match is not null)
         {
             args.Add("MATCH");
@@ -738,8 +785,8 @@ public sealed partial class QuickRedisClient
             args.Add(count.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        RedisResult result = await ExecuteResultAsync(
-            [.. args],
+        RedisResult result = await ExecuteResultSpanAsync(
+            args.Written,
             string.Empty,
             cancellationToken: cancellationToken
         );
@@ -756,7 +803,7 @@ public sealed partial class QuickRedisClient
 
         long next = parts[0].AsValue().ToInt64();
         RedisResult[] items = parts[1].IsArray ? parts[1].AsArray() : [];
-        return (next, items.Select(item => item.AsValue()).ToArray());
+        return (next, QuickRedisClient.ToValues(items));
     }
 
     /// <summary>RANDOMKEY：随机取一个键</summary>
@@ -811,13 +858,13 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        List<string> args = ["COPY", source, destination];
+        var args = StackArgs.Of<string>("COPY", source, destination);
         if (replace)
         {
             args.Add("REPLACE");
         }
 
-        return (await ExecuteAsync([.. args], source, true, cancellationToken)).ToBoolean();
+        return (await ExecuteSpanAsync(args.Written, source, true, cancellationToken)).ToBoolean();
     }
 
     /// <summary>DUMP：导出键的二进制序列化表示</summary>
@@ -835,19 +882,18 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        var args = new List<RedisValueInput>
-        {
+        var args = StackArgs.Of<RedisValueInput>(
             "RESTORE",
             key,
             ttlMilliseconds.ToString(CultureInfo.InvariantCulture),
-            payload,
-        };
+            payload
+        );
         if (replace)
         {
             args.Add("REPLACE");
         }
 
-        return (await ExecuteInputsAsync(key, true, cancellationToken, [.. args]))
+        return (await ExecuteInputsSpanAsync(key, true, cancellationToken, args.Written))
             .AsValue()
             .ToBoolean();
     }

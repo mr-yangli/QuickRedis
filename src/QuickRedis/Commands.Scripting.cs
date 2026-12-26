@@ -124,7 +124,7 @@ public sealed partial class QuickRedisClient
     /// <summary>FUNCTION LIST：列出函数库（嵌套数组，用 AsArray 逐层取）；withCode=true 附带源码。</summary>
     public ValueTask<RedisResult> FunctionListAsync(string? libraryName = null, bool withCode = false, CancellationToken cancellationToken = default)
     {
-        var cmd = new List<string> { "FUNCTION", "LIST" };
+        var cmd = StackArgs.Of<string>("FUNCTION", "LIST");
         if (!string.IsNullOrEmpty(libraryName))
         {
             cmd.Add("LIBRARYNAME");
@@ -136,7 +136,7 @@ public sealed partial class QuickRedisClient
             cmd.Add("WITHCODE");
         }
 
-        return ExecuteResultAsync([.. cmd], string.Empty, false, false, cancellationToken);
+        return ExecuteResultSpanAsync(cmd.Written, string.Empty, false, false, cancellationToken);
     }
 
     /// <summary>FUNCTION DUMP：导出全部函数库的二进制载荷（用于 RESTORE）。</summary>
@@ -146,13 +146,13 @@ public sealed partial class QuickRedisClient
     /// <summary>FUNCTION RESTORE：从 DUMP 载荷恢复；policy 取 FLUSH / APPEND / REPLACE。</summary>
     public async ValueTask<bool> FunctionRestoreAsync(RedisValueInput payload, string? policy = null, CancellationToken cancellationToken = default)
     {
-        var cmd = new List<RedisValueInput> { "FUNCTION", "RESTORE", payload };
+        var cmd = StackArgs.Of<RedisValueInput>("FUNCTION", "RESTORE", payload);
         if (!string.IsNullOrEmpty(policy))
         {
             cmd.Add(policy);
         }
 
-        return (await ExecuteInputsAsync(string.Empty, true, cancellationToken, [.. cmd])).AsValue().ToBoolean();
+        return (await ExecuteInputsSpanAsync(string.Empty, true, cancellationToken, cmd.Written)).AsValue().ToBoolean();
     }
 
     /// <summary>FUNCTION FLUSH：清空全部函数库；async=true 不阻塞服务器。</summary>
@@ -174,7 +174,7 @@ public sealed partial class QuickRedisClient
     public async ValueTask<bool[]> ScriptExistsAsync(CancellationToken cancellationToken, params string[] sha1s)
     {
         RedisResult result = await ExecuteResultAsync(["SCRIPT", "EXISTS", .. sha1s], string.Empty, false, false, cancellationToken);
-        return result.IsArray ? result.AsArray().Select(x => x.AsValue().ToBoolean()).ToArray() : [];
+        return QuickRedisClient.ToBooleans(result);
     }
 
     private static bool IsNoScript(string message) =>
@@ -182,19 +182,9 @@ public sealed partial class QuickRedisClient
 
     private static string RouteKey(IReadOnlyList<string> keys) => keys.Count > 0 ? keys[0] : string.Empty;
 
-    private static string[] BuildEvalSha(string sha1, IReadOnlyList<string> keys, IReadOnlyList<string> arguments)
-    {
-        var cmd = new List<string> { "EVALSHA", sha1, keys.Count.ToString(CultureInfo.InvariantCulture) };
-        cmd.AddRange(keys);
-        cmd.AddRange(arguments);
-        return [.. cmd];
-    }
+    private static string[] BuildEvalSha(string sha1, IReadOnlyList<string> keys, IReadOnlyList<string> arguments) =>
+        ScriptArguments("EVALSHA", sha1, keys, arguments);
 
-    private static string[] BuildFcall(string verb, string function, IReadOnlyList<string> keys, IReadOnlyList<string> arguments)
-    {
-        var cmd = new List<string> { verb, function, keys.Count.ToString(CultureInfo.InvariantCulture) };
-        cmd.AddRange(keys);
-        cmd.AddRange(arguments);
-        return [.. cmd];
-    }
+    private static string[] BuildFcall(string verb, string function, IReadOnlyList<string> keys, IReadOnlyList<string> arguments) =>
+        ScriptArguments(verb, function, keys, arguments);
 }

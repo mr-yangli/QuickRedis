@@ -17,20 +17,29 @@ public sealed partial class QuickRedisClient
     {
         ThrowIfDisposed();
         string[] keys = watchKeys.ToArray();
-        RedisConnectionPool pool = await _router.ResolveAsync(true, keys.Length > 0 ? RedisSlotOf(keys[0]) : 0, cancellationToken);
+        // 只有集群按 WATCH 键定槽；其余拓扑不看槽位，省掉一次 UTF-8 编码 + CRC16。
+        int slot = Topology == RedisTopology.Cluster && keys.Length > 0 ? ComputeSlot(keys[0]) : 0;
+        RedisConnectionPool pool = await _router.ResolveAsync(true, slot, cancellationToken);
         RedisConnection connection = await pool.RentAsync(cancellationToken);
         try
         {
             if (keys.Length > 0)
             {
-                RedisResult watch = await connection.SendResultAsync(RespWriter.Encode(["WATCH", .. keys]), cancellationToken);
-                if (!watch.AsValue().ToBoolean())
+                // WATCH 与 MULTI 同一次写出、一次读回：省一个往返。
+                RedisResult[] replies = await connection.SendPipelineResultsAsync(
+                    [RespWriter.Encode(["WATCH", .. keys]), RespWriter.Encode("MULTI")],
+                    cancellationToken
+                );
+                if (!replies[0].AsValue().ToBoolean())
                 {
                     throw new RedisException("WATCH 失败");
                 }
             }
+            else
+            {
+                await connection.SendResultAsync(RespWriter.Encode("MULTI"), cancellationToken);
+            }
 
-            await connection.SendResultAsync(RespWriter.Encode("MULTI"), cancellationToken);
             return new QuickRedisTransaction(connection, pool);
         }
         catch
@@ -39,13 +48,6 @@ public sealed partial class QuickRedisClient
             await pool.ReturnAsync(connection);
             throw;
         }
-    }
-
-    private static int RedisSlotOf(string key)
-    {
-        Span<byte> buffer = stackalloc byte[System.Text.Encoding.UTF8.GetMaxByteCount(key.Length)];
-        int written = System.Text.Encoding.UTF8.GetBytes(key, buffer);
-        return RedisSlot.GetSlot(buffer[..written]);
     }
 }
 
@@ -127,20 +129,24 @@ public sealed class QuickRedisTransaction : IAsyncDisposable
             throw new InvalidOperationException("事务已执行过，请重新开启事务。");
         }
 
-        RedisResult[] queued = await _connection.SendPipelineResultsAsync(_commands, cancellationToken);
-        foreach (RedisResult item in queued)
+        // EXEC 接在入队命令后面同一次写出：入队回复与执行结果一次读回，再省一个往返。
+        _commands.Add(RespWriter.Encode("EXEC"));
+        RedisResult[] replies;
+        try
         {
-            if (!item.AsValue().ToString().Equals("QUEUED", StringComparison.OrdinalIgnoreCase))
-            {
-                // 入队失败：清掉 MULTI 状态再抛，连接才能安全归还。
-                await TryDiscardAsync(cancellationToken);
-                throw new RedisException("事务命令入队失败");
-            }
+            replies = await _connection.SendPipelineResultsAsync(_commands, cancellationToken);
+        }
+        catch (RedisServerException ex)
+        {
+            // 入队阶段就出错时，服务器对那条命令回错误、对 EXEC 回 EXECABORT，事务到此已不在 MULTI 状态；
+            // 回复都已读干净，标记结束即可把连接安全归还（不必也不能再 DISCARD）。
+            Volatile.Write(ref _finished, 1);
+            throw new RedisException($"事务命令入队失败：{ex.RedisMessage}");
         }
 
-        RedisResult result = await _connection.SendResultAsync(RespWriter.Encode("EXEC"), cancellationToken);
         Volatile.Write(ref _finished, 1);
-        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : null;
+        RedisResult result = replies[^1];
+        return result.IsArray ? QuickRedisClient.ToValues(result) : null;
     }
 
     /// <summary>DISCARD：放弃事务并归还连接</summary>

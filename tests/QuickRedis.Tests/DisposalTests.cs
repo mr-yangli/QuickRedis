@@ -193,4 +193,77 @@ public class DisposalTests
 
         Assert.All(tokens, token => Assert.True(token.IsCancellationRequested, "同步释放没有取消循环令牌：读写循环会被留在 WaitAsync 上永久挂起"));
     }
+
+    /// <summary>
+    /// 池释放必须中断已租出的独占连接，同步、异步两条释放路径都一样：持有方可能正阻塞在
+    /// BLPOP 这类命令的读上，不去关它的传输，这次读就永远等不到回复。
+    /// 在租登记从 ConcurrentDictionary 换成加锁 HashSet（去掉逐次租还的节点分配）后，这条语义由本用例钉住。
+    /// </summary>
+    [Fact]
+    public async Task dispose_aborts_rented_exclusive_connections()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        QuickRedisClient syncDisposed = QuickRedisClient.Standalone(ConnectionString("idleseconds=0"));
+        QuickRedisClient asyncDisposed = QuickRedisClient.Standalone(ConnectionString("idleseconds=0"));
+        try
+        {
+            RedisConnectionPool syncPool = SharedPool(syncDisposed);
+            RedisConnectionPool asyncPool = SharedPool(asyncDisposed);
+            RedisConnection syncRented = syncPool.RentSync();
+            RedisConnection asyncRented = await asyncPool.RentAsync();
+            Assert.True(syncRented.IsConnected, "租出的独占连接应当可用");
+            Assert.True(asyncRented.IsConnected, "租出的独占连接应当可用");
+
+            syncDisposed.Dispose();
+            await asyncDisposed.DisposeAsync();
+
+            Assert.True(syncRented.IsFaulted, "同步释放没有中断在租的独占连接");
+            Assert.True(asyncRented.IsFaulted, "异步释放没有中断在租的独占连接");
+
+            // 被中断的连接归还后按故障处理，不得回到空闲集。
+            syncPool.ReturnSync(syncRented);
+            await asyncPool.ReturnAsync(asyncRented);
+            Assert.Equal(0, syncPool.IdleExclusiveCount);
+            Assert.Equal(0, asyncPool.IdleExclusiveCount);
+        }
+        finally
+        {
+            syncDisposed.Dispose();
+            await asyncDisposed.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// 中断要真的能把阻塞读叫醒：持有方正卡在 BLPOP 0 的读上时释放池，这次读必须以异常收场，
+    /// 而不是永远挂着（锁看门狗、订阅者都靠这一条在释放时收尾）。
+    /// </summary>
+    [Fact]
+    public async Task dispose_interrupts_blocking_read_on_rented_connection()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        QuickRedisClient client = QuickRedisClient.Standalone(ConnectionString("idleseconds=0"));
+        try
+        {
+            RedisConnectionPool pool = SharedPool(client);
+            RedisConnection connection = await pool.RentAsync();
+            string key = $"dispose:block:{Guid.NewGuid():N}";
+
+            // timeout 0 = 服务端一直阻塞到有元素入列为止；只有连接被关掉才会返回。
+            ValueTask<RedisResult> blocked = connection.SendResultAsync(
+                RespWriter.Encode("BLPOP", key, "0"),
+                blocking: true);
+            Assert.False(blocked.IsCompleted, "BLPOP 0 不应在释放前返回");
+
+            await client.DisposeAsync();
+
+            await Assert.ThrowsAnyAsync<Exception>(() => blocked.AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.True(connection.IsFaulted, "释放后仍被持有的独占连接应当已被中断");
+            await pool.ReturnAsync(connection);
+            Assert.Equal(0, pool.IdleExclusiveCount);
+        }
+        finally
+        {
+            await client.DisposeAsync();
+        }
+    }
 }

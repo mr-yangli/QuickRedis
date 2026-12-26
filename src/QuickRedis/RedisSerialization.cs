@@ -110,7 +110,7 @@ internal static class DefaultRedisSerializer
 
         if (effective.IsEnum)
         {
-            return Utf8Parser.TryParse(span, out long enumValue, out _) ? Enum.ToObject(effective, enumValue) : null;
+            return Utf8Parser.TryParse(span, out long enumValue, out int consumed) && consumed == span.Length ? Enum.ToObject(effective, enumValue) : null;
         }
 
         if (effective == typeof(string))
@@ -136,62 +136,63 @@ internal static class DefaultRedisSerializer
 
         if (effective == typeof(int))
         {
-            return Utf8Parser.TryParse(span, out int value, out _) ? value : 0;
+            // 必须整段都是数字：Utf8Parser 默认只看前缀（"12abc" 会被读成 12），残缺数据不该悄悄变成看似合法的值。
+            return Utf8Parser.TryParse(span, out int value, out int consumed) && consumed == span.Length ? value : 0;
         }
 
         if (effective == typeof(long))
         {
-            return Utf8Parser.TryParse(span, out long value, out _) ? value : 0L;
+            return Utf8Parser.TryParse(span, out long value, out int consumed) && consumed == span.Length ? value : 0L;
         }
 
         if (effective == typeof(short))
         {
-            return Utf8Parser.TryParse(span, out short value, out _) ? value : (short)0;
+            return Utf8Parser.TryParse(span, out short value, out int consumed) && consumed == span.Length ? value : (short)0;
         }
 
         if (effective == typeof(ushort))
         {
-            return Utf8Parser.TryParse(span, out ushort value, out _) ? value : (ushort)0;
+            return Utf8Parser.TryParse(span, out ushort value, out int consumed) && consumed == span.Length ? value : (ushort)0;
         }
 
         if (effective == typeof(byte))
         {
-            return Utf8Parser.TryParse(span, out byte value, out _) ? value : (byte)0;
+            return Utf8Parser.TryParse(span, out byte value, out int consumed) && consumed == span.Length ? value : (byte)0;
         }
 
         if (effective == typeof(sbyte))
         {
-            return Utf8Parser.TryParse(span, out sbyte value, out _) ? value : (sbyte)0;
+            return Utf8Parser.TryParse(span, out sbyte value, out int consumed) && consumed == span.Length ? value : (sbyte)0;
         }
 
         if (effective == typeof(uint))
         {
-            return Utf8Parser.TryParse(span, out uint value, out _) ? value : 0U;
+            return Utf8Parser.TryParse(span, out uint value, out int consumed) && consumed == span.Length ? value : 0U;
         }
 
         if (effective == typeof(ulong))
         {
-            return Utf8Parser.TryParse(span, out ulong value, out _) ? value : 0UL;
+            return Utf8Parser.TryParse(span, out ulong value, out int consumed) && consumed == span.Length ? value : 0UL;
         }
 
         if (effective == typeof(float))
         {
-            return Utf8Parser.TryParse(span, out float value, out _) ? value : 0F;
+            return Utf8Parser.TryParse(span, out float value, out int consumed) && consumed == span.Length ? value : 0F;
         }
 
         if (effective == typeof(double))
         {
-            return Utf8Parser.TryParse(span, out double value, out _) ? value : 0D;
+            return Utf8Parser.TryParse(span, out double value, out int consumed) && consumed == span.Length ? value : 0D;
         }
 
         if (effective == typeof(decimal))
         {
-            return Utf8Parser.TryParse(span, out decimal value, out _) ? value : 0M;
+            return Utf8Parser.TryParse(span, out decimal value, out int consumed) && consumed == span.Length ? value : 0M;
         }
 
         if (effective == typeof(Guid))
         {
-            return Utf8Parser.TryParse(span, out Guid value, out _) ? value : Guid.Empty;
+            return Utf8Parser.TryParse(span, out Guid value, out int consumed) && consumed == span.Length ? value : Guid.Empty;
         }
 
         if (effective == typeof(DateTimeOffset))

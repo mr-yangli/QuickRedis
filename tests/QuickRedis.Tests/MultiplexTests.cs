@@ -194,6 +194,34 @@ public class MultiplexTests
         }
     }
 
+    /// <summary>
+    /// 回归：params 数组为 null 时曾因 AsSpan() 把 null 当成空参数、编码成空多批 "*0\r\n"；
+    /// Redis 对空多批不回复，命令一直挂到 receiveTimeout 并判死整条连接。现在必须在任何字节上网之前抛
+    /// ArgumentNullException，且共享连接保持健康。
+    /// </summary>
+    [Fact]
+    public async Task null_argument_array_is_rejected_instead_of_encoding_an_empty_multibulk()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.SingleConnection);
+        ISyncRedisClient sync = client.Sync;
+
+        await Assert.ThrowsAsync<ArgumentNullException>(async () =>
+            await client.ExecuteAsync("k", false, (string[])null!).AsTask());
+        await Assert.ThrowsAsync<ArgumentNullException>(async () =>
+            await client.ExecuteInputsAsync("k", false, (RedisValueInput[])null!).AsTask());
+        Assert.Throws<ArgumentNullException>(() => sync.Execute("k", false, (string[])null!));
+        Assert.Throws<ArgumentNullException>(() => sync.ExecuteInputs("k", false, (RedisValueInput[])null!));
+
+        // 管道里混入 null 命令同样在写出前拒绝
+        await Assert.ThrowsAsync<ArgumentNullException>(() => client.PipelineAsync([null!]).AsTask());
+        Assert.Throws<ArgumentNullException>(() => sync.Pipeline([null!]));
+
+        // 共享连接未被毒化：若旧行为成立，这里的命令会悬挂到超时（连接随之被判死）
+        Assert.True(await client.PingAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.True(sync.Ping());
+    }
+
     [Fact]
     public async Task large_one_off_commands_interleaved_with_small_ones_keep_reply_order()
     {

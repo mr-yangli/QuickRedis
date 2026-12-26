@@ -1,4 +1,5 @@
 using System.Globalization;
+using QuickRedis.Internal;
 
 namespace QuickRedis;
 
@@ -48,16 +49,8 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("INCR 请用 ZAddIncrAsync（返回值是分数而非计数）", nameof(flags));
         }
 
-        var args = new List<string> { "ZADD", key };
-        AppendZAddFlags(args, flags);
-        int header = args.Count;
-        foreach (KeyValuePair<double, string> member in members)
-        {
-            args.Add(member.Key.ToString("R", CultureInfo.InvariantCulture));
-            args.Add(member.Value);
-        }
-
-        return args.Count == header ? 0 : (await ExecuteAsync([.. args], key, true, cancellationToken)).ToInt64();
+        string[] arguments = ZAddArguments(key, members, flags, out int header);
+        return arguments.Length == header ? 0 : (await ExecuteAsync(arguments, key, true, cancellationToken)).ToInt64();
     }
 
     /// <summary>ZADD INCR：累加单个成员分数，返回新分数；NX/XX 条件不满足时返回 nil。</summary>
@@ -69,11 +62,11 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        var args = new List<string> { "ZADD", key };
-        AppendZAddFlags(args, flags | ZAddFlags.Increment);
+        var args = StackArgs.Of<string>("ZADD", key);
+        args.Advance(AppendZAddFlags(args.Free, flags | ZAddFlags.Increment));
         args.Add(increment.ToString("R", CultureInfo.InvariantCulture));
         args.Add(member);
-        return await ExecuteAsync([.. args], key, true, cancellationToken);
+        return await ExecuteSpanAsync(args.Written, key, true, cancellationToken);
     }
 
     /// <summary>ZDIFF（Redis 6.2+）：第一个集合减去其余集合；多键需同槽（集群）。</summary>
@@ -134,7 +127,7 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("LIMIT 需要 byScore=true 且 offset/count 同时给出");
         }
 
-        var args = new List<string> { "ZRANGESTORE", destination, source, start, stop };
+        var args = StackArgs.Of<string>("ZRANGESTORE", destination, source, start, stop);
         if (byScore)
         {
             args.Add("BYSCORE");
@@ -152,7 +145,7 @@ public sealed partial class QuickRedisClient
             args.Add(count!.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        return (await ExecuteAsync([.. args], destination, true, cancellationToken)).ToInt64();
+        return (await ExecuteSpanAsync(args.Written, destination, true, cancellationToken)).ToInt64();
     }
 
     /// <summary>ZRANGEBYLEX：按字典序取成员（要求集合内所有成员分数相同）。</summary>
@@ -285,7 +278,7 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("LIMIT 需要 offset 与 count 同时给出");
         }
 
-        var args = new List<string> { command, key, min, max };
+        var args = StackArgs.Of<string>(command, key, min, max);
         if (offset.HasValue)
         {
             args.Add("LIMIT");
@@ -293,8 +286,8 @@ public sealed partial class QuickRedisClient
             args.Add(count!.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        RedisResult result = await ExecuteResultAsync([.. args], key, cancellationToken: cancellationToken);
-        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+        RedisResult result = await ExecuteResultSpanAsync(args.Written, key, cancellationToken: cancellationToken);
+        return QuickRedisClient.ToValues(result);
     }
 
     private async ValueTask<RedisValue[]> ZReadSetOpAsync(
@@ -316,61 +309,45 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("weights 数量必须与 keys 一致", nameof(weights));
         }
 
-        List<string> args = [command, keys.Count.ToString(CultureInfo.InvariantCulture), .. keys];
-        if (weights is not null)
-        {
-            args.Add("WEIGHTS");
-            foreach (double weight in weights)
-            {
-                args.Add(weight.ToString("R", CultureInfo.InvariantCulture));
-            }
-        }
-
-        if (!string.IsNullOrEmpty(aggregate))
-        {
-            args.Add("AGGREGATE");
-            args.Add(aggregate);
-        }
-
-        if (withScores)
-        {
-            args.Add("WITHSCORES");
-        }
-
-        RedisResult result = await ExecuteResultAsync([.. args], keys[0], cancellationToken: cancellationToken);
-        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+        string[] args = ZSetOpArguments(command, null, keys, weights, string.IsNullOrEmpty(aggregate) ? null : aggregate, withScores);
+        RedisResult result = await ExecuteResultAsync(args, keys[0], cancellationToken: cancellationToken);
+        return QuickRedisClient.ToValues(result);
     }
 
-    private static void AppendZAddFlags(List<string> args, ZAddFlags flags)
+    /// <summary>把 ZADD 的修饰符词（NX/XX/GT/LT/CH/INCR）写进 target，返回写入个数；调用方随后 Advance。</summary>
+    private static int AppendZAddFlags(Span<string> target, ZAddFlags flags)
     {
+        int count = 0;
         if ((flags & ZAddFlags.OnlyIfNotExists) != 0)
         {
-            args.Add("NX");
+            target[count++] = "NX";
         }
 
         if ((flags & ZAddFlags.OnlyIfExists) != 0)
         {
-            args.Add("XX");
+            target[count++] = "XX";
         }
 
         if ((flags & ZAddFlags.GreaterThan) != 0)
         {
-            args.Add("GT");
+            target[count++] = "GT";
         }
 
         if ((flags & ZAddFlags.LessThan) != 0)
         {
-            args.Add("LT");
+            target[count++] = "LT";
         }
 
         if ((flags & ZAddFlags.Changed) != 0)
         {
-            args.Add("CH");
+            target[count++] = "CH";
         }
 
         if ((flags & ZAddFlags.Increment) != 0)
         {
-            args.Add("INCR");
+            target[count++] = "INCR";
         }
+
+        return count;
     }
 }

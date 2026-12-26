@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Net.Sockets;
 using System.Text;
@@ -31,6 +32,12 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
 
     /// <summary>断连时是否重发写命令（来自 <see cref="RedisOptions.RetryWritesOnDisconnect"/>）。</summary>
     public bool RetryWritesOnDisconnect { get; private init; } = true;
+
+    /// <summary>分布式锁争用退避的起点（毫秒，来自 <see cref="RedisOptions.LockRetryBase"/>）。</summary>
+    internal double LockRetryBaseMs { get; private init; } = 2;
+
+    /// <summary>分布式锁争用退避的上限（毫秒，来自 <see cref="RedisOptions.LockRetryMax"/>）。</summary>
+    internal double LockRetryMaxMs { get; private init; } = 50;
 
     /// <summary>
     /// 断连重发判定：读命令总是重发；写命令只在策略允许时重发，否则把"可能已生效"的处境交回调用方。
@@ -124,83 +131,92 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     internal RedisResult[] PipelineSync(IReadOnlyList<string[]> commands, CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(commands);
         if (commands.Count == 0)
         {
             return [];
         }
 
-        string routeKey = commands[0].Length > 1 ? commands[0][1] : string.Empty;
-        Span<byte> routeBytes = stackalloc byte[System.Text.Encoding.UTF8.GetMaxByteCount(routeKey.Length)];
-        int routeWritten = System.Text.Encoding.UTF8.GetBytes(routeKey, routeBytes);
-        int slot = RedisSlot.GetSlot(routeBytes[..routeWritten]);
-        byte[] batch = RespWriter.EncodeBatch(commands);
-        for (int attempt = 0; attempt < 4; attempt++)
+        // 只有集群按首个命令的键定槽；其余拓扑不看槽位，省掉每条管道的 UTF-8 编码 + CRC16。
+        // 首个命令为 null 时留到 MeasureBatch 统一抛 ArgumentNullException（不在这里解引用）。
+        int slot = Topology == RedisTopology.Cluster && commands[0] is { Length: > 1 } first ? ComputeSlot(first[1]) : 0;
+        int batchLength = RespWriter.MeasureBatch(commands);
+        byte[] batch = ArrayPool<byte>.Shared.Rent(batchLength);
+        try
         {
-            RedisConnectionPool? pool = null;
-            RedisConnection? connection = null;
-            try
+            int written = RespWriter.EncodeBatchInto(batch, commands);
+            for (int attempt = 0; attempt < 4; attempt++)
             {
-                // 解析/租用纳入重试：拓扑刷新后旧池抛 ODE、连接建立抛 SocketException 都应重试。
-                pool = ResolvePoolSync(true, slot, cancellationToken);
-                connection = pool.RentSync(cancellationToken);
-                return connection.SendPipelineResultsSync(batch, commands.Count, cancellationToken);
-            }
-            catch (RedisServerException ex) when (
-                attempt == 0
-                && TryParseRedirect(ex.RedisMessage, out char kind, out int redirectedSlot, out string endpoint)
-                && kind == 'M'
-            )
-            {
-                // 与异步管道一致：MOVED 时刷新拓扑后整批重试一次。
-                Task.Run(async () => await _router.HandleRedirectAsync(
-                    new RedisRedirectException(kind, redirectedSlot, endpoint),
-                    cancellationToken)).GetAwaiter().GetResult();
-                slot = redirectedSlot;
-                continue;
-            }
-            catch (RedisServerException)
-            {
-                // 错误回复已完整读取，连接健康：直接抛给调用方。
-                throw;
-            }
-            catch (Exception ex) when (connection is null && ex is EndOfStreamException or ObjectDisposedException or TimeoutException)
-            {
-                // 尚未租到连接，命令一个字节都没写出：重试安全，不受写重发开关限制。
-                continue;
-            }
-            catch (Exception ex) when (ex is EndOfStreamException or ObjectDisposedException)
-            {
-                connection?.DisposeSync();
-
-                // 整批管道按写处理：批内可能含 INCR/LPUSH，重发即可能二次生效。
-                if (!MayResendOnDisconnect(true))
+                RedisConnectionPool? pool = null;
+                RedisConnection? connection = null;
+                try
                 {
-                    throw WriteRetrySuppressed(ex);
+                    // 解析/租用纳入重试：拓扑刷新后旧池抛 ODE、连接建立抛 SocketException 都应重试。
+                    pool = ResolvePoolSync(true, slot, cancellationToken);
+                    connection = pool.RentSync(cancellationToken);
+                    return connection.SendPipelineResultsSync(batch.AsSpan(0, written), commands.Count, cancellationToken);
                 }
-
-                continue;
-            }
-            catch (SocketException) when (connection is null)
-            {
-                // 连接建立阶段失败，尚未写出任何字节：重试安全。
-                continue;
-            }
-            catch
-            {
-                // 取消/解析异常可能留下半条未读回复：丢弃连接，不能带回连接池。
-                connection?.DisposeSync();
-                throw;
-            }
-            finally
-            {
-                if (connection is not null)
+                catch (RedisServerException ex) when (
+                    attempt == 0
+                    && TryParseRedirect(ex.RedisMessage, out char kind, out int redirectedSlot, out string endpoint)
+                    && kind == 'M'
+                )
                 {
-                    pool!.ReturnSync(connection);
+                    // 与异步管道一致：MOVED 时刷新拓扑后整批重试一次。
+                    Task.Run(async () => await _router.HandleRedirectAsync(
+                        new RedisRedirectException(kind, redirectedSlot, endpoint),
+                        cancellationToken)).GetAwaiter().GetResult();
+                    slot = redirectedSlot;
+                    continue;
+                }
+                catch (RedisServerException)
+                {
+                    // 错误回复已完整读取，连接健康：直接抛给调用方。
+                    throw;
+                }
+                catch (Exception ex) when (connection is null && ex is EndOfStreamException or ObjectDisposedException or TimeoutException)
+                {
+                    // 尚未租到连接，命令一个字节都没写出：重试安全，不受写重发开关限制。
+                    continue;
+                }
+                catch (Exception ex) when (ex is EndOfStreamException or ObjectDisposedException)
+                {
+                    connection?.DisposeSync();
+
+                    // 整批管道按写处理：批内可能含 INCR/LPUSH，重发即可能二次生效。
+                    if (!MayResendOnDisconnect(true))
+                    {
+                        throw WriteRetrySuppressed(ex);
+                    }
+
+                    continue;
+                }
+                catch (SocketException) when (connection is null)
+                {
+                    // 连接建立阶段失败，尚未写出任何字节：重试安全。
+                    continue;
+                }
+                catch
+                {
+                    // 取消/解析异常可能留下半条未读回复：丢弃连接，不能带回连接池。
+                    connection?.DisposeSync();
+                    throw;
+                }
+                finally
+                {
+                    if (connection is not null)
+                    {
+                        pool!.ReturnSync(connection);
+                    }
                 }
             }
+
+            throw new RedisException("Redis 请求重试次数已用尽");
         }
-
-        throw new RedisException("Redis 请求重试次数已用尽");
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(batch);
+        }
     }
 
     /// <summary>按 RedisOptions 构造客户端（四种拓扑的统一入口）</summary>
@@ -229,6 +245,14 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
             replica.Validate("Replicas");
         }
 
+        if (options.LockRetryBase <= TimeSpan.Zero || options.LockRetryMax < options.LockRetryBase)
+        {
+            throw new ArgumentException(
+                "LockRetryBase 必须为正，且 LockRetryMax 不能小于 LockRetryBase。",
+                nameof(options)
+            );
+        }
+
         ITopologyRouter router = options.Topology switch
         {
             RedisTopology.Standalone => new StandaloneRouter(new RedisConnectionPool(options.Primary)),
@@ -249,7 +273,9 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
             Topology = options.Topology,
             Serialize = serialize,
             Deserialize = deserialize,
-            RetryWritesOnDisconnect = options.RetryWritesOnDisconnect
+            RetryWritesOnDisconnect = options.RetryWritesOnDisconnect,
+            LockRetryBaseMs = options.LockRetryBase.TotalMilliseconds,
+            LockRetryMaxMs = options.LockRetryMax.TotalMilliseconds
         };
     }
 
@@ -282,6 +308,10 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
 
     // ---- 执行管线 ----------------------------------------------------------------------
 
+    /// <summary>
+    /// 异步面统一入口：参数以数组传入（集合表达式 / params 调用点本来就产出一个数组）。
+    /// 阻塞路径不留数组（直接编码）；非阻塞路径要把它留在堆上——重定向/故障切换重试靠它重新编码。
+    /// </summary>
     private ValueTask<RedisResult> ExecuteResultAsync(
         string[] arguments,
         string key,
@@ -292,35 +322,149 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         ? ExecuteEncodedAsync(RespWriter.Encode(arguments), key, write, true, cancellationToken)
         : ExecuteEncodedMultiplexedAsync(arguments, null, key, write, cancellationToken);
 
+    /// <summary>
+    /// 异步面的栈上参数入口（<see cref="StackArgs{T}"/> 拼好的参数）：这里一次拷成精确大小的数组。
+    /// 故意不与 <see cref="ExecuteResultAsync(string[], string, bool, bool, CancellationToken)"/> 同名——
+    /// 集合表达式在"数组 / span"两个重载之间优先选 span，同名会让所有集合表达式调用点多拷一次。
+    /// </summary>
+    private ValueTask<RedisResult> ExecuteResultSpanAsync(
+        scoped ReadOnlySpan<string> arguments,
+        string key,
+        bool write = false,
+        bool blocking = false,
+        CancellationToken cancellationToken = default
+    ) => blocking
+        ? ExecuteEncodedAsync(RespWriter.Encode(arguments), key, write, true, cancellationToken)
+        : ExecuteEncodedMultiplexedAsync(arguments.ToArray(), null, key, write, cancellationToken);
+
     /// <summary>二进制安全的原始命令直通（异步面公开入口，与同步面 ExecuteInputs 对应）。</summary>
     public ValueTask<RedisResult> ExecuteInputsAsync(
         string key,
         bool write,
         CancellationToken cancellationToken,
         params RedisValueInput[] arguments
-    ) => ExecuteEncodedMultiplexedAsync(null, arguments, key, write, cancellationToken);
+    )
+    {
+        ArgumentNullException.ThrowIfNull(arguments);
+        return ExecuteEncodedMultiplexedAsync(null, arguments, key, write, cancellationToken);
+    }
+
+    /// <summary>栈上编码命令的上限：小命令直接写进栈缓冲，不为发送再分配一块 byte[]。</summary>
+    private const int StackEncodedCommandLimit = 512;
 
     internal RedisResult ExecuteResultSync(
-        string[] arguments,
+        scoped ReadOnlySpan<string> arguments,
         string key,
         bool write = false,
         CancellationToken cancellationToken = default,
         bool blocking = false
-    ) => ExecuteEncodedSync(RespWriter.Encode(arguments), key, write, blocking, cancellationToken);
+    )
+    {
+        int needed = RespWriter.Measure(arguments);
+        if (needed <= StackEncodedCommandLimit)
+        {
+            Span<byte> command = stackalloc byte[needed];
+            RespWriter.EncodeInto(command, arguments);
+            return ExecuteEncodedSync(command, key, write, blocking, cancellationToken);
+        }
 
+        byte[] heap = new byte[needed];
+        RespWriter.EncodeInto(heap, arguments);
+        return ExecuteEncodedSync(heap, key, write, blocking, cancellationToken);
+    }
+
+    /// <summary>
+    /// 同步面的统一入口：参数以 span 传入，集合表达式实参在栈上拼装（零堆分配），变长展开照常落成数组。
+    /// 此前每条命令都要先建一个 string[]（带可选项的命令还要先建 List 再展开）。
+    /// </summary>
     internal RedisResult ExecuteInputsSync(
         string key,
         bool write,
         CancellationToken cancellationToken,
-        params RedisValueInput[] arguments
-    ) => ExecuteEncodedSync(RespWriter.EncodeInputs(arguments), key, write,false, cancellationToken);
+        scoped ReadOnlySpan<RedisValueInput> arguments
+    )
+    {
+        int needed = RespWriter.MeasureInputs(arguments);
+        if (needed <= StackEncodedCommandLimit)
+        {
+            Span<byte> command = stackalloc byte[needed];
+            RespWriter.EncodeInputsInto(command, arguments);
+            return ExecuteEncodedSync(command, key, write, false, cancellationToken);
+        }
+
+        byte[] heap = new byte[needed];
+        RespWriter.EncodeInputsInto(heap, arguments);
+        return ExecuteEncodedSync(heap, key, write, false, cancellationToken);
+    }
+
+    /// <summary>
+    /// "固定头部 + 变长尾部"的同步执行（LPUSH / SADD / UNLINK / MGET 这类 params 或键数组命令）：
+    /// 尾部拼进池化缓冲，不为整条参数再建一个数组。
+    /// </summary>
+    internal RedisResult ExecuteResultSync(
+        scoped ReadOnlySpan<string> head,
+        string[] tail,
+        string key,
+        bool write = false,
+        CancellationToken cancellationToken = default,
+        bool blocking = false
+    )
+    {
+        using var arguments = RentedArgs<string>.Rent(head.Length + tail.Length);
+        for (int i = 0; i < head.Length; i++)
+        {
+            arguments.Add(head[i]);
+        }
+
+        for (int i = 0; i < tail.Length; i++)
+        {
+            arguments.Add(tail[i]);
+        }
+
+        return ExecuteResultSync(arguments.Written, key, write, cancellationToken, blocking);
+    }
+
+    /// <summary>同上，尾部是尚未物化的枚举（SMISMEMBER / ZMSCORE / GEOPOS 这类）；数组尾部的调用走上面的重载。</summary>
+    internal RedisResult ExecuteResultSync(
+        scoped ReadOnlySpan<string> head,
+        IEnumerable<string> tail,
+        string key,
+        bool write = false,
+        CancellationToken cancellationToken = default,
+        bool blocking = false
+    )
+    {
+        using var arguments = RentedArgs<string>.Rent(head.Length + 8);
+        for (int i = 0; i < head.Length; i++)
+        {
+            arguments.Add(head[i]);
+        }
+
+        foreach (string item in tail)
+        {
+            arguments.Add(item);
+        }
+
+        return ExecuteResultSync(arguments.Written, key, write, cancellationToken, blocking);
+    }
+
+    /// <summary>
+    /// 异步面的栈上参数入口（RedisValueInput 参数）：这里一次拷成精确大小的数组——
+    /// 异步重试路径需要把参数留在堆上，但不必为此先建 List 再展开（那是 List 对象、扩容、展开三次分配）。
+    /// </summary>
+    private ValueTask<RedisResult> ExecuteInputsSpanAsync(
+        string key,
+        bool write,
+        CancellationToken cancellationToken,
+        scoped ReadOnlySpan<RedisValueInput> arguments
+    ) => ExecuteEncodedMultiplexedAsync(null, arguments.ToArray(), key, write, cancellationToken);
 
     /// <summary>
     /// 同步命令：缓存就绪的拓扑走独占连接同步 I/O（零 Task.Run）；
     /// 需要异步发现/重定向的拓扑安全回退到 Task.Run + 异步路径。
     /// </summary>
     private RedisResult ExecuteEncodedSync(
-        byte[] command,
+        scoped ReadOnlySpan<byte> command,
         string key,
         bool write = false,
         bool blocking = false,
@@ -328,7 +472,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     )
     {
         ThrowIfDisposed();
-        int slot = ComputeSlot(key);
+        int slot = Topology == RedisTopology.Cluster ? ComputeSlot(key) : 0;
         for (int attempt = 0; attempt < 4; attempt++)
         {
             if (!_router.TryResolveSync(write || ServiceRouted(key), slot, cancellationToken, out RedisConnectionPool? pool))
@@ -410,22 +554,28 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     }
 
     private RedisResult ExecuteEncodedFallback(
-        byte[] command,
+        scoped ReadOnlySpan<byte> command,
         string key,
         bool write,
         CancellationToken cancellationToken,
         bool blocking = false
-    ) => Task.Run(async () =>
-        {
-            SynchronizationContext.SetSynchronizationContext(null);
-            // blocking 必须一起传下去：哨兵/集群的 TryResolveSync 在时效窗过期后一律返回 false，
-            // 同步阻塞命令几乎总会走这条回退路；丢掉它就会被塞进共享多路复用连接，
-            // 把该连接的读循环卡住整个阻塞时长（timeout 0 即永久）。
-            return await ExecuteEncodedAsync(command, key, write, blocking, cancellationToken).ConfigureAwait(false);
-        })
-        .GetAwaiter()
-        .GetResult();
+    )
+    {
+        // Task.Run 的闭包不能捕获 span：只有真的走重试回退才复制一次命令，热路径的命令缓冲仍留在栈上。
+        byte[] owned = command.ToArray();
+        return Task.Run(async () =>
+            {
+                SynchronizationContext.SetSynchronizationContext(null);
+                // blocking 必须一起传下去：哨兵/集群的 TryResolveSync 在时效窗过期后一律返回 false，
+                // 同步阻塞命令几乎总会走这条回退路；丢掉它就会被塞进共享多路复用连接，
+                // 把该连接的读循环卡住整个阻塞时长（timeout 0 即永久）。
+                return await ExecuteEncodedAsync(owned, key, write, blocking, cancellationToken).ConfigureAwait(false);
+            })
+            .GetAwaiter()
+            .GetResult();
+    }
 
+    // 只有集群按 key 定槽；其余拓扑的路由不看槽位，不必每条命令都对 key 做一遍 UTF-8 编码 + CRC16。
     private static int ComputeSlot(string key)
     {
         if (key.Length <= 128)
@@ -451,7 +601,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     )
     {
         ThrowIfDisposed();
-        int slot = ComputeSlot(key);
+        int slot = Topology == RedisTopology.Cluster ? ComputeSlot(key) : 0;
         bool failoverRetried = false;
         for (int attempt = 0; attempt < 4; attempt++)
         {
@@ -536,7 +686,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     )
     {
         ThrowIfDisposed();
-        int slot = ComputeSlot(key);
+        int slot = Topology == RedisTopology.Cluster ? ComputeSlot(key) : 0;
         bool failoverRetried = false;
 
         for (int attempt = 0; attempt < 4; attempt++)
@@ -765,6 +915,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         return results[1];
     }
 
+    /// <summary>异步面取标量回复的便捷入口（数组形参）：集合表达式产出的数组原样下传。</summary>
     private async ValueTask<RedisValue> ExecuteAsync(
         string[] arguments,
         string key,
@@ -772,9 +923,29 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         CancellationToken cancellationToken = default
     )
     {
-        RedisResult result = await ExecuteResultAsync(arguments, key, write,false, cancellationToken);
+        RedisResult result = await ExecuteResultAsync(arguments, key, write, false, cancellationToken);
         return result.AsValue();
     }
+
+    /// <summary>
+    /// 异步面取标量回复的便捷入口（栈上参数，<see cref="StackArgs{T}"/>）。span 不能出现在 async 方法的形参里，
+    /// 所以同步完成时直接取值返回，只有真的挂起才落到 <see cref="AwaitScalarAsync"/> 的状态机。
+    /// </summary>
+    private ValueTask<RedisValue> ExecuteSpanAsync(
+        scoped ReadOnlySpan<string> arguments,
+        string key,
+        bool write = false,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ValueTask<RedisResult> task = ExecuteResultSpanAsync(arguments, key, write, false, cancellationToken);
+        return task.IsCompletedSuccessfully
+            ? new ValueTask<RedisValue>(task.Result.AsValue())
+            : new ValueTask<RedisValue>(AwaitScalarAsync(task));
+    }
+
+    private static async Task<RedisValue> AwaitScalarAsync(ValueTask<RedisResult> task) =>
+        (await task.ConfigureAwait(false)).AsValue();
 
     private static bool TryParseRedirect(string message, out char kind, out int slot, out string endpoint)
     {

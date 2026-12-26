@@ -130,7 +130,7 @@ User? bob = await redis.HGetAsync<User>("users", "1");
 
 ## 事务
 
-独占一条连接：`MULTI` → 入队 → `EXEC`。未 Exec/Discard 就 Dispose 会自动 `DISCARD`，不会把 MULTI 状态泄漏回连接池。
+独占一条连接：`MULTI` → 入队 → `EXEC`。未 Exec/Discard 就 Dispose 会自动 `DISCARD`，不会把 MULTI 状态泄漏回连接池。`WATCH` 与 `MULTI`、入队命令与 `EXEC` 各合并成一次写出，整个事务固定两次往返（此前不带 WATCH 三次、带 WATCH 四次）；入队阶段就被拒绝的命令会让服务器回 `EXECABORT`，`Exec` 抛 `RedisException`（消息带"事务命令入队失败"与服务器原文），连接照常归还。
 
 ```csharp
 await using var tx = await redis.BeginTransactionAsync();          // 可选：BeginTransactionAsync(["watch:key"])
@@ -156,7 +156,7 @@ await sub.PSubscribeAsync(["news.*"]);
 
 `ScanAsync` / `SScanAsync` / `HScanAsync` / `ZScanAsync` 返回 `(long Cursor, RedisValue[] Items)`；游标回到 0 表示遍历结束。HScan/ZScan 的 Items 为 field/value（member/score）交替的扁平数组。生产环境优先用 SCAN 家族代替 KEYS。
 
-**注意 `ScanAsync` 是节点本地命令**：集群下它只打到路由到的那一个节点，看到的是该节点持有的槽，不是全键空间。要遍历整个集群请用 `ScanKeysAsync`（`IAsyncEnumerable<string>`）/ `ScanKeysAllAsync` / 同步 `ScanKeys`——它们按主节点扇出、逐节点推进自己的游标，并支持 `MATCH` / `COUNT` / `TYPE`（`TYPE` 需 7.0+）。同理，`DbSizeAsync`、`InfoAsync`、`KeysAsync`、`ConfigGetAsync`、`RandomKeyAsync` 也都是节点本地语义。
+**注意 `ScanAsync` 是节点本地命令**：集群下它只打到路由到的那一个节点，看到的是该节点持有的槽，不是全键空间。要遍历整个集群请用 `ScanKeysAsync`（`IAsyncEnumerable<string>`）/ `ScanKeysAllAsync` / 同步 `ScanKeys`——它们按主节点扇出、逐节点推进自己的游标，并支持 `MATCH` / `COUNT` / `TYPE`（`TYPE` 需 7.0+）；`ScanKeysAllAsync` 的各主节点并行 SCAN，总时长取决于最慢的节点而不是各节点之和。同理，`DbSizeAsync`、`InfoAsync`、`KeysAsync`、`ConfigGetAsync`、`RandomKeyAsync` 也都是节点本地语义。
 
 ```csharp
 long cursor = 0;
@@ -178,7 +178,7 @@ await foreach (string key in redis.ScanKeysAsync(match: "user:*", count: 500))
 
 ### 分布式锁
 
-`AcquireAsync` 使用 `SET NX PX` 获取锁，Lua 校验属主后刷新或释放。`waitTimeout` 为 `null` 时一直等待，`TimeSpan.Zero` 时只尝试一次；传入 `refreshInterval` 会启动看门狗自动续期。重试从 2ms 起步指数退避（±25% 抖动，上限 50ms），兼顾释放后的低等待延迟与高竞争下的惊群控制。本机 BDN：8 路无临界区竞争一批从 430.7ms 降至 143.9ms；同步 Acquire+Release 从 157µs 降至 110µs。
+`AcquireAsync` 使用 `SET NX PX` 获取锁，Lua 校验属主后刷新或释放。`waitTimeout` 为 `null` 时一直等待，`TimeSpan.Zero` 时只尝试一次；传入 `refreshInterval` 会启动看门狗自动续期。争用时等待方先等"同一客户端里这把锁被释放"的唤醒，持有者一释放就立刻重试；退避轮询只作兜底（起点 / 上限默认 2ms / 50ms，指数退避、±25% 抖动，可在 `RedisOptions.LockRetryBase` / `LockRetryMax` 调整）。本机实测 8 方争用同一把锁各拿 20 次（160 次交接，三次）：异步 123–153 ms → 22–25 ms，同步 124–157 ms → 35–36 ms（跨进程释放仍靠退避轮询兜底）。
 
 ```csharp
 await using var handle = await redis.AcquireAsync(
@@ -261,70 +261,70 @@ bool allowed = hits <= 100;
 
 ## 性能实测
 
-同机五方对比（2026-12-03，Windows 11 / Ryzen 7 5700G / .NET 11 / 本机 Redis 5.0.14 db12，
-BenchmarkDotNet 0.16 InProcessEmit，**15 预热 + 40 迭代**，28 项全部出自**同一次运行**（约 21 分钟）；
+同机五方对比（2026-12-26，Windows 11 / Ryzen 7 5700G / .NET 11 / 本机 Redis 5.0.14 db12，
+BenchmarkDotNet 0.16 InProcessEmit，**15 预热 + 40 迭代**，28 项客户端对比全部出自**同一次运行**；
+同一会话另含下文 12 项库内基准，全会话 29 分 40 秒（40 项）；
 `Ratio` / `Alloc Ratio` 取 BDN 同运行输出，基线为 `FreeRedis_GetAsync`；加粗 = 该项第一）：
 
-| 场景 | QuickRedis 10.4.2 | StackExchange.Redis 3.4.35 | SharpRedis 1.0.1 | FreeRedis 1.5.5（基线） | NewLife.Redis 7.0.2026.1024 |
+| 场景 | QuickRedis 10.4.3 | StackExchange.Redis 3.4.35 | SharpRedis 1.0.1 | FreeRedis 1.5.5（基线） | NewLife.Redis 7.0.2026.1024 |
 |---|--:|--:|--:|--:|--:|
-| GET 单发 | **49.3 µs** / 1008 B<br>Ratio **0.81** · Alloc 0.26 | 59.2 µs / **448 B**<br>Ratio 0.97 · Alloc **0.12** | 61.0 µs / 1577 B<br>Ratio 1.00 · Alloc 0.41 | 60.9 µs / 3880 B<br>1.00 · 1.00 | 46.6 µs / 272 B<br>Ratio 0.76 · Alloc 0.07（仅同步 API） |
-| SET 单发 | **73.9 µs** / 1440 B<br>Ratio **1.21** · Alloc 0.37 | 87.6 µs / **440 B**<br>Ratio 1.44 · Alloc **0.11** | 102.3 µs / 1632 B<br>Ratio 1.68 · Alloc 0.42 | 77.7 µs / 3192 B<br>Ratio 1.28 · Alloc 0.82 | 68.0 µs / 320 B<br>Ratio 1.12 · Alloc 0.08（仅同步 API） |
-| 32 并发 GET | 130.2 µs / 24.3 KB<br>Ratio 2.14 · Alloc 6.26 | **100.9 µs** / **10.6 KB**<br>Ratio **1.66** · Alloc **2.74** | 109.0 µs / 37.2 KB<br>Ratio 1.79 · Alloc 9.59 | 1896.0 µs / 123.3 KB<br>Ratio 31.14 · Alloc 31.77 | 700.3 µs / 14.1 KB<br>Ratio 11.50 · Alloc 3.64 |
-| 100 条显式管道 | **119.5 µs** / **9.2 KB**<br>Ratio **1.96** · Alloc **2.38** | 181.1 µs / 36.2 KB（`CreateBatch`，见下）<br>Ratio 2.97 · Alloc 9.33 | 139.0 µs / 15.3 KB<br>Ratio 2.28 · Alloc 3.94 | 670.7 µs / 216.1 KB<br>Ratio 11.02 · Alloc 55.69 | 125.3 µs / 21.4 KB<br>Ratio 2.06 · Alloc 5.52 |
-| SE AutoBatch100 | — | 202.7 µs / 31.6 KB（并发发起自动攒批，与显式管道不等价，不计胜负） | — | — | — |
-| 同步面 GET | **43.7 µs** / 128 B<br>Ratio **0.72** · Alloc 0.03 | 66.9 µs / **120 B**（SE 同步 API 是 sync-over-async）<br>Ratio 1.10 · Alloc **0.03** | — | 56.5 µs / 2488 B<br>Ratio 0.93 · Alloc 0.64 | 46.6 µs / 272 B · Ratio 0.76 |
-| 同步面 SET / 100 管道 | **65.2 µs** / 568 B · **104.8 µs** / 8.5 KB（Ratio 1.07 / 1.72） | — | — | 77.0 µs / 2320 B · — | 68.0 µs / 320 B |
-| PING canary | **46.7 µs** / 1216 B（Ratio 0.77） | — | — | — | — |
+| GET 单发 | 51.3 µs / 936 B<br>Ratio 0.87 · Alloc 0.24 | 56.2 µs / **448 B**<br>Ratio 0.95 · Alloc **0.12** | **50.4 µs** / 1576 B<br>Ratio **0.86** · Alloc 0.41 | 58.9 µs / 3880 B<br>1.00 · 1.00 | 47.6 µs / 272 B<br>Ratio 0.81 · Alloc 0.07（仅同步 API） |
+| SET 单发 | **52.1 µs** / 1056 B<br>Ratio **0.88** · Alloc 0.27 | 59.3 µs / **440 B**<br>Ratio 1.01 · Alloc **0.11** | 56.4 µs / 1632 B<br>Ratio 0.96 · Alloc 0.42 | 63.4 µs / 3192 B<br>1.08 · 0.82 | 47.2 µs / 320 B<br>Ratio 0.80 · Alloc 0.08（仅同步 API） |
+| 32 并发 GET | 135.2 µs / 23.7 KB<br>Ratio 2.29 · Alloc 6.25 | **106.8 µs** / **10.4 KB**<br>Ratio **1.81** · Alloc **2.74** | 116.6 µs / 36.3 KB<br>Ratio 1.98 · Alloc 9.59 | 1916.7 µs / 120.4 KB<br>Ratio 32.52 · Alloc 31.77 | 737.6 µs / 13.8 KB<br>Ratio 12.52 · Alloc 3.63 |
+| 100 条显式管道 | 127.6 µs / **6.76 KB**<br>Ratio 2.16 · Alloc **1.78** | 188.5 µs / 35.4 KB（`CreateBatch`，见下）<br>Ratio 3.20 · Alloc 9.33 | 149.6 µs / 14.9 KB<br>Ratio 2.54 · Alloc 3.94 | 673.4 µs / 211.0 KB<br>Ratio 11.43 · Alloc 55.69 | **126.6 µs** / 20.9 KB<br>Ratio **2.15** · Alloc 5.52 |
+| SE AutoBatch100 | — | 235.1 µs / 30.8 KB（并发发起自动攒批，与显式管道不等价，不计胜负） | — | — | — |
+| 同步面 GET | **45.8 µs** / **32 B**<br>Ratio **0.78** · Alloc **0.008** | 63.7 µs / 120 B（SE 同步 API 是 sync-over-async）<br>Ratio 1.08 · Alloc 0.03 | — | 60.3 µs / 2488 B<br>Ratio 1.02 · Alloc 0.64 | 47.6 µs / 272 B · Ratio 0.81（仅同步 API） |
+| 同步面 SET / 100 管道 | **46.8 µs** / **0 B** · 107.0 µs / **5.56 KB**（Ratio 0.79 / 1.82） | — | — | 59.2 µs / 2320 B · — | 47.2 µs / 320 B · — |
+| PING canary | 64.0 µs / 1111 B（Ratio 1.09；Error 7.3 µs，噪声大） | — | — | — | — |
 
-本轮相对上一轮（10.4.0 表）的变化与口径修正：
+> 注：上表同步面分配列（GET 32 B / SET 0 B / 100 管道 5.56 KB）就是本次全量 BDN 的读数，与同进程探针（同步 GET 约 37 B、SET 0 B，五条带选项命令一轮 208 B）同口径；回归用例的分配预算（GET 64 B / SET 32 B / 五条命令 400 B）留有探针与 BDN 之间的波动余量。
 
-- **热路径 await 链重构落地（10.4.2）**：多路复用 `pool.SendAsync` 改尾返回 + 写出段 scratch 复用。多路层自身 net11 640→280、net10 760→503 B/调用；net11 因 runtime-async 把挂起成本挪进调用方新帧，客户端面只 −8 B/调用（BDN 同运行 1016→1008、1448→1440 吻合）；net10 单命令分配实测 **−256 B/调用**（GetAsync 1272→1016、SetAsync 1768→1512，分层探针两轮复现）。32 并发每调用分配 26.8→24.3 KB（**跨运行项，含基准 lambda 归一影响，只作佐证；主证是同进程探针**）。保留的另一个理由：少一层帧就少一跳续体接续。
-- **socket 方案复测后维持否决，且这次排除了污染**：上一轮"改 `Socket.ReceiveAsync/SendAsync` 分配零变化"曾怀疑被一个多余的 async 包装吃平。本轮在**同一方法体内联分支**（无任何包装层）重测：**net10/net11 的客户端面依旧零收益**（GetAsync 1016/944 B，与纯流版本差 ≤1 B）——证实 `NetworkStream` 的 Memory 异步路径本就走同一套池化 overlapped 引擎，零变化不是假象。方案已整体撤掉，连带的"同一 socket 混用 NetworkStream 与 Socket 两套 API"风险也无需处理。
-- **跨表对比时先看基准代码自身的规范化**（10.4.2 的基准工程改动，不是库变化）：SE 异步 GET 480→448 B 与同步面 152→120 B 来自取消 `(string?)` 中转解析；SharpRedis 并发 48.6→37.2 KB 与 QuickRedis 并发行的部分降幅来自 `AsTask` 归一（旧 async lambda 每任务多一层状态机）；QuickRedis 同步管道 13.4→8.5 KB 来自静态命令复用。同运行内的 Ratio 与探针才是可比口径。
-- **异步 GET/SET 单发我们延迟第一**（Ratio 0.81 / 1.21，NewLife 两项是同步 API 不参与该名次）；**分配第一仍是 StackExchange**：GET 448 B（我们的 0.44 倍）、SET 440 B（0.31 倍）。
-- **32 并发我们第三**：SE 100.9 µs / 10.6 KB、SharpRedis 109.0 µs、QuickRedis 130.2 µs / 24.3 KB。入队锁只占该场景墙钟 ~8% 的结论沿用上轮实测；剩余差距继续指向每次挂起的固定成本，net11 上这块要靠削减**新建挂起帧的个数**（GetAsync→ExecuteAsync→执行管线三层折叠）才动得了，不在本轮范围。
-- **显式管道我们延迟与分配双第一**（119.5 µs / 9.2 KB）；SE 的 `CreateBatch` 181.1 µs 与 AutoBatch 202.7 µs 语义都不等价于"一次写出 N 条"，列出只为完整，不计胜负。
-- **同步面 GET 是全场最快**（43.7 µs）；分配最低改为如实标注——SE 同步面 120 B 略低于我们的 128 B。
+本轮（10.4.3）相对上一轮（10.4.2 表）的变化与口径说明：
+
+- **单发延迟与分配**：异步 GET 51.3 µs / 936 B（Ratio 0.87，Alloc 0.24）与 SharpRedis 50.4 µs / 1576 B（Ratio 0.86，Error 0.71 µs）在误差内持平，不再写"异步第一"——我们均值高约 2%，但中位数 49.77 µs 低于对方 50.20 µs，且我们的 Error（1.42 µs）覆盖差值；异步 SET 52.1 µs / 1056 B（Ratio 0.88）是同运行内最快的异步实现（SharpRedis 56.4、SE 59.3、FreeRedis 63.4；NewLife 47.2 µs 是同步 API，不参与异步名次）。**分配第一仍是 StackExchange**（GET 448 B、SET 440 B；我们 936 B / 1056 B）。同步面 GET 45.8 µs / **32 B** 同时是该行最快（含 NewLife 47.6 µs、SE 同步 63.7 µs）与全场分配最低（SE 同步 GET 120 B）；同步 SET 46.8 µs / **0 B** 与 NewLife（47.2 µs / 320 B）在误差内持平。与上一轮同机 BDN（异步 GET/SET 69.3 / 72.9 µs，同步 GET/SET 62.9 / 70.1 µs，同步分配 88 / 64 B）相比，延迟与分配同步下降，方向与"同步命令编码改栈上缓冲 + 管道整批缓冲租 `ArrayPool` + 参数编组零分配"一致。
+- **32 并发 GET 仍排第三**：SE 106.8 µs / 10.4 KB、SharpRedis 116.6 µs / 36.3 KB、我们 135.2 µs / 23.7 KB（Ratio 2.29）；较上一轮同机 BDN 的 199.5 µs 下降约 32%，分配持平。差距来源与 10.4.2 记录一致，仍指向每次挂起的固定成本（继续削减需把 GetAsync→ExecuteAsync→执行管线多层折叠，不在本轮范围）。
+- **显式管道分配第一、延迟与 NewLife 持平**：QuickRedis 127.6 µs / **6.76 KB**（Ratio 2.16），NewLife 126.6 µs / 20.9 KB（Ratio 2.15）均值只差约 1%（两者 Error 均 < 0.32 µs，属同档），但分配低约 3.1 倍；SE 的 `CreateBatch` 188.5 µs / 35.4 KB 与 AutoBatch 235.1 µs / 30.8 KB 语义都不等价于"一次写出 N 条"，列出只为完整，不计胜负。
+- **库内基准同轮复跑**：同步参数编组与锁事件唤醒的收益见下表（8 方各一轮争用 138.2 ms → 0.93 ms；同步 SET 分配 568 → 0 B、同步管道 8.5 → 5.56 KB）。
 - NewLife 只有同步 API，管道需 `FullPipeline=true`（否则 `Get` 不入队会让 `StopPipeline` 永久等待）。
-- **样本量必须够**：同一台机器同一批代码，10 迭代那轮把 SharpRedis 并发报成 155.8 ± 7.5 µs，40 迭代复跑真值 109–119 µs（会改名次）；本机跨运行延迟噪声实测 ±30–68%，只认同一次运行内的 Ratio 与确定性可复现的 Allocated。本轮 28 项 Error 全部 ≤ 5.3 µs（最大是 SE_SetAsync ±10.4），无离群行。
+- **样本量必须够**：同一台机器同一批代码，10 迭代那轮把 SharpRedis 并发报成 155.8 ± 7.5 µs，40 迭代复跑真值 106–119 µs（会改名次）；本机跨运行延迟噪声实测 ±30–68%，只认同一次运行内的 Ratio 与确定性可复现的 Allocated。本轮 28 项 Error 最大的是 SE AutoBatch100（7.48 µs），单发项最大是 QuickRedis_PingAsync（7.34 µs，其余单发项均 ≤ 1.9 µs），并发项 ≤ 4.66 µs（上一轮 FreeRedis 并发 Error 为 51.9 µs）。
 
-同机库内基准（2026-12-02，QuickRedis 单边，**15 预热 + 40 迭代**；`LockBenchmarks` / `HashBenchmarks` / `DeleteBenchmarks`）：
+同机库内基准（2026-12-26，QuickRedis 单边，与上表同一次 BDN 会话，**15 预热 + 40 迭代**；`LockBenchmarks` / `HashBenchmarks` / `DeleteBenchmarks`）：
 
 | 场景 | Mean | Allocated | 说明 |
 |---|--:|--:|---|
-| HSET 单字段 异步 / 同步 | 74.0 µs / **70.0 µs** | 1384 B / **360 B** | 在 100 字段的哈希上写一个字段 |
-| HGETALL 异步 / 同步 | 76.3 µs / **69.8 µs** | 18.7 KB / 17.7 KB | 100 字段全转 `Dictionary<string,RedisValue>`，分配主体是键值字符串本身 |
-| 锁 一次获释 异步 / 同步 | 131.7 µs / **121.8 µs** | 4.05 KB / **1.41 KB** | 无争用（SET NX + 属主校验 Lua 释放） |
-| 锁 续期 ×100 次 | 5.43 ms（≈54 µs/次） | 158.8 KB | 看门狗刷新通路的成本 |
-| EVAL 空脚本 / 预编码 A/B | 51.8 µs / 62.4 µs（中位 53.6） | 1.23 KB / 1.42 KB | 预编码没有收益（复跑误差 ±8 µs，两者同档）→ 编码不在热路径 |
-| DEL 1000 键 / 10000 键 | 585 µs / 5.16 ms | 49.2 KB / 361.5 KB | 逐键删除的批量口径 |
-| **8 方争用同一把锁** | **138.2 ms ± 7.5 ms** | 90.6 KB | 与上一轮 140.9 ms 吻合（不是噪声）：交接延迟由退避轮询间隔主导，见"已知限制" |
+| HSET 单字段 异步 / 同步 | 55.9 µs / **49.0 µs** | 1296 B / **256 B** | 在 100 字段的哈希上写一个字段 |
+| HGETALL 异步 / 同步 | 89.7 µs / **71.6 µs** | 18.2 KB / 17.4 KB | 100 字段全转 `Dictionary<string,RedisValue>`，分配主体是键值字符串本身 |
+| 锁 一次获释 异步 / 同步 | 124.8 µs / **105.5 µs** | 3.13 KB / **0.93 KB** | 无争用（SET NX + 属主校验 Lua 释放） |
+| 锁 续期 ×100 次 | 6.51 ms（≈65 µs/次） | 150.03 KB | 看门狗刷新通路的成本 |
+| EVAL 空脚本 / 预编码 A/B | 56.2 µs / 55.5 µs（中位 54.3 / 55.6） | 1.07 KB / 1.34 KB | 两者同档（误差范围内），预编码没有稳定收益且分配更高 → 编码不在热路径 |
+| DEL 1000 键 / 10000 键 | 488.8 µs / 4.00 ms（3,995.8 µs） | 17.08 KB / 361.74 KB | 逐键删除的批量口径 |
+| **8 方争用同一把锁（各一轮，8 次交接）** | **0.93 ms ± 0.04 ms** | 59.5 KB | 旧表 138.2 ms（10.4.2 前）、本轮早先同代码 1.68 ms；事件唤醒后不再由退避间隔主导。8 方各拿 20 次（160 次交接）口径见"已知限制" |
 
-复跑：`dotnet run -c Release -f net11.0 --project benchmarks/QuickRedis.Benchmarks -- --filter "*"`；只测并发那一项加 `--filter "*ConcurrentGet32*"`（注意 BDN 的 `--filter` 多个模式用**空格**分隔，写成 `*A*:*B*` 会被当成"类型:方法"而只列出不运行）。想拿可信数字请至少给到 `--iterationCount 40 --warmupCount 15`（本表就是这个配置）。
+复跑：`dotnet run -c Release -f net11.0 --project benchmarks/QuickRedis.Benchmarks -- --filter "*"`；只测并发那一项加 `--filter "*ConcurrentGet32*"`（注意 BDN 的 `--filter` 多个模式用**空格**分隔，写成 `*A*:*B*` 会被当成"类型:方法"而只列出不运行）。想拿可信数字请至少给到 `--iterationCount 40 --warmupCount 15`（本表就是这个配置；全量 40 项约 30 分钟）。
 
 
 ## 测试覆盖
 
-共 210 个测试方法（xunit.v3，双 TFM 跑满 420 例），分 24 册 + AOT 冒烟 + 集群/哨兵一键靶：
+共 223 个测试方法（xunit.v3，双 TFM 跑满 446 例），分 24 册 + AOT 冒烟 + 集群/哨兵一键靶：
 
 | 册 | 内容 |
 |---|---|
-| CoreTests | 连接串解析、RESP 编解码（含长 CJK/二进制）、CRC16 槽位、值转换、参数校验、`IRedisClient` 接口实现、长错误回复不破坏流对齐 |
+| CoreTests | 连接串解析、端点 `ToString` 不外泄密码、RESP 编解码（含长 CJK/二进制）、CRC16 槽位、值转换、参数校验、`IRedisClient` 接口实现、长错误回复不破坏流对齐 |
 | ConcurrencyTests | 并发计数/读写隔离/哈希字段并发/管道保序 |
 | CommandTests | 全命令族真机往返（String/Hash/List/Set/ZSet/Key/Bitmap/HLL/Geo/Stream/Server/PubSub/事务） |
-| MultiplexTests | 单连接并发 FIFO 配对、错误按命令隔离、管道保序与健康 |
-| ScenarioTests | 分布式锁互斥/属主/过期/续期、原子转账、WATCH CAS、5000 字段/2000 成员批量、1MB 大 value、限流 |
-| LockTests | 分布式锁互斥/等待释放/看门狗/丢锁/参数校验、同步锁与看门狗从读循环续体调用不死锁 |
+| MultiplexTests | 单连接并发 FIFO 配对、错误按命令隔离、管道保序与健康、null 参数数组在任何字节上网前拒绝且不毒化连接 |
+| ScenarioTests | 分布式锁互斥/属主/过期/续期、原子转账、WATCH CAS、入队被拒的事务不留 MULTI 状态、5000 字段/2000 成员批量、1MB 大 value 与直读门槛两侧（512 B / 16 KB）两面往返、限流 |
+| LockTests | 分布式锁互斥/等待释放/看门狗/丢锁/参数校验、等待方被同客户端的释放唤醒（把退避拉到 10 s 仍能立刻拿到锁，异步与同步各一）、退避选项校验、同步锁与看门狗从读循环续体调用不死锁 |
 | IdleEvictionTests | 空闲逐出到下限、独占全逐出、`idleseconds=0` 关闭、清扫回调遇到"年轻"连接必须返回（P0 回归） |
-| DisposalTests | `IDisposable`/`IAsyncDisposable` 双契约、两条路径均关闭共享与独占连接、双向幂等、释放后报 `ObjectDisposedException` |
+| DisposalTests | `IDisposable`/`IAsyncDisposable` 双契约、两条路径均关闭共享与独占连接、双向幂等、释放后报 `ObjectDisposedException`、池释放中断在租的独占连接并叫醒卡在阻塞读上的持有方 |
 | SerializationTests | 委托注入、默认基本类型、enum 与 `Nullable<T>`、空载荷语义、泛型便利方法（含 24 个扩展的同步/异步往返） |
-| SyncTests | 同步命令面真同步 I/O 行为与回退路径 |
+| SyncTests | 同步命令面真同步 I/O 行为与回退路径、同步 GET 与带可选项/变长命令（SET EX NX、HSET、MSET、XADD、EVAL）的分配预算（线程本地精确计数，防止独占租用与参数编组再带回固定分配）、SORT 多 GET 模式（含 STORE 与全部修饰符）不超参数上限 |
 | ClusterTests | 跨槽路由（异步+同步）、槽位与服务器 `CLUSTER KEYSLOT` 真值对齐、单种子 MOVED 跟随、空 hashtag 键跨种子可读、hashtag 同槽多键、CROSSSLOT 透传、`CLUSTER INFO/NODES/SLOTS/SHARDS`、扇出遍历覆盖全部主节点、集群只允许 db0 |
 | ScriptingTests / SortedSetTests / StreamTests / ListSetTests / GeoBitFieldTests / KeyAdminTests / AdminTests | 按命令族的补充面与版本门控用例 |
 | SentinelTests | 哨兵主节点发现、写入落到真主（直连同库核对）、副本被发现、同步面走通；缺 masterName 或哨兵节点时构造期报错；刷新复用连接池不泄漏；**并发取消的调用方不得拖垮单飞刷新**（一半请求带已取消令牌，另一半必须照常拿到拓扑） |
 | MasterReplicaTests | 写落主池、读轮询到副本池（副本上可见复制后的值）、无副本时读回退主池、多键命令 |
 | DisconnectRetryTests | 进程内假 RESP 服务器做故障注入：写已生效而回复丢失时按 `RetryWritesOnDisconnect` 决定重发/抛出，并断言服务器收到的命令词序列（同一条 SET 到两次 / 只有一次 / 读重发的是 GET） |
-| ConnectionTimeoutTests | 假 TCP/TLS 服务端验证同步建连的 `connectTimeout` 与取消令牌生效 |
+| ConnectionTimeoutTests | 假 TCP/TLS 服务端验证同步建连的 `connectTimeout` 与取消令牌生效；假慢回复服务端验证多路复用看门狗不会把超时前到达的慢回复误判成超时 |
 | DocConsistencyTests | 文档口径防漂移：测试数量与册数对账反射发现数、写死地址的用例必须标注「靶无关」 |
 | SentinelFailoverTests | **真故障切换演练**（只在 `run-sentinel-tests.ps1 -Drill` 的一次性靶上跑）：人工提升副本与主节点 SHUTDOWN 两种切换，全程并发持续写，断言"哨兵报出新主之后多久有写成功落地"——实测修复后 14 ms / 约 1.8 s（修复前 7.9 s 与 5.9 s） |
 
@@ -380,6 +380,6 @@ builder.Services.AddSingleton<IRedisClient>(sp =>
 - **哨兵刷新期间的连接池复用**：副本池按端点复用，端点没变时沿用同一个池（此前每轮刷新都会 new 新池、把旧池连同连接与清扫定时器整体泄漏）；主节点池同样复用。真实故障切换由 `SentinelFailoverTests` 常规演练覆盖：人工提升副本与主节点崩溃两种路径下，客户端都跟随哨兵的新主继续读写。
 - **同步面在需要拓扑发现/重定向时会回退异步**：哨兵/集群的首次发现与 MOVED/ASK 处理走 `Task.Run` + 异步路径，此时不是纯同步 I/O（这是为了避免阻塞多路复用读循环造成自等待的有意取舍）。回退时 `blocking` 属性会一并透传，因此同步阻塞命令在这条路径上仍然走独占连接，不会把共享连接的读循环扣住（有回归用例断言阻塞期间的共享连接数为 0）。
 - **`maxPoolSize` 对共享连接与独占连接分别生效**：一条同步/阻塞/事务/订阅命令会占住一个独占额度，`BLPOP key 0` 这类无限阻塞会长期占用（默认 32，请按并发形状显式设置）。
-- **锁争用的交接延迟由退避轮询主导，不是网络**：`Acquire` 等待用 2ms 起步的指数退避（上限 50ms、带 ±25% 抖动，防惊群），所以一次交接最坏要空等一个间隔。实测 8 方争用同一把锁 = **140.9 ms ± 25.8 ms**，而无争用单轮只要 142 µs——两者相差近 1000 倍，说明这一段几乎全是等待节奏而非开销。临界区很短又要求快速交接的场景，请自己用发布/订阅或队列把"释放"变成事件，而不是依赖轮询；调低 `LockRetryMaxMs` 也能改善，代价是争用时的空转发抖。
+- **锁争用的交接：同一客户端内是事件驱动，跨进程仍是退避轮询**。等待方先等"这把锁在本客户端被释放"的唤醒，持有者一 `Release` 就立刻重试，不必等下一个退避点；别的进程释放锁时感知不到，只能靠退避轮询兜底——起点与上限在 `RedisOptions.LockRetryBase` / `LockRetryMax`（默认 2ms / 50ms，指数退避、±25% 抖动），同步 `Acquire` 对短于一个计时器刻度（Windows 约 15.6 ms）的退避改自旋等待，不再"要 2 ms 实际等 15 ms"。本机实测 8 方争用同一把锁各拿 20 次（160 次交接）：异步 123–153 ms → 22–25 ms，同步 124–157 ms → 35–36 ms。多进程抢同一把锁、又要求快速交接的场景，仍请自己用发布/订阅或队列把"释放"变成事件。
 - **TLS 未在真机验证**：`ssl=true` 走 SslStream，但手上没有开 TLS 端口的服务端可做回归覆盖。哨兵/集群的真实故障切换已改为常规演练（`run-sentinel-tests.ps1 -Drill`，见"测试覆盖"），演练量出的 6–8 秒写不通窗口已在 10.4.0 修掉。
-- **默认序列化器的边界**：复杂对象必须自配 `Serialize` / `Deserialize` 委托（核心零反射、零依赖）；枚举按底层整数编解码；空 bulk 一律视作缺失（Redis 无法区分 nil 与 `""`），需要严格区分请用非泛型字节级 API。
+- **默认序列化器的边界**：复杂对象必须自配 `Serialize` / `Deserialize` 委托（核心零反射、零依赖）；枚举按底层整数编解码；数字必须整段合法（`"12abc"` 视为解析失败、得到默认值，而不是被读成 12）；空 bulk 一律视作缺失（Redis 无法区分 nil 与 `""`），需要严格区分请用非泛型字节级 API。

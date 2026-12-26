@@ -42,7 +42,9 @@ public sealed partial class QuickRedisClient
         ThrowIfDisposed();
         ArgumentException.ThrowIfNullOrEmpty(channel);
         ArgumentNullException.ThrowIfNull(onMessage);
-        RedisConnectionPool pool = await _router.ResolveAsync(true, SlotOf(channel), cancellationToken);
+        // 只有集群按频道名定槽；其余拓扑不看槽位，省掉一次 UTF-8 编码 + CRC16。
+        int slot = Topology == RedisTopology.Cluster ? ComputeSlot(channel) : 0;
+        RedisConnectionPool pool = await _router.ResolveAsync(true, slot, cancellationToken);
         RedisConnection connection = await pool.RentAsync(cancellationToken);
         var subscriber = new QuickRedisSubscriber(connection, pool, onMessage, null);
         try
@@ -102,7 +104,7 @@ public sealed partial class QuickRedisClient
     {
         string[] args = pattern is null ? ["PUBSUB", "CHANNELS"] : ["PUBSUB", "CHANNELS", pattern];
         RedisResult result = await ExecuteResultAsync(args, string.Empty, cancellationToken: cancellationToken);
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>
@@ -111,7 +113,7 @@ public sealed partial class QuickRedisClient
     public async ValueTask<RedisValue[]> PubSubNumSubAsync(IEnumerable<string> channels, CancellationToken cancellationToken = default)
     {
         RedisResult result = await ExecuteResultAsync(["PUBSUB", "NUMSUB", .. channels], string.Empty, cancellationToken: cancellationToken);
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 }
 

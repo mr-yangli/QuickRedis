@@ -1,4 +1,5 @@
 using System.Globalization;
+using QuickRedis.Internal;
 
 namespace QuickRedis;
 
@@ -34,7 +35,7 @@ public sealed partial class QuickRedisClient
             key,
             cancellationToken: cancellationToken
         );
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>LINDEX：按下标取元素（支持负下标）</summary>
@@ -57,7 +58,7 @@ public sealed partial class QuickRedisClient
             key,
             true,
             cancellationToken
-        )).ToString().Equals("OK", StringComparison.OrdinalIgnoreCase);
+        )).AsSpan.SequenceEqual("OK"u8);
 
     /// <summary>LTRIM：裁剪到指定区间</summary>
     public async ValueTask<bool> LTrimAsync(string key, long start, long stop, CancellationToken cancellationToken = default) =>
@@ -82,7 +83,7 @@ public sealed partial class QuickRedisClient
     public async ValueTask<RedisValue[]> SMembersAsync(string key, CancellationToken cancellationToken = default)
     {
         RedisResult result = await ExecuteResultAsync(["SMEMBERS", key], key, cancellationToken: cancellationToken);
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>SISMEMBER：成员是否存在</summary>
@@ -105,7 +106,7 @@ public sealed partial class QuickRedisClient
             key,
             cancellationToken: cancellationToken
         );
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>SUNION：并集</summary>
@@ -117,7 +118,7 @@ public sealed partial class QuickRedisClient
         }
 
         RedisResult result = await ExecuteResultAsync(["SUNION", .. keys], keys[0]);
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>SINTER：交集</summary>
@@ -129,7 +130,7 @@ public sealed partial class QuickRedisClient
         }
 
         RedisResult result = await ExecuteResultAsync(["SINTER", .. keys], keys[0]);
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>SDIFF：差集</summary>
@@ -141,7 +142,7 @@ public sealed partial class QuickRedisClient
         }
 
         RedisResult result = await ExecuteResultAsync(["SDIFF", .. keys], keys[0]);
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     // ---- Sorted Set ---------------------------------------------------------------------
@@ -149,14 +150,8 @@ public sealed partial class QuickRedisClient
     /// <summary>ZADD：添加/更新成员分数，返回新增数</summary>
     public async ValueTask<long> ZAddAsync(string key, IEnumerable<KeyValuePair<double, string>> members, CancellationToken cancellationToken = default)
     {
-        var args = new List<string> { "ZADD", key };
-        foreach (KeyValuePair<double, string> member in members)
-        {
-            args.Add(member.Key.ToString("R", CultureInfo.InvariantCulture));
-            args.Add(member.Value);
-        }
-
-        return args.Count == 2 ? 0 : (await ExecuteAsync([.. args], key, true, cancellationToken)).ToInt64();
+        string[] arguments = ZAddArguments(key, members, ZAddFlags.None, out int header);
+        return arguments.Length == header ? 0 : (await ExecuteAsync(arguments, key, true, cancellationToken)).ToInt64();
     }
 
     /// <summary>ZREM：删除成员，返回删除数</summary>
@@ -178,7 +173,7 @@ public sealed partial class QuickRedisClient
             ? ["ZRANGE", key, start.ToString(CultureInfo.InvariantCulture), stop.ToString(CultureInfo.InvariantCulture), "WITHSCORES"]
             : ["ZRANGE", key, start.ToString(CultureInfo.InvariantCulture), stop.ToString(CultureInfo.InvariantCulture)];
         RedisResult result = await ExecuteResultAsync(args, key, cancellationToken: cancellationToken);
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>ZREVRANGE：按排名区间反向取成员</summary>
@@ -188,7 +183,7 @@ public sealed partial class QuickRedisClient
             ? ["ZREVRANGE", key, start.ToString(CultureInfo.InvariantCulture), stop.ToString(CultureInfo.InvariantCulture), "WITHSCORES"]
             : ["ZREVRANGE", key, start.ToString(CultureInfo.InvariantCulture), stop.ToString(CultureInfo.InvariantCulture)];
         RedisResult result = await ExecuteResultAsync(args, key, cancellationToken: cancellationToken);
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>ZRANK：成员排名（0 起）；成员不存在返回 null，与 <see cref="ZRevRankAsync"/> 对称。</summary>
@@ -239,7 +234,7 @@ public sealed partial class QuickRedisClient
     /// </summary>
     public async ValueTask<long?> LPosAsync(string key, string element, long? rank = null, long? maxLen = null, CancellationToken cancellationToken = default)
     {
-        List<string> args = ["LPOS", key, element];
+        var args = StackArgs.Of<string>("LPOS", key, element);
         if (rank.HasValue)
         {
             args.Add("RANK");
@@ -252,7 +247,7 @@ public sealed partial class QuickRedisClient
             args.Add(maxLen.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        RedisValue result = await ExecuteAsync([.. args], key, cancellationToken: cancellationToken);
+        RedisValue result = await ExecuteSpanAsync(args.Written, key, cancellationToken: cancellationToken);
         return result.IsNull ? null : result.ToInt64();
     }
 
@@ -296,7 +291,7 @@ public sealed partial class QuickRedisClient
     public async ValueTask<bool[]> SMIsMemberAsync(string key, IEnumerable<string> members, CancellationToken cancellationToken = default)
     {
         RedisResult result = await ExecuteResultAsync(["SMISMEMBER", key, .. members], key, cancellationToken: cancellationToken);
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue().ToBoolean()).ToArray() : [];
+        return QuickRedisClient.ToBooleans(result);
     }
 
     /// <summary>SMOVE：在两集合间原子移动成员</summary>
@@ -324,14 +319,16 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("至少需要一个 key", nameof(keys));
         }
 
-        List<string> args = ["SINTERCARD", keyArray.Length.ToString(CultureInfo.InvariantCulture), .. keyArray];
-        if (limit.HasValue)
-        {
-            args.Add("LIMIT");
-            args.Add(limit.Value.ToString(CultureInfo.InvariantCulture));
-        }
-
-        return (await ExecuteAsync([.. args], keyArray[0], cancellationToken: cancellationToken)).ToInt64();
+        return (await ExecuteAsync(
+            Concat(
+                keyArray,
+                limit.HasValue ? ["LIMIT", limit.Value.ToString(CultureInfo.InvariantCulture)] : [],
+                "SINTERCARD",
+                keyArray.Length.ToString(CultureInfo.InvariantCulture)
+            ),
+            keyArray[0],
+            cancellationToken: cancellationToken
+        )).ToInt64();
     }
 
     /// <summary>SSCAN：增量遍历集合成员</summary>
@@ -364,7 +361,7 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("LIMIT 需要同时提供 offset 与 count");
         }
 
-        List<string> args = [command, key, min, max];
+        var args = StackArgs.Of<string>(command, key, min, max);
         if (withScores)
         {
             args.Add("WITHSCORES");
@@ -377,8 +374,8 @@ public sealed partial class QuickRedisClient
             args.Add(count!.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        RedisResult result = await ExecuteResultAsync([.. args], key, cancellationToken: cancellationToken);
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        RedisResult result = await ExecuteResultSpanAsync(args.Written, key, cancellationToken: cancellationToken);
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>ZREMRANGEBYSCORE：按分数区间删除</summary>
@@ -413,14 +410,14 @@ public sealed partial class QuickRedisClient
             false,
             cancellationToken
         );
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>ZMSCORE（6.2+）：批量取分数</summary>
     public async ValueTask<RedisValue[]> ZMScoreAsync(string key, IEnumerable<string> members, CancellationToken cancellationToken = default)
     {
         RedisResult result = await ExecuteResultAsync(["ZMSCORE", key, .. members], key, cancellationToken: cancellationToken);
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>ZREVRANK：成员反向排名，不存在返回 null</summary>
@@ -433,14 +430,14 @@ public sealed partial class QuickRedisClient
     /// <summary>ZRANDMEMBER（6.2+）：随机取成员</summary>
     public async ValueTask<RedisValue[]> ZRandMemberAsync(string key, int count, bool withScores = false, CancellationToken cancellationToken = default)
     {
-        List<string> args = ["ZRANDMEMBER", key, count.ToString(CultureInfo.InvariantCulture)];
+        var args = StackArgs.Of<string>("ZRANDMEMBER", key, count.ToString(CultureInfo.InvariantCulture));
         if (withScores)
         {
             args.Add("WITHSCORES");
         }
 
-        RedisResult result = await ExecuteResultAsync([.. args], key, cancellationToken: cancellationToken);
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        RedisResult result = await ExecuteResultSpanAsync(args.Written, key, cancellationToken: cancellationToken);
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>ZUNIONSTORE：并集写入目标键</summary>
@@ -463,23 +460,12 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("weights 数量必须与 keys 一致", nameof(weights));
         }
 
-        List<string> args = [command, destination, keys.Count.ToString(CultureInfo.InvariantCulture), .. keys];
-        if (weights is not null)
-        {
-            args.Add("WEIGHTS");
-            foreach (double weight in weights)
-            {
-                args.Add(weight.ToString("R", CultureInfo.InvariantCulture));
-            }
-        }
-
-        if (aggregate is not null)
-        {
-            args.Add("AGGREGATE");
-            args.Add(aggregate);
-        }
-
-        return (await ExecuteAsync([.. args], destination, true, cancellationToken)).ToInt64();
+        return (await ExecuteAsync(
+            ZSetOpArguments(command, destination, keys, weights, aggregate, withScores: false),
+            destination,
+            true,
+            cancellationToken
+        )).ToInt64();
     }
 
     /// <summary>
@@ -493,7 +479,7 @@ public sealed partial class QuickRedisClient
 
     internal static string[] BuildScanArgs(string command, string key, long cursor, string? match, long? count)
     {
-        List<string> args = [command, key, cursor.ToString(CultureInfo.InvariantCulture)];
+        var args = StackArgs.Of<string>(command, key, cursor.ToString(CultureInfo.InvariantCulture));
         if (match is not null)
         {
             args.Add("MATCH");
@@ -506,7 +492,7 @@ public sealed partial class QuickRedisClient
             args.Add(count.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        return [.. args];
+        return args.Written.ToArray();
     }
 }
 

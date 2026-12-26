@@ -389,6 +389,51 @@ public class ScenarioTests
         }
     }
 
+    [Fact]
+    public async Task transaction_with_a_rejected_command_reports_queue_failure_and_leaves_no_multi_state()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        ISyncRedisClient sync = client.Sync;
+        string key = K("tx:rejected");
+        try
+        {
+            // 入队命令与 EXEC 是同一次写出的：EXECABORT 之后连接必须已不在 MULTI 状态，归还后照常可用。
+            await using (QuickRedisTransaction broken = await client.BeginTransactionAsync())
+            {
+                broken.Queue(["NOT_A_COMMAND"]);
+                RedisException error = await Assert.ThrowsAsync<RedisException>(() => broken.ExecAsync().AsTask());
+                Assert.Contains("入队失败", error.Message);
+            }
+
+            using (QuickRedisTransactionSync brokenSync = sync.BeginTransaction())
+            {
+                brokenSync.Queue(["NOT_A_COMMAND"]);
+                Assert.Contains("入队失败", Assert.Throws<RedisException>(() => brokenSync.Exec()).Message);
+            }
+
+            await using (QuickRedisTransaction retry = await client.BeginTransactionAsync())
+            {
+                retry.QueueSet(key, "async");
+                RedisValue[]? results = await retry.ExecAsync();
+                Assert.NotNull(results);
+                Assert.Equal("OK", results[0].ToString());
+            }
+
+            using (QuickRedisTransactionSync retrySync = sync.BeginTransaction())
+            {
+                retrySync.QueueSet(key, "sync");
+                Assert.Equal("OK", retrySync.Exec()![0].ToString());
+            }
+
+            Assert.Equal("sync", (await client.GetAsync(key)).ToString());
+        }
+        finally
+        {
+            await client.DelAsync(key);
+        }
+    }
+
     // ---- 大 value --------------------------------------------------------------------------
 
     [Fact]
@@ -425,6 +470,53 @@ public class ScenarioTests
         finally
         {
             await client.DelAsync(key, hashKey);
+        }
+    }
+
+    [Fact]
+    public async Task large_values_roundtrip_at_read_thresholds_on_both_surfaces()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        await using var client = QuickRedisClient.Standalone(RedisTestServer.Connection);
+        ISyncRedisClient sync = client.Sync;
+
+        // 免清零分配的门槛（512 B）与"剩余部分直接读进目标数组"的门槛（16 KB）两侧各取一遍：
+        // 直读之后收尾的 CRLF 与后面的小回复仍走 4KB 缓冲，衔接处最容易错位。
+        int[] sizes = [511, 512, 16 * 1024 - 1, 16 * 1024, 16 * 1024 + 1, 1024 * 1024];
+        string[] keys = [.. sizes.Select((_, index) => K($"big:edge:{index}"))];
+        try
+        {
+            for (int i = 0; i < sizes.Length; i++)
+            {
+                var payload = new byte[sizes[i]];
+                new Random(i).NextBytes(payload);
+                for (int j = 0; j < Math.Min(payload.Length, 64); j += 2)
+                {
+                    payload[j] = (byte)'\r';
+                    payload[j + 1] = (byte)'\n';
+                }
+
+                await client.SetAsync(keys[i], payload);
+                RedisValue asyncBack = await client.GetAsync(keys[i]);
+                Assert.True(payload.AsSpan().SequenceEqual(asyncBack.AsSpan));
+                Assert.True(payload.AsSpan().SequenceEqual(sync.Get(keys[i]).AsSpan));
+            }
+
+            // 大值成批回来，再接一条小命令：回复顺序与缓冲衔接都不能乱。
+            RedisValue[] batch = await client.MGetAsync(keys);
+            RedisValue[] syncBatch = sync.MGet(keys);
+            for (int i = 0; i < sizes.Length; i++)
+            {
+                Assert.Equal(sizes[i], batch[i].AsSpan.Length);
+                Assert.True(batch[i].AsSpan.SequenceEqual(syncBatch[i].AsSpan));
+            }
+
+            Assert.True(await client.PingAsync());
+            Assert.True(sync.Ping());
+        }
+        finally
+        {
+            await client.UnlinkAsync(keys);
         }
     }
 

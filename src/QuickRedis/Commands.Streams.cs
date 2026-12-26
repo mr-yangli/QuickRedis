@@ -1,4 +1,5 @@
 using System.Globalization;
+using QuickRedis.Internal;
 
 namespace QuickRedis;
 
@@ -43,35 +44,21 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        var args = new List<RedisValueInput> { "XADD", key };
-        if (noMkStream)
-        {
-            args.Add("NOMKSTREAM");
-        }
-
-        AppendTrimArgs(args, trim);
-        args.Add(id ?? "*");
-        int header = args.Count;
-        foreach (KeyValuePair<string, RedisValueInput> entry in entries)
-        {
-            args.Add(entry.Key);
-            args.Add(entry.Value);
-        }
-
-        if (args.Count == header)
+        RedisValueInput[] arguments = XAddArguments(key, entries, id ?? "*", trim, noMkStream, out int header);
+        if (arguments.Length == header)
         {
             throw new ArgumentException("XADD 至少需要一个 field/value 对", nameof(entries));
         }
 
-        return (await ExecuteInputsAsync(key, true, cancellationToken, [.. args])).AsValue();
+        return (await ExecuteInputsAsync(key, true, cancellationToken, arguments)).AsValue();
     }
 
     /// <summary>XTRIM 按 MAXLEN/MINID 裁剪（MINID 需 Redis 6.2+，LIMIT 需 6.2+）。</summary>
     public async ValueTask<long> XTrimAsync(string key, StreamTrimOptions trim, CancellationToken cancellationToken = default)
     {
-        var args = new List<RedisValueInput> { "XTRIM", key };
-        AppendTrimArgs(args, trim);
-        return (await ExecuteInputsAsync(key, true, cancellationToken, [.. args])).AsValue().ToInt64();
+        var args = StackArgs.Of<RedisValueInput>("XTRIM", key);
+        args.Advance(AppendTrimArgs(args.Free, trim));
+        return (await ExecuteInputsSpanAsync(key, true, cancellationToken, args.Written)).AsValue().ToInt64();
     }
 
     /// <summary>XPENDING 摘要（不带区间参数）。</summary>
@@ -121,7 +108,7 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        var args = new List<string> { "XPENDING", key, group };
+        var args = StackArgs.Of<string>("XPENDING", key, group);
         if (idleMs.HasValue)
         {
             args.Add("IDLE");
@@ -136,7 +123,7 @@ public sealed partial class QuickRedisClient
             args.Add(consumer);
         }
 
-        RedisResult result = await ExecuteResultAsync([.. args], key, false, false, cancellationToken);
+        RedisResult result = await ExecuteResultSpanAsync(args.Written, key, false, false, cancellationToken);
         if (!result.IsArray)
         {
             return [];
@@ -182,39 +169,43 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("至少需要一个条目 ID", nameof(ids));
         }
 
-        List<string> args =
-        [
-            "XCLAIM", key, group, consumer, minIdleMs.ToString(CultureInfo.InvariantCulture), .. idArray,
-        ];
+        // 头部 + ID 数组 + 可选修饰：修饰先攒在栈上，最后与 ID 数组拼成精确数组。
+        var tail = StackArgs.Of<string>();
         if (idleMs.HasValue)
         {
-            args.Add("IDLE");
-            args.Add(idleMs.Value.ToString(CultureInfo.InvariantCulture));
+            tail.Add("IDLE");
+            tail.Add(idleMs.Value.ToString(CultureInfo.InvariantCulture));
         }
 
         if (timeUnixMs.HasValue)
         {
-            args.Add("TIME");
-            args.Add(timeUnixMs.Value.ToString(CultureInfo.InvariantCulture));
+            tail.Add("TIME");
+            tail.Add(timeUnixMs.Value.ToString(CultureInfo.InvariantCulture));
         }
 
         if (retryCount.HasValue)
         {
-            args.Add("RETRYCOUNT");
-            args.Add(retryCount.Value.ToString(CultureInfo.InvariantCulture));
+            tail.Add("RETRYCOUNT");
+            tail.Add(retryCount.Value.ToString(CultureInfo.InvariantCulture));
         }
 
         if (force)
         {
-            args.Add("FORCE");
+            tail.Add("FORCE");
         }
 
         if (justId)
         {
-            args.Add("JUSTID");
+            tail.Add("JUSTID");
         }
 
-        RedisResult result = await ExecuteResultAsync([.. args], key, true, false, cancellationToken);
+        RedisResult result = await ExecuteResultAsync(
+            Concat(idArray, tail.Written, "XCLAIM", key, group, consumer, minIdleMs.ToString(CultureInfo.InvariantCulture)),
+            key,
+            true,
+            false,
+            cancellationToken
+        );
         return result.IsArray ? result.AsArray() : [];
     }
 
@@ -233,10 +224,14 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        var args = new List<string>
-        {
-            "XAUTOCLAIM", key, group, consumer, minIdleMs.ToString(CultureInfo.InvariantCulture), start,
-        };
+        var args = StackArgs.Of<string>(
+            "XAUTOCLAIM",
+            key,
+            group,
+            consumer,
+            minIdleMs.ToString(CultureInfo.InvariantCulture),
+            start
+        );
         if (count.HasValue)
         {
             args.Add("COUNT");
@@ -248,7 +243,7 @@ public sealed partial class QuickRedisClient
             args.Add("JUSTID");
         }
 
-        RedisResult result = await ExecuteResultAsync([.. args], key, true, false, cancellationToken);
+        RedisResult result = await ExecuteResultSpanAsync(args.Written, key, true, false, cancellationToken);
         RedisResult[] parts = result.IsArray ? result.AsArray() : [];
         if (parts.Length < 2 || !parts[1].IsArray)
         {
@@ -258,7 +253,7 @@ public sealed partial class QuickRedisClient
         }
 
         string[] deleted = parts.Length >= 3 && parts[2].IsArray
-            ? parts[2].AsArray().Select(x => x.AsValue().ToString()).ToArray()
+            ? QuickRedisClient.ToStrings(parts[2])
             : [];
         return (parts[0].AsValue().ToString(), parts[1].IsArray ? parts[1].AsArray() : [], deleted);
     }
@@ -301,11 +296,12 @@ public sealed partial class QuickRedisClient
     public async ValueTask<bool> XSetIdAsync(string key, string lastId, CancellationToken cancellationToken = default) =>
         (await ExecuteResultAsync(["XSETID", key, lastId], key, true, false, cancellationToken)).AsValue().ToBoolean();
 
-    private static void AppendTrimArgs(List<RedisValueInput> args, StreamTrimOptions? trim)
+    /// <summary>把 XADD/XTRIM 的裁剪参数（MAXLEN/MINID、~、LIMIT）写进 target，返回写入个数；调用方随后 Advance。</summary>
+    private static int AppendTrimArgs(Span<RedisValueInput> target, StreamTrimOptions? trim)
     {
         if (trim is null)
         {
-            return;
+            return 0;
         }
 
         bool hasMaxLen = trim.MaxLen.HasValue;
@@ -315,33 +311,27 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("MAXLEN 与 MINID 必须二选一", nameof(trim));
         }
 
-        if (hasMaxLen)
+        if (trim.Limit.HasValue && !trim.Approximate)
         {
-            args.Add("MAXLEN");
-        }
-        else
-        {
-            args.Add("MINID");
+            throw new ArgumentException("LIMIT 只在近似裁剪（~）时有效", nameof(trim));
         }
 
+        int count = 0;
+        target[count++] = hasMaxLen ? "MAXLEN" : "MINID";
         if (trim.Approximate)
         {
-            args.Add("~");
+            target[count++] = "~";
         }
 
-        args.Add(trim.MaxLen.HasValue
-            ? trim.MaxLen.Value.ToString(CultureInfo.InvariantCulture)
-            : trim.MinId!);
-
+        target[count++] = hasMaxLen
+            ? trim.MaxLen!.Value.ToString(CultureInfo.InvariantCulture)
+            : trim.MinId!;
         if (trim.Limit.HasValue)
         {
-            if (!trim.Approximate)
-            {
-                throw new ArgumentException("LIMIT 只在近似裁剪（~）时有效", nameof(trim));
-            }
-
-            args.Add("LIMIT");
-            args.Add(trim.Limit.Value.ToString(CultureInfo.InvariantCulture));
+            target[count++] = "LIMIT";
+            target[count++] = trim.Limit.Value.ToString(CultureInfo.InvariantCulture);
         }
+
+        return count;
     }
 }

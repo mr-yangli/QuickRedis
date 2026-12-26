@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 
@@ -5,8 +7,123 @@ namespace QuickRedis;
 
 public sealed partial class QuickRedisClient
 {
-    private const int LockRetryBaseMs = 2;
-    private const int LockRetryMaxMs = 50;
+    /// <summary>
+    /// 每把锁在本客户端里的等待者登记。争用时等锁的一方先等"这把锁被释放"的脉冲，退避轮询只作兜底：
+    /// 同一进程里持有者一释放就立刻重试，而不是等下一个退避点（Windows 上计时器粒度约 15.6 ms，
+    /// 要 2 ms 实际等 15 ms 以上）。别的进程释放锁感知不到，仍靠退避轮询。
+    /// </summary>
+    private readonly ConcurrentDictionary<string, LockWaiters> _lockWaiters = new(StringComparer.Ordinal);
+
+    // 短于一个计时器刻度的同步退避走自旋而不是内核等待，见 <see cref="WaitLockPulse"/>。
+    private static readonly TimeSpan LockSpinThreshold = TimeSpan.FromMilliseconds(16);
+
+    /// <summary>某把锁的等待者：每次本客户端释放这把锁，<see cref="Version"/> 加一、当前这代脉冲完成。</summary>
+    private sealed class LockWaiters
+    {
+        private TaskCompletionSource<bool>? _pulse;
+
+        public long Version;
+
+        public int Count;
+
+        public bool Removed;
+
+        /// <summary>当前这一代的脉冲；上一代完成后换新的。</summary>
+        public Task Pulse
+        {
+            get
+            {
+                lock (this)
+                {
+                    return (_pulse ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+                }
+            }
+        }
+
+        public void Notify()
+        {
+            lock (this)
+            {
+                Interlocked.Increment(ref Version);
+                _pulse?.TrySetResult(true);
+                _pulse = null;
+            }
+        }
+    }
+
+    private LockWaiters RegisterLockWaiter(string key)
+    {
+        while (true)
+        {
+            LockWaiters waiters = _lockWaiters.GetOrAdd(key, static _ => new LockWaiters());
+            lock (waiters)
+            {
+                // 上一个等待者已经把它标成摘除：等字典里真的摘掉后换一个新实例。
+                if (waiters.Removed)
+                {
+                    continue;
+                }
+
+                waiters.Count++;
+                return waiters;
+            }
+        }
+    }
+
+    private void ReleaseLockWaiter(string key, LockWaiters waiters)
+    {
+        lock (waiters)
+        {
+            if (--waiters.Count != 0)
+            {
+                return;
+            }
+
+            waiters.Removed = true;
+            // 摘除必须在 waiters 锁内完成：RegisterLockWaiter 在锁内看到 Removed 后会立即重试，
+            // 若 Remove 放在锁外，它会在两者之间对着同一个已摘除的实例原地空转。
+            ((ICollection<KeyValuePair<string, LockWaiters>>)_lockWaiters).Remove(new(key, waiters));
+        }
+    }
+
+    /// <summary>这把锁在本客户端被释放（或持有者丢锁）：唤醒所有在等它的等待者。</summary>
+    internal void NotifyLockWaiters(string key)
+    {
+        if (_lockWaiters.TryGetValue(key, out LockWaiters? waiters))
+        {
+            waiters.Notify();
+        }
+    }
+
+    /// <summary>同步等一次脉冲：短退避自旋，长退避内核等待；被取消时由调用方判定令牌。</summary>
+    private static void WaitLockPulse(Task pulse, TimeSpan delay, CancellationToken cancellationToken)
+    {
+        if (delay >= LockSpinThreshold)
+        {
+            try
+            {
+                // WaitAsync 在脉冲完成或取消时回收内部计时器；不再经 ((IAsyncResult)pulse).AsyncWaitHandle
+                // 为每一代脉冲分配一个不受我们管理的内核等待句柄。
+                pulse.WaitAsync(delay, cancellationToken).GetAwaiter().GetResult();
+            }
+            catch (TimeoutException)
+            {
+            }
+            catch (OperationCanceledException)
+            {
+                // 调用方取消与等待超时由外层分别判定（前者抛 OCE，后者返回 null）。
+            }
+
+            return;
+        }
+
+        // 内核等待再短也要等满一个计时器刻度，所以短退避自旋到点；每圈让出时间片，不把同核的释放方饿死。
+        long until = Stopwatch.GetTimestamp() + (long)(delay.TotalSeconds * Stopwatch.Frequency);
+        while (!pulse.IsCompleted && !cancellationToken.IsCancellationRequested && Stopwatch.GetTimestamp() < until)
+        {
+            Thread.Yield();
+        }
+    }
 
     /// <summary>同步获取分布式锁；超时返回 null</summary>
     public QuickRedisLock? Acquire(
@@ -15,23 +132,6 @@ public sealed partial class QuickRedisClient
         TimeSpan? waitTimeout = null,
         TimeSpan? refreshInterval = null,
         CancellationToken cancellationToken = default
-    ) => AcquireSync(key, lockTimeout, waitTimeout, refreshInterval, cancellationToken);
-
-    /// <summary>异步获取分布式锁；超时返回 null</summary>
-    public ValueTask<QuickRedisLock?> AcquireAsync(
-        string key,
-        TimeSpan lockTimeout,
-        TimeSpan? waitTimeout = null,
-        TimeSpan? refreshInterval = null,
-        CancellationToken cancellationToken = default
-    ) => AcquireAsyncCore(key, lockTimeout, waitTimeout, refreshInterval, cancellationToken);
-
-    private QuickRedisLock? AcquireSync(
-        string key,
-        TimeSpan lockTimeout,
-        TimeSpan? waitTimeout,
-        TimeSpan? refreshInterval,
-        CancellationToken cancellationToken
     )
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
@@ -49,37 +149,58 @@ public sealed partial class QuickRedisClient
             return null;
         }
 
-        // 无限等待也统一走 linked CTS：不依赖 None 的 WaitHandle 映射到
-        // s_neverCanceledSource 这一运行时实现细节（旧 TFM/未来版本行为可能不同），
-        // 且真 token 的 WaitHandle 是缓存在调用方 CTS 上的内核对象，不如 linked 干净。
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        // 只有调用方带了有限等待才需要联动 CTS；无限等待直接复用调用方令牌，
+        // 不再为每次锁等待额外建一个 CTS/定时器注册（与异步面 AcquireAsyncCore 一致）。
+        using var linked = waitTimeout.HasValue
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
         if (waitTimeout is TimeSpan finiteWait)
         {
-            linked.CancelAfter(finiteWait);
+            linked!.CancelAfter(finiteWait);
         }
 
-        CancellationToken retryToken = linked.Token;
-        int attempt = 0;
-        while (true)
+        CancellationToken retryToken = linked?.Token ?? cancellationToken;
+        LockWaiters waiters = RegisterLockWaiter(key);
+        try
         {
-            if (retryToken.WaitHandle.WaitOne(GetRetryDelay(attempt++, waitTimeout)))
+            int attempt = 0;
+            long version = Volatile.Read(ref waiters.Version);
+            while (true)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                return null;
-            }
+                if (TryAcquireOnceSync(key, token, lockTimeout, cancellationToken))
+                {
+                    return new QuickRedisLock(this, key, token, lockTimeout, refreshInterval);
+                }
 
-            if (TryAcquireOnceSync(key, token, lockTimeout, cancellationToken))
-            {
-                return new QuickRedisLock(this, key, token, lockTimeout, refreshInterval);
-            }
+                // 先登记这一代脉冲，再看版本：这次尝试期间（或之后）锁被本客户端释放过就不退避，立刻再试。
+                Task pulse = waiters.Pulse;
+                if (Volatile.Read(ref waiters.Version) == version)
+                {
+                    WaitLockPulse(pulse, GetRetryDelay(attempt++, waitTimeout), retryToken);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (linked is not null && linked.IsCancellationRequested)
+                    {
+                        return null;
+                    }
+                }
 
-            if (linked.IsCancellationRequested)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                return null;
+                version = Volatile.Read(ref waiters.Version);
             }
+        }
+        finally
+        {
+            ReleaseLockWaiter(key, waiters);
         }
     }
+
+    /// <summary>异步获取分布式锁；超时返回 null</summary>
+    public ValueTask<QuickRedisLock?> AcquireAsync(
+        string key,
+        TimeSpan lockTimeout,
+        TimeSpan? waitTimeout = null,
+        TimeSpan? refreshInterval = null,
+        CancellationToken cancellationToken = default
+    ) => AcquireAsyncCore(key, lockTimeout, waitTimeout, refreshInterval, cancellationToken);
 
     private async ValueTask<QuickRedisLock?> AcquireAsyncCore(
         string key,
@@ -113,29 +234,43 @@ public sealed partial class QuickRedisClient
         }
 
         CancellationToken retryToken = linked?.Token ?? cancellationToken;
-        int attempt = 0;
-        while (true)
+        LockWaiters waiters = RegisterLockWaiter(key);
+        try
         {
-            try
+            int attempt = 0;
+            long version = Volatile.Read(ref waiters.Version);
+            while (true)
             {
-                await Task.Delay(GetRetryDelay(attempt++, waitTimeout), retryToken);
-            }
-            catch (OperationCanceledException)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                return null;
-            }
+                if (await TryAcquireOnceAsync(key, token, lockTimeout, cancellationToken))
+                {
+                    return new QuickRedisLock(this, key, token, lockTimeout, refreshInterval);
+                }
 
-            if (await TryAcquireOnceAsync(key, token, lockTimeout, cancellationToken))
-            {
-                return new QuickRedisLock(this, key, token, lockTimeout, refreshInterval);
-            }
+                // 口径同同步面：先登记脉冲再看版本；退避与脉冲谁先到就谁把等待结束。
+                Task pulse = waiters.Pulse;
+                if (Volatile.Read(ref waiters.Version) == version)
+                {
+                    try
+                    {
+                        // 脉冲先到就立刻结束等待并回收计时器；超时抛 TimeoutException，取消抛 OCE。
+                        await pulse.WaitAsync(GetRetryDelay(attempt++, waitTimeout), retryToken);
+                    }
+                    catch (TimeoutException)
+                    {
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        return null;
+                    }
+                }
 
-            if (linked?.IsCancellationRequested == true)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                return null;
+                version = Volatile.Read(ref waiters.Version);
             }
+        }
+        finally
+        {
+            ReleaseLockWaiter(key, waiters);
         }
     }
 
@@ -150,14 +285,9 @@ public sealed partial class QuickRedisClient
             key,
             true,
             cancellationToken,
-            "SET",
-            key,
-            token,
-            "PX",
-            ((long)lockTimeout.TotalMilliseconds).ToString(CultureInfo.InvariantCulture),
-            "NX"
+            ["SET", key, token, "PX", ((long)lockTimeout.TotalMilliseconds).ToString(CultureInfo.InvariantCulture), "NX"]
         );
-        return result.AsValue().ToString().Equals("OK", StringComparison.OrdinalIgnoreCase);
+        return result.AsValue().AsSpan.SequenceEqual("OK"u8);
     }
 
     private ValueTask<bool> TryAcquireOnceAsync(
@@ -167,8 +297,8 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken
     ) => SetAsync(key, token, lockTimeout, onlyIfNotExists: true, cancellationToken: cancellationToken);
 
-    // 2ms 起步指数退避 + 25% 抖动，上限 50ms：短临界区释放等待更快，高竞争控制惊群。
-    private static TimeSpan GetRetryDelay(int attempt, TimeSpan? waitTimeout)
+    // 指数退避 + 25% 抖动：短临界区释放等待更快，高竞争控制惊群。
+    private TimeSpan GetRetryDelay(int attempt, TimeSpan? waitTimeout)
     {
         double milliseconds = Math.Min(
             LockRetryBaseMs * Math.Pow(2, Math.Min(attempt, 6)),
@@ -325,6 +455,7 @@ public sealed class QuickRedisLock : IAsyncDisposable, IDisposable
         );
         bool released = result.ToInt64() == 1;
         _lost.Dispose();
+        _client.NotifyLockWaiters(Key);
         return released;
     }
 
@@ -344,6 +475,7 @@ public sealed class QuickRedisLock : IAsyncDisposable, IDisposable
         );
         bool released = result.ToInt64() == 1;
         _lost.Dispose();
+        _client.NotifyLockWaiters(Key);
         return released;
     }
 
@@ -446,5 +578,8 @@ public sealed class QuickRedisLock : IAsyncDisposable, IDisposable
         catch (ObjectDisposedException)
         {
         }
+
+        // 持有者丢了锁：等这把锁的一方可以马上再试。
+        _client.NotifyLockWaiters(Key);
     }
 }

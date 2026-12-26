@@ -101,6 +101,72 @@ public class LockTests
     }
 
     [Fact]
+    public async Task waiting_acquire_wakes_on_release_instead_of_polling()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        // 退避拉到 10 秒：纯轮询的等待方在 5 秒等待期内一次都不会重试，只能靠"同客户端释放"的唤醒拿到锁。
+        RedisOptions options = RedisOptions.Standalone(RedisTestServer.Connection);
+        options.LockRetryBase = TimeSpan.FromSeconds(10);
+        options.LockRetryMax = TimeSpan.FromSeconds(10);
+        await using var client = QuickRedisClient.Create(options);
+        string key = K("wake");
+        try
+        {
+            await using QuickRedisLock first = (await client.AcquireAsync(key, TimeSpan.FromSeconds(30), TimeSpan.Zero))!;
+            Task<QuickRedisLock?> waiting = client.AcquireAsync(
+                key,
+                TimeSpan.FromSeconds(30),
+                TimeSpan.FromSeconds(5)
+            ).AsTask();
+            await Task.Delay(200);
+            Assert.False(waiting.IsCompleted);
+
+            Assert.True(await first.ReleaseAsync());
+            await using QuickRedisLock second = (await waiting.WaitAsync(TimeSpan.FromSeconds(2)))!;
+            Assert.NotNull(second);
+        }
+        finally
+        {
+            await client.DelAsync(key);
+        }
+    }
+
+    [Fact]
+    public async Task waiting_acquire_sync_wakes_on_release_instead_of_polling()
+    {
+        await RedisTestServer.SkipUnlessAvailableAsync();
+        RedisOptions options = RedisOptions.Standalone(RedisTestServer.Connection);
+        options.LockRetryBase = TimeSpan.FromSeconds(10);
+        options.LockRetryMax = TimeSpan.FromSeconds(10);
+        using var client = QuickRedisClient.Create(options);
+        string key = K("wake-sync");
+        try
+        {
+            using QuickRedisLock first = client.Acquire(key, TimeSpan.FromSeconds(30), TimeSpan.Zero)!;
+            Task<QuickRedisLock?> waiting = Task.Run(() => client.Acquire(key, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(5)));
+            await Task.Delay(200);
+            Assert.False(waiting.IsCompleted);
+
+            Assert.True(first.Release());
+            using QuickRedisLock? second = await waiting.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.NotNull(second);
+        }
+        finally
+        {
+            client.Del(key);
+        }
+    }
+
+    [Fact]
+    public void lock_backoff_options_are_validated()
+    {
+        RedisOptions options = RedisOptions.Standalone(RedisTestServer.Connection);
+        options.LockRetryBase = TimeSpan.FromMilliseconds(20);
+        options.LockRetryMax = TimeSpan.FromMilliseconds(5);
+        Assert.Throws<ArgumentException>(() => QuickRedisClient.Create(options));
+    }
+
+    [Fact]
     public async Task acquire_watchdog_renews_and_reports_a_lost_lock()
     {
         await RedisTestServer.SkipUnlessAvailableAsync();

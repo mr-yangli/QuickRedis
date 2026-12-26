@@ -15,6 +15,16 @@ internal static class RespWriter
     /// <summary>精确测量编码后总字节数（含 *N 头与每个 bulk 的头尾）。</summary>
     public static int Measure(params string[] arguments)
     {
+        // span 重载走 AsSpan：null 数组会静默变成空参数（编码成 "*0\r\n"，Redis 不回包，命令悬挂到超时）。
+        ArgumentNullException.ThrowIfNull(arguments);
+        return Measure(arguments.AsSpan());
+    }
+
+    /// <summary>
+    /// span 版：同步命令面把参数放在栈上（集合表达式零分配），不必先建数组。
+    /// </summary>
+    public static int Measure(ReadOnlySpan<string> arguments)
+    {
         int total = 1 + DigitCount(arguments.Length) + 2;
         foreach (string argument in arguments)
         {
@@ -31,6 +41,13 @@ internal static class RespWriter
     /// </summary>
     public static int EncodeInto(Span<byte> target, string[] arguments)
     {
+        ArgumentNullException.ThrowIfNull(arguments);
+        return EncodeInto(target, arguments.AsSpan());
+    }
+
+    /// <summary>编入调用方提供的缓冲（容量必须 ≥ Measure）。</summary>
+    public static int EncodeInto(Span<byte> target, ReadOnlySpan<string> arguments)
+    {
         int offset = 0;
         target[offset++] = (byte)'*';
         offset += WriteInt32(target[offset..], arguments.Length);
@@ -43,7 +60,14 @@ internal static class RespWriter
         return offset;
     }
 
+    /// <summary>精确缓冲：一次分配。异步重试路径要把命令留在堆上时用它。</summary>
     public static byte[] Encode(params string[] arguments)
+    {
+        ArgumentNullException.ThrowIfNull(arguments);
+        return Encode(arguments.AsSpan());
+    }
+
+    public static byte[] Encode(ReadOnlySpan<string> arguments)
     {
         var buffer = new byte[Measure(arguments)];
         int written = EncodeInto(buffer, arguments);
@@ -54,6 +78,13 @@ internal static class RespWriter
     // ---- RedisValueInput 参数 ---------------------------------------------------------
 
     public static int MeasureInputs(params RedisValueInput[] arguments)
+    {
+        ArgumentNullException.ThrowIfNull(arguments);
+        return MeasureInputs(arguments.AsSpan());
+    }
+
+    /// <summary>span 版，同 <see cref="Measure(ReadOnlySpan{string})"/>。</summary>
+    public static int MeasureInputs(ReadOnlySpan<RedisValueInput> arguments)
     {
         int total = 1 + DigitCount(arguments.Length) + 2;
         foreach (RedisValueInput argument in arguments)
@@ -68,6 +99,13 @@ internal static class RespWriter
     /// <summary>编入调用方提供的缓冲（容量必须 ≥ MeasureInputs）。</summary>
     public static int EncodeInputsInto(Span<byte> target, RedisValueInput[] arguments)
     {
+        ArgumentNullException.ThrowIfNull(arguments);
+        return EncodeInputsInto(target, arguments.AsSpan());
+    }
+
+    /// <summary>编入调用方提供的缓冲（容量必须 ≥ MeasureInputs）。</summary>
+    public static int EncodeInputsInto(Span<byte> target, ReadOnlySpan<RedisValueInput> arguments)
+    {
         int offset = 0;
         target[offset++] = (byte)'*';
         offset += WriteInt32(target[offset..], arguments.Length);
@@ -80,7 +118,14 @@ internal static class RespWriter
         return offset;
     }
 
+    /// <summary>精确缓冲：一次分配。</summary>
     public static byte[] EncodeInputs(params RedisValueInput[] arguments)
+    {
+        ArgumentNullException.ThrowIfNull(arguments);
+        return EncodeInputs(arguments.AsSpan());
+    }
+
+    public static byte[] EncodeInputs(ReadOnlySpan<RedisValueInput> arguments)
     {
         var buffer = new byte[MeasureInputs(arguments)];
         int written = EncodeInputsInto(buffer, arguments);
@@ -91,36 +136,55 @@ internal static class RespWriter
     // ---- 批量 / 二进制 ----------------------------------------------------------------
 
     /// <summary>
-    /// 管道批量编码：所有命令写进同一块精确缓冲，一次分配、单次写出。
+    /// 测量管道批量编码后的总字节数（与 <see cref="EncodeBatchInto"/> 配套，调用方可从 ArrayPool 租用缓冲）。
     /// </summary>
-    public static byte[] EncodeBatch(IReadOnlyList<string[]> commands)
+    public static int MeasureBatch(IReadOnlyList<string[]> commands)
     {
+        ArgumentNullException.ThrowIfNull(commands);
         int total = 0;
         for (int i = 0; i < commands.Count; i++)
         {
             total += Measure(commands[i]);
         }
 
-        var buffer = new byte[total];
+        return total;
+    }
+
+    /// <summary>
+    /// 管道批量编码进调用方缓冲（容量必须 ≥ <see cref="MeasureBatch"/>），把命令写进同一段连续字节。
+    /// </summary>
+    public static int EncodeBatchInto(Span<byte> buffer, IReadOnlyList<string[]> commands)
+    {
         int offset = 0;
         for (int i = 0; i < commands.Count; i++)
         {
             string[] arguments = commands[i];
             buffer[offset++] = (byte)'*';
-            offset += WriteInt32(buffer.AsSpan(offset), arguments.Length);
-            offset += WriteCrlf(buffer.AsSpan(offset));
+            offset += WriteInt32(buffer[offset..], arguments.Length);
+            offset += WriteCrlf(buffer[offset..]);
             foreach (string argument in arguments)
             {
                 int byteCount = Encoding.UTF8.GetByteCount(argument);
                 buffer[offset++] = (byte)'$';
-                offset += WriteInt32(buffer.AsSpan(offset), byteCount);
-                offset += WriteCrlf(buffer.AsSpan(offset));
-                offset += Encoding.UTF8.GetBytes(argument, buffer.AsSpan(offset));
-                offset += WriteCrlf(buffer.AsSpan(offset));
+                offset += WriteInt32(buffer[offset..], byteCount);
+                offset += WriteCrlf(buffer[offset..]);
+                offset += Encoding.UTF8.GetBytes(argument, buffer[offset..]);
+                offset += WriteCrlf(buffer[offset..]);
             }
         }
 
-        Verify(offset, total);
+        return offset;
+    }
+
+    /// <summary>
+    /// 管道批量编码：所有命令写进同一块精确缓冲，一次分配、单次写出。
+    /// </summary>
+    public static byte[] EncodeBatch(IReadOnlyList<string[]> commands)
+    {
+        int total = MeasureBatch(commands);
+        var buffer = new byte[total];
+        int written = EncodeBatchInto(buffer, commands);
+        Verify(written, total);
         return buffer;
     }
 
@@ -177,6 +241,14 @@ internal static class RespWriter
 internal sealed class RespReader(Stream stream)
 {
     private const int BufferSize = 4096;
+
+    // 批量字符串剩余不短于这个数、且读缓冲已排空时，直接读进目标数组，不再经 4KB 缓冲中转
+    // （1 MB 的值否则要走约 256 次"填缓冲 + 拷贝"）。收尾的 CRLF 照旧过缓冲，顺带预取下一条回复。
+    private const int DirectReadThreshold = 16 * 1024;
+
+    // 不短于这个数的批量字符串用免清零分配：内容马上会被网络读整段覆盖，零初始化是白做。
+    private const int UninitializedThreshold = 512;
+
     private readonly byte[] _buffer = new byte[BufferSize];
     private byte[] _line = new byte[256];
     private int _position;
@@ -257,11 +329,14 @@ internal sealed class RespReader(Stream stream)
             return RedisValue.Null;
         }
 
-        byte[] bytes = new byte[length];
+        byte[] bytes = AllocateBulk(length);
         await ReadExactlyAsync(bytes, cancellationToken);
         await SkipCrlfAsync(cancellationToken);
         return new RedisValue(bytes);
     }
+
+    private static byte[] AllocateBulk(int length) =>
+        length >= UninitializedThreshold ? GC.AllocateUninitializedArray<byte>(length) : new byte[length];
 
     private async ValueTask<int> ReadLineAsync(CancellationToken cancellationToken)
     {
@@ -322,12 +397,25 @@ internal sealed class RespReader(Stream stream)
         int offset = 0;
         while (offset < destination.Length)
         {
+            int remaining = destination.Length - offset;
             if (_position == _length)
             {
+                if (remaining >= DirectReadThreshold)
+                {
+                    int read = await stream.ReadAsync(destination.AsMemory(offset, remaining), cancellationToken);
+                    if (read == 0)
+                    {
+                        throw new EndOfStreamException("Redis 连接已关闭");
+                    }
+
+                    offset += read;
+                    continue;
+                }
+
                 await FillAsync(cancellationToken);
             }
 
-            int available = Math.Min(_length - _position, destination.Length - offset);
+            int available = Math.Min(_length - _position, remaining);
             _buffer.AsSpan(_position, available).CopyTo(destination.AsSpan(offset));
             _position += available;
             offset += available;
@@ -428,7 +516,7 @@ internal sealed class RespReader(Stream stream)
             return RedisValue.Null;
         }
 
-        byte[] bytes = new byte[length];
+        byte[] bytes = AllocateBulk(length);
         ReadExactlySync(bytes, cancellationToken);
         SkipCrlfSync(cancellationToken);
         return new RedisValue(bytes);
@@ -485,12 +573,25 @@ internal sealed class RespReader(Stream stream)
         while (offset < destination.Length)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            int remaining = destination.Length - offset;
             if (_position == _length)
             {
+                if (remaining >= DirectReadThreshold)
+                {
+                    int read = stream.Read(destination.AsSpan(offset, remaining));
+                    if (read == 0)
+                    {
+                        throw new EndOfStreamException("Redis 连接已关闭");
+                    }
+
+                    offset += read;
+                    continue;
+                }
+
                 FillSync(cancellationToken);
             }
 
-            int available = Math.Min(_length - _position, destination.Length - offset);
+            int available = Math.Min(_length - _position, remaining);
             _buffer.AsSpan(_position, available).CopyTo(destination.AsSpan(offset));
             _position += available;
             offset += available;

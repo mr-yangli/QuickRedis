@@ -1,4 +1,5 @@
 using System.Globalization;
+using QuickRedis.Internal;
 
 namespace QuickRedis;
 
@@ -46,31 +47,8 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        var args = new List<string> { "GEOADD", key };
-        if (nx)
-        {
-            args.Add("NX");
-        }
-
-        if (xx)
-        {
-            args.Add("XX");
-        }
-
-        if (ch)
-        {
-            args.Add("CH");
-        }
-
-        int header = args.Count;
-        foreach ((double longitude, double latitude, string member) in positions)
-        {
-            args.Add(longitude.ToString("R", CultureInfo.InvariantCulture));
-            args.Add(latitude.ToString("R", CultureInfo.InvariantCulture));
-            args.Add(member);
-        }
-
-        return args.Count == header ? 0 : (await ExecuteAsync([.. args], key, true, cancellationToken)).ToInt64();
+        string[] arguments = GeoAddArguments(key, positions, nx, xx, ch, out int header);
+        return arguments.Length == header ? 0 : (await ExecuteAsync(arguments, key, true, cancellationToken)).ToInt64();
     }
 
     /// <summary>GEOSEARCH（Redis 6.2+）：以经纬度为圆心、半径查询。</summary>
@@ -237,7 +215,7 @@ public sealed partial class QuickRedisClient
     {
         string[] args = BuildBitFieldArgs(command, key, operations);
         RedisResult result = await ExecuteResultAsync(args, key, command == "BITFIELD", false, cancellationToken);
-        return result.IsArray ? result.AsArray().Select(x => x.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     private async ValueTask<GeoSearchResult[]> GeoQueryAsync(
@@ -319,7 +297,13 @@ public sealed partial class QuickRedisClient
         string? storeDestination
     )
     {
-        List<string> args = [command, .. head];
+        using var args = RentedArgs<string>.Rent(16);
+        args.Add(command);
+        foreach (string item in head)
+        {
+            args.Add(item);
+        }
+
         if (storeDestination is not null && command == "GEORADIUS")
         {
             args.Add("STORE");
@@ -368,7 +352,7 @@ public sealed partial class QuickRedisClient
             }
         }
 
-        return [.. args];
+        return args.ToArray();
     }
 
     /// <summary>构造 BITFIELD 参数（异步与同步共用）。</summary>
@@ -379,7 +363,9 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("至少需要一个子操作", nameof(operations));
         }
 
-        var args = new List<string> { command, key };
+        using var args = RentedArgs<string>.Rent(8 + operations.Count);
+        args.Add(command);
+        args.Add(key);
         foreach (BitFieldOperation op in operations)
         {
             if (!string.IsNullOrEmpty(op.Overflow))
@@ -397,7 +383,7 @@ public sealed partial class QuickRedisClient
             }
         }
 
-        return [.. args];
+        return args.ToArray();
     }
 
     private static string Fmt(double value) => value.ToString("R", CultureInfo.InvariantCulture);

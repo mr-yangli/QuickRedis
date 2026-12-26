@@ -1,6 +1,6 @@
+using System.Buffers;
 using System.Globalization;
 using System.Net.Sockets;
-using System.Text;
 using QuickRedis.Internal;
 
 namespace QuickRedis;
@@ -17,11 +17,8 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        var cmd = new List<string> { "EVAL", script, keys.Count.ToString(CultureInfo.InvariantCulture) };
-        cmd.AddRange(keys);
-        cmd.AddRange(arguments);
         string key = keys.Count > 0 ? keys[0] : string.Empty;
-        RedisResult result = await ExecuteResultAsync([.. cmd], key, true,false, cancellationToken);
+        RedisResult result = await ExecuteResultAsync(ScriptArguments("EVAL", script, keys, arguments), key, true, false, cancellationToken);
         return result.AsValue();
     }
 
@@ -69,10 +66,7 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        var cmd = new List<string> { "EVALSHA", sha1, keys.Count.ToString(CultureInfo.InvariantCulture) };
-        cmd.AddRange(keys);
-        cmd.AddRange(arguments);
-        return await ExecuteAsync([.. cmd], keys.Count > 0 ? keys[0] : string.Empty, true, cancellationToken);
+        return await ExecuteAsync(ScriptArguments("EVALSHA", sha1, keys, arguments), keys.Count > 0 ? keys[0] : string.Empty, true, cancellationToken);
     }
 
     /// <summary>SCRIPT LOAD：把脚本载入服务器缓存，返回 sha1</summary>
@@ -83,7 +77,7 @@ public sealed partial class QuickRedisClient
     public async ValueTask<bool[]> ScriptExistsAsync(params string[] sha1s)
     {
         RedisResult result = await ExecuteResultAsync(["SCRIPT", "EXISTS", .. sha1s], string.Empty);
-        return result.IsArray ? result.AsArray().Select(x => x.AsValue().ToBoolean()).ToArray() : [];
+        return QuickRedisClient.ToBooleans(result);
     }
 
     /// <summary>FLUSHDB：清空当前库</summary>
@@ -94,7 +88,7 @@ public sealed partial class QuickRedisClient
 
     /// <summary>PING：连通性探测</summary>
     public async ValueTask<bool> PingAsync(CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["PING"], string.Empty, cancellationToken: cancellationToken)).ToString().Equals("PONG", StringComparison.OrdinalIgnoreCase);
+        (await ExecuteAsync(["PING"], string.Empty, cancellationToken: cancellationToken)).AsSpan.SequenceEqual("PONG"u8);
 
     /// <summary>INFO：服务器信息（分节返回，节点本地）</summary>
     public async ValueTask<RedisValue> InfoAsync(string section = "server", CancellationToken cancellationToken = default) =>
@@ -206,14 +200,14 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("start 与 end 需同时提供");
         }
 
-        List<string> args = ["BITPOS", key, bit ? "1" : "0"];
+        var args = StackArgs.Of<string>("BITPOS", key, bit ? "1" : "0");
         if (start.HasValue)
         {
             args.Add(start.Value.ToString(CultureInfo.InvariantCulture));
             args.Add(end!.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        return (await ExecuteAsync([.. args], key, cancellationToken: cancellationToken)).ToInt64();
+        return (await ExecuteSpanAsync(args.Written, key, cancellationToken: cancellationToken)).ToInt64();
     }
 
     /// <summary>
@@ -244,15 +238,8 @@ public sealed partial class QuickRedisClient
     /// <summary>GEOADD：添加地理坐标，可带 NX/XX/CH</summary>
     public async ValueTask<long> GeoAddAsync(string key, IEnumerable<(double Longitude, double Latitude, string Member)> positions, CancellationToken cancellationToken = default)
     {
-        var args = new List<string> { "GEOADD", key };
-        foreach ((double lon, double lat, string member) in positions)
-        {
-            args.Add(lon.ToString("R", CultureInfo.InvariantCulture));
-            args.Add(lat.ToString("R", CultureInfo.InvariantCulture));
-            args.Add(member);
-        }
-
-        return args.Count == 2 ? 0 : (await ExecuteAsync([.. args], key, true, cancellationToken)).ToInt64();
+        string[] arguments = GeoAddArguments(key, positions, nx: false, xx: false, ch: false, out int header);
+        return arguments.Length == header ? 0 : (await ExecuteAsync(arguments, key, true, cancellationToken)).ToInt64();
     }
 
     /// <summary>GEODIST：两点间距离</summary>
@@ -288,7 +275,7 @@ public sealed partial class QuickRedisClient
     public async ValueTask<RedisValue[]> GeoHashAsync(string key, IEnumerable<string> members, CancellationToken cancellationToken = default)
     {
         RedisResult result = await ExecuteResultAsync(["GEOHASH", key, .. members], key, cancellationToken: cancellationToken);
-        return result.IsArray ? result.AsArray().Select(item => item.AsValue()).ToArray() : [];
+        return QuickRedisClient.ToValues(result);
     }
 
     /// <summary>
@@ -301,19 +288,13 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
-        var args = new List<RedisValueInput> { "XADD", key, id ?? "*" };
-        foreach (KeyValuePair<string, RedisValueInput> entry in entries)
-        {
-            args.Add(entry.Key);
-            args.Add(entry.Value);
-        }
-
-        if (args.Count == 3)
+        RedisValueInput[] arguments = XAddArguments(key, entries, id ?? "*", trim: null, noMkStream: false, out int header);
+        if (arguments.Length == header)
         {
             throw new ArgumentException("XADD 至少需要一个 field/value 对", nameof(entries));
         }
 
-        return (await ExecuteInputsAsync(key, true, cancellationToken, [.. args])).AsValue();
+        return (await ExecuteInputsAsync(key, true, cancellationToken, arguments)).AsValue();
     }
 
     /// <summary>XADD：追加流条目，返回条目 ID</summary>
@@ -336,14 +317,14 @@ public sealed partial class QuickRedisClient
 
     private async ValueTask<RedisResult[]> XRangeCoreAsync(string command, string key, string start, string end, long? count, CancellationToken cancellationToken)
     {
-        List<string> args = [command, key, start, end];
+        var args = StackArgs.Of<string>(command, key, start, end);
         if (count.HasValue)
         {
             args.Add("COUNT");
             args.Add(count.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        RedisResult result = await ExecuteResultAsync([.. args], key, cancellationToken: cancellationToken);
+        RedisResult result = await ExecuteResultSpanAsync(args.Written, key, cancellationToken: cancellationToken);
         return result.IsArray ? result.AsArray() : [];
     }
 
@@ -367,45 +348,11 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("至少需要一个流", nameof(streams));
         }
 
-        List<string> args = [command];
-        if (group is not null)
-        {
-            args.Add("GROUP");
-            args.Add(group);
-            args.Add(consumer ?? throw new ArgumentNullException(nameof(consumer)));
-        }
-
-        if (count.HasValue)
-        {
-            args.Add("COUNT");
-            args.Add(count.Value.ToString(CultureInfo.InvariantCulture));
-        }
-
-        if (blockMs.HasValue)
-        {
-            args.Add("BLOCK");
-            args.Add(blockMs.Value.ToString(CultureInfo.InvariantCulture));
-        }
-
-        if (noAck)
-        {
-            args.Add("NOACK");
-        }
-
-        args.Add("STREAMS");
-        foreach (KeyValuePair<string, string> stream in streamArray)
-        {
-            args.Add(stream.Key);
-        }
-
-        foreach (KeyValuePair<string, string> stream in streamArray)
-        {
-            args.Add(stream.Value);
-        }
+        string[] arguments = XReadArguments(command, group, consumer, streamArray, count, blockMs, noAck);
 
         // XREADGROUP 在服务器侧记为 write（它会推进组的 PEL），标成读会被路由到副本并报 READONLY。
         RedisResult result = await ExecuteResultAsync(
-            [.. args],
+            arguments,
             streamArray[0].Key,
             command == "XREADGROUP",
             blockMs.HasValue,
@@ -422,26 +369,26 @@ public sealed partial class QuickRedisClient
     public async ValueTask<long> XTrimAsync(string key, long maxLen, bool approximate = true, CancellationToken cancellationToken = default)
     {
         // 精确模式不带修饰符（MAXLEN n 默认精确；"=" 需要 Redis 6.2+）。
-        List<string> args = ["XTRIM", key, "MAXLEN"];
+        var args = StackArgs.Of<string>("XTRIM", key, "MAXLEN");
         if (approximate)
         {
             args.Add("~");
         }
 
         args.Add(maxLen.ToString(CultureInfo.InvariantCulture));
-        return (await ExecuteAsync([.. args], key, true, cancellationToken)).ToInt64();
+        return (await ExecuteSpanAsync(args.Written, key, true, cancellationToken)).ToInt64();
     }
 
     /// <summary>XGROUP CREATE：创建消费者组</summary>
     public async ValueTask<bool> XGroupCreateAsync(string key, string group, string id = "$", bool mkStream = false, CancellationToken cancellationToken = default)
     {
-        List<string> args = ["XGROUP", "CREATE", key, group, id];
+        var args = StackArgs.Of<string>("XGROUP", "CREATE", key, group, id);
         if (mkStream)
         {
             args.Add("MKSTREAM");
         }
 
-        return (await ExecuteAsync([.. args], key, true, cancellationToken)).ToBoolean();
+        return (await ExecuteSpanAsync(args.Written, key, true, cancellationToken)).ToBoolean();
     }
 
     /// <summary>XACK：确认条目，返回确认数</summary>
@@ -461,90 +408,99 @@ public sealed partial class QuickRedisClient
     )
     {
         ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(commands);
         if (commands.Count == 0)
         {
             return [];
         }
 
-        string routeKey = commands[0].Length > 1 ? commands[0][1] : string.Empty;
-        Span<byte> routeBytes = stackalloc byte[Encoding.UTF8.GetMaxByteCount(routeKey.Length)];
-        int routeWritten = Encoding.UTF8.GetBytes(routeKey, routeBytes);
-        int slot = RedisSlot.GetSlot(routeBytes[..routeWritten]);
+        // 只有集群按首个命令的键定槽；其余拓扑不看槽位，省掉每条管道的 UTF-8 编码 + CRC16。
+        // 首个命令为 null 时留到 MeasureBatch 统一抛 ArgumentNullException（不在这里解引用）。
+        int slot = Topology == RedisTopology.Cluster && commands[0] is { Length: > 1 } first ? ComputeSlot(first[1]) : 0;
         // 管道常含写命令：按写路由（主节点/主从主库），避免 SET 管道被路由到只读副本。
-        byte[] batch = RespWriter.EncodeBatch(commands);
-        for (int attempt = 0; attempt < 4; attempt++)
+        int batchLength = RespWriter.MeasureBatch(commands);
+        byte[] batch = ArrayPool<byte>.Shared.Rent(batchLength);
+        try
         {
-            RedisConnectionPool? pool = null;
-            RedisConnection? connection = null;
-            try
+            int written = RespWriter.EncodeBatchInto(batch, commands);
+            for (int attempt = 0; attempt < 4; attempt++)
             {
-                // 解析与租用也放进 try：故障切换期间旧池可能已被释放（ODE），
-                // 新建连接也可能抛 SocketException/EndOfStreamException，这些都应走重试而不是直接冒泡。
-                pool = await _router.ResolveAsync(true, slot, cancellationToken);
-                connection = await pool.RentAsync(cancellationToken);
-                return await connection.SendPipelineResultsAsync(batch, commands.Count, cancellationToken);
-            }
-            catch (RedisServerException ex) when (
-                attempt == 0
-                && TryParseRedirect(ex.RedisMessage, out char kind, out int redirectedSlot, out string endpoint)
-                && kind == 'M'
-            )
-            {
-                // 槽位缓存过期：刷新拓扑后整批重试。MOVED 表示该槽的命令未被目标节点执行，
-                // 同一槽管道的重发不会产生副作用；跨槽管道本身违反“同一路由节点”的约定。
-                await _router.HandleRedirectAsync(new RedisRedirectException(kind, redirectedSlot, endpoint), cancellationToken);
-                slot = redirectedSlot;
-                continue;
-            }
-            catch (RedisServerException)
-            {
-                // 错误回复已完整读取，连接健康：直接抛给调用方（与多路复用语义一致）。
-                throw;
-            }
-            catch (Exception ex) when (connection is null && ex is EndOfStreamException or ObjectDisposedException or TimeoutException)
-            {
-                // 尚未租到连接，命令一个字节都没写出：重试安全，不受写重发开关限制。
-                continue;
-            }
-            catch (Exception ex) when (ex is EndOfStreamException or ObjectDisposedException)
-            {
-                if (connection is not null)
+                RedisConnectionPool? pool = null;
+                RedisConnection? connection = null;
+                try
                 {
-                    await connection.DisposeAsync();
+                    // 解析与租用也放进 try：故障切换期间旧池可能已被释放（ODE），
+                    // 新建连接也可能抛 SocketException/EndOfStreamException，这些都应走重试而不是直接冒泡。
+                    pool = await _router.ResolveAsync(true, slot, cancellationToken);
+                    connection = await pool.RentAsync(cancellationToken);
+                    return await connection.SendPipelineResultsAsync(batch.AsMemory(0, written), commands.Count, cancellationToken);
                 }
+                catch (RedisServerException ex) when (
+                    attempt == 0
+                    && TryParseRedirect(ex.RedisMessage, out char kind, out int redirectedSlot, out string endpoint)
+                    && kind == 'M'
+                )
+                {
+                    // 槽位缓存过期：刷新拓扑后整批重试。MOVED 表示该槽的命令未被目标节点执行，
+                    // 同一槽管道的重发不会产生副作用；跨槽管道本身违反“同一路由节点”的约定。
+                    await _router.HandleRedirectAsync(new RedisRedirectException(kind, redirectedSlot, endpoint), cancellationToken);
+                    slot = redirectedSlot;
+                    continue;
+                }
+                catch (RedisServerException)
+                {
+                    // 错误回复已完整读取，连接健康：直接抛给调用方（与多路复用语义一致）。
+                    throw;
+                }
+                catch (Exception ex) when (connection is null && ex is EndOfStreamException or ObjectDisposedException or TimeoutException)
+                {
+                    // 尚未租到连接，命令一个字节都没写出：重试安全，不受写重发开关限制。
+                    continue;
+                }
+                catch (Exception ex) when (ex is EndOfStreamException or ObjectDisposedException)
+                {
+                    if (connection is not null)
+                    {
+                        await connection.DisposeAsync();
+                    }
 
-                // 整批管道按写处理：批内可能含 INCR/LPUSH，重发即可能二次生效。
-                if (!MayResendOnDisconnect(true))
-                {
-                    throw WriteRetrySuppressed(ex);
-                }
+                    // 整批管道按写处理：批内可能含 INCR/LPUSH，重发即可能二次生效。
+                    if (!MayResendOnDisconnect(true))
+                    {
+                        throw WriteRetrySuppressed(ex);
+                    }
 
-                continue;
-            }
-            catch (SocketException) when (connection is null)
-            {
-                // 连接建立阶段失败，尚未写出任何字节：换节点/重连重试是安全的。
-                continue;
-            }
-            catch
-            {
-                // 取消/解析异常可能留下半条未读回复：必须丢弃连接，不能带回连接池。
-                if (connection is not null)
-                {
-                    await connection.DisposeAsync();
+                    continue;
                 }
+                catch (SocketException) when (connection is null)
+                {
+                    // 连接建立阶段失败，尚未写出任何字节：换节点/重连重试是安全的。
+                    continue;
+                }
+                catch
+                {
+                    // 取消/解析异常可能留下半条未读回复：必须丢弃连接，不能带回连接池。
+                    if (connection is not null)
+                    {
+                        await connection.DisposeAsync();
+                    }
 
-                throw;
-            }
-            finally
-            {
-                if (connection is not null)
+                    throw;
+                }
+                finally
                 {
-                    await pool!.ReturnAsync(connection);
+                    if (connection is not null)
+                    {
+                        await pool!.ReturnAsync(connection);
+                    }
                 }
             }
+
+            throw new RedisException("Redis 请求重试次数已用尽");
         }
-
-        throw new RedisException("Redis 请求重试次数已用尽");
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(batch);
+        }
     }
 }

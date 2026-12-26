@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Sources;
 
 namespace QuickRedis.Internal;
@@ -39,6 +40,11 @@ internal sealed class RedisConnection : IAsyncDisposable
     private Task? _readerLoop;
     private Task? _writerLoop;
     private Task? _watchdogLoop;
+    private int _watchdogParked;
+    // 每次长睡最多 Release 一次（由 _watchdogWakeRequested 闩住），等待超时/取消时在 _enqueueLock 内排空残留许可，
+    // 避免空闲突发积累出多余计数、让下一次长睡被旧信号反复提前叫醒。
+    private readonly SemaphoreSlim _watchdogWake = new(0, 1);
+    private int _watchdogWakeRequested;
     private int _flushRequested;
     private int _burstScore;
     private Exception? _fault;
@@ -388,6 +394,8 @@ internal sealed class RedisConnection : IAsyncDisposable
                 _pending.Enqueue(pending);
                 _unsent.Enqueue(new WriteSegment(commands[i], commands[i].Length, pooled: false));
             }
+
+            NudgeWatchdog();
         }
 
         await TryInlineFlushAsync(inline);
@@ -420,6 +428,7 @@ internal sealed class RedisConnection : IAsyncDisposable
             inline = idle && _burstScore == 0;
             pending = PendingCommand.Lease();
             _pending.Enqueue(pending);
+            NudgeWatchdog();
             try
             {
                 // byte[] 路径（同步回退）绕过 accum：先冲刷，保住与 _pending 一致的线上序。
@@ -455,6 +464,7 @@ internal sealed class RedisConnection : IAsyncDisposable
             inline = idle && _burstScore == 0;
             pending = PendingCommand.Lease();
             _pending.Enqueue(pending);
+            NudgeWatchdog();
             try
             {
                 if (needed > LargeCommandBytes)
@@ -495,6 +505,7 @@ internal sealed class RedisConnection : IAsyncDisposable
             inline = idle && _burstScore == 0;
             pending = PendingCommand.Lease();
             _pending.Enqueue(pending);
+            NudgeWatchdog();
             try
             {
                 // 同上：入队之后只剩分配可能失败（OOM），一旦失败同样必须判死连接而不是留下孤儿。
@@ -690,7 +701,52 @@ internal sealed class RedisConnection : IAsyncDisposable
         {
             while (!_loopCts.IsCancellationRequested)
             {
+                if (!_pending.TryPeek(out _))
+                {
+                    // 空闲：长睡，而不是每个巡检间隔都醒一次（原来到点就空转，连接一多就是成片的无谓唤醒）。
+                    // 与入队方共用 _enqueueLock 发布 parked 状态：入队方看到 parked 会叫醒它，超时判定不会被拖到长睡结束。
+                    lock (_enqueueLock)
+                    {
+                        if (_pending.TryPeek(out _))
+                        {
+                            continue;
+                        }
+
+                        Volatile.Write(ref _watchdogWakeRequested, 0);
+                        Volatile.Write(ref _watchdogParked, 1);
+                    }
+
+                    try
+                    {
+                        await _watchdogWake.WaitAsync(IdleParkMs, _loopCts.Token).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        lock (_enqueueLock)
+                        {
+                            Volatile.Write(ref _watchdogParked, 0);
+                            Volatile.Write(ref _watchdogWakeRequested, 0);
+                            try
+                            {
+                                // 入队方恰好在 WaitAsync 超时后 Release 时，许可会 residual 下来：趁持锁排空，
+                                // 否则下一次长睡会被这枚旧许可立刻叫醒（下一轮还会空转）。
+                                while (_watchdogWake.Wait(0))
+                                {
+                                }
+                            }
+                            catch (ObjectDisposedException)
+                            {
+                                // 同步释放路径已 Dispose 信号量，看门狗随之退出。
+                            }
+                        }
+                    }
+
+                    continue;
+                }
+
                 await Task.Delay(intervalMs, _loopCts.Token).ConfigureAwait(false);
+
+                // 队头必须醒来之后再看：睡前的那条可能已在睡眠期间正常完成，拿它算"已等多久"会误判超时。
                 if (!_pending.TryPeek(out PendingCommand? oldest))
                 {
                     continue;
@@ -714,6 +770,38 @@ internal sealed class RedisConnection : IAsyncDisposable
         catch (ObjectDisposedException)
         {
             // 同步释放路径已 Dispose CTS
+        }
+        finally
+        {
+            Volatile.Write(ref _watchdogParked, 0);
+        }
+    }
+
+    // 空闲时看门狗的长睡时长；有命令在等时仍按上面的巡检间隔醒。
+    private const int IdleParkMs = 30_000;
+
+    /// <summary>
+    /// 看门狗长睡期间来了新命令：叫醒它回到正常巡检。
+    /// 调用方必须持有 <see cref="_enqueueLock"/>（与看门狗发布 parked 状态互斥）。
+    /// </summary>
+    private void NudgeWatchdog()
+    {
+        if (Volatile.Read(ref _watchdogParked) == 0 || Volatile.Read(ref _watchdogWakeRequested) != 0)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _watchdogWakeRequested, 1);
+        try
+        {
+            _watchdogWake.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+            // 释放路径已把信号量 Dispose 掉：看门狗也已随取消退出，不需要再叫醒。
+            // 这里必须吞掉而不能让异常穿透 Enqueue*：调用发生在 _pending 入队之后，
+            // 抛出去会留下一条永不上网的孤儿命令并跳过 FailAll。
+            Volatile.Write(ref _watchdogWakeRequested, 0);
         }
     }
 
@@ -871,7 +959,13 @@ internal sealed class RedisConnection : IAsyncDisposable
 
     // ---- 独占路径 --------------------------------------------------------------------
 
-    public RedisResult SendResultSync(byte[] command, CancellationToken cancellationToken = default, bool blocking = false)
+    public RedisResult SendResultSync(byte[] command, CancellationToken cancellationToken = default, bool blocking = false) =>
+        SendResultSync(command.AsSpan(), cancellationToken, blocking);
+
+    /// <summary>
+    /// span 版：同步命令在栈上编码后直接写出，不需要为发送再分配一块 byte[]。
+    /// </summary>
+    public RedisResult SendResultSync(ReadOnlySpan<byte> command, CancellationToken cancellationToken = default, bool blocking = false)
     {
         Touch();
         _gate.Wait(cancellationToken);
@@ -1141,7 +1235,7 @@ internal sealed class RedisConnection : IAsyncDisposable
                         offset += commands[i].Length;
                     }
 
-                    WriteSync(rented, 0, offset, cancellationToken);
+                    WriteSync(rented.AsSpan(0, offset), cancellationToken);
                 }
                 finally
                 {
@@ -1182,13 +1276,19 @@ internal sealed class RedisConnection : IAsyncDisposable
     /// <summary>
     /// 预合并管道缓冲（一块 byte[] 承载 N 条命令）：一次写出、顺序直读 N 条回复（同步版）。
     /// </summary>
-    public RedisResult[] SendPipelineResultsSync(byte[] batch, int commandCount, CancellationToken cancellationToken = default)
+    public RedisResult[] SendPipelineResultsSync(byte[] batch, int commandCount, CancellationToken cancellationToken = default) =>
+        SendPipelineResultsSync(batch.AsSpan(), commandCount, cancellationToken);
+
+    /// <summary>
+    /// span 版：调用方从 ArrayPool 租用整批缓冲、只把已编码前缀传进来，写完即还池。
+    /// </summary>
+    public RedisResult[] SendPipelineResultsSync(ReadOnlySpan<byte> batch, int commandCount, CancellationToken cancellationToken = default)
     {
         Touch();
         _gate.Wait(cancellationToken);
         try
         {
-            WriteSync(batch, 0, batch.Length, cancellationToken);
+            WriteSync(batch, cancellationToken);
 
             var results = new RedisResult[commandCount];
             for (int i = 0; i < commandCount; i++)
@@ -1224,8 +1324,17 @@ internal sealed class RedisConnection : IAsyncDisposable
     /// 预合并管道缓冲（一块 byte[] 承载 N 条命令）：一次写出、顺序直读 N 条回复。
     /// 与逐命令入队多路复用不同，此路径无 PendingCommand/注册开销，供 PipelineAsync 独占连接使用。
     /// </summary>
-    public async ValueTask<RedisResult[]> SendPipelineResultsAsync(
+    public ValueTask<RedisResult[]> SendPipelineResultsAsync(
         byte[] batch,
+        int commandCount,
+        CancellationToken cancellationToken = default
+    ) => SendPipelineResultsAsync(batch.AsMemory(), commandCount, cancellationToken);
+
+    /// <summary>
+    /// memory 版：调用方从 ArrayPool 租用整批缓冲、只把已编码前缀传进来，写完即由调用方还池。
+    /// </summary>
+    public async ValueTask<RedisResult[]> SendPipelineResultsAsync(
+        ReadOnlyMemory<byte> batch,
         int commandCount,
         CancellationToken cancellationToken = default
     )
@@ -1344,12 +1453,7 @@ internal sealed class RedisConnection : IAsyncDisposable
         }
     }
 
-    private void WriteSync(byte[] command, CancellationToken cancellationToken)
-    {
-        WriteSync(command, 0, command.Length, cancellationToken);
-    }
-
-    private void WriteSync(byte[] buffer, int offset, int length, CancellationToken cancellationToken)
+    private void WriteSync(ReadOnlySpan<byte> command, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (_stream is null)
@@ -1357,17 +1461,18 @@ internal sealed class RedisConnection : IAsyncDisposable
             throw new InvalidOperationException("连接尚未建立");
         }
 
-        _stream.Write(buffer, offset, length);
+        _stream.Write(command);
     }
 
-    private async ValueTask WriteAsync(byte[] command, CancellationToken cancellationToken)
+    private ValueTask WriteAsync(ReadOnlyMemory<byte> command, CancellationToken cancellationToken)
     {
         if (_stream is null)
         {
             throw new InvalidOperationException("连接尚未建立");
         }
 
-        await _stream.WriteAsync(command, cancellationToken);
+        // 直接尾返回流的 ValueTask：不再为这一层 await 多挂一个状态机。
+        return _stream.WriteAsync(command, cancellationToken);
     }
 
     private ValueTask AcquireGateAsync(CancellationToken cancellationToken) =>
@@ -1393,6 +1498,7 @@ internal sealed class RedisConnection : IAsyncDisposable
         DisposeQuietly(_gate);
         DisposeQuietly(_writeGate);
         DisposeQuietly(_wake);
+        DisposeQuietly(_watchdogWake);
         _loopCts.Dispose();
     }
 
@@ -1423,6 +1529,7 @@ internal sealed class RedisConnection : IAsyncDisposable
         _gate.Dispose();
         _writeGate.Dispose();
         _wake.Dispose();
+        _watchdogWake.Dispose();
         _loopCts.Dispose();
         if (_stream is not null)
         {
@@ -1462,9 +1569,12 @@ internal sealed class RedisConnection : IAsyncDisposable
     /// </summary>
     internal sealed class PendingCommand : IValueTaskSource<RedisResult>
     {
-        private static readonly ConcurrentBag<PendingCommand> Pool = [];
+        // 租出在调用方线程、归还常在读循环/续体线程：ConcurrentBag 的线程本地段在这种跨线程租还下
+        // 容易落到偷取路径；小锁 + 全局栈让最近归还的对象立刻可复用（依然保持 LIFO 热缓存），
+        // 临界区只有一次 Pop/Push。
+        private static readonly Lock PoolLock = new();
+        private static readonly Stack<PendingCommand> Pool = new(MaxPooled);
         private const int MaxPooled = 1024;
-        private static int _pooled;
 
         private readonly Lock _sync = new();
         private ManualResetValueTaskSourceCore<RedisResult> _core;
@@ -1485,6 +1595,8 @@ internal sealed class RedisConnection : IAsyncDisposable
                 : task;
         }
 
+        // 命令真挂起时，这个状态机每个可取消命令都要装箱一次；改用池化构建器把箱子留在池里。
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         private async ValueTask<RedisResult> WaitWithCancellationAsync(
             ValueTask<RedisResult> task,
             CancellationToken cancellationToken,
@@ -1544,14 +1656,16 @@ internal sealed class RedisConnection : IAsyncDisposable
         public static PendingCommand Lease()
         {
             PendingCommand command;
-            if (Pool.TryTake(out PendingCommand? pooled))
+            lock (PoolLock)
             {
-                Interlocked.Decrement(ref _pooled);
-                command = pooled;
-            }
-            else
-            {
-                command = new PendingCommand();
+                if (Pool.Count > 0)
+                {
+                    command = Pool.Pop();
+                }
+                else
+                {
+                    command = new PendingCommand();
+                }
             }
 
             command.ResetForLease();
@@ -1582,11 +1696,16 @@ internal sealed class RedisConnection : IAsyncDisposable
             finally
             {
                 // 正常完成（含服务端错误回复）可复用；取消完成的交由 GC。finally 保证异常路径同样归还。
-                // 软上限：Add 与计数非原子，峰值时可能轻微越界——无害（下一轮不再入池）。
-                if (!_canceled && Volatile.Read(ref _pooled) < MaxPooled)
+                // 软上限：满 1024 后新完成的对象不入池，交给 GC 回收。
+                if (!_canceled)
                 {
-                    Pool.Add(this);
-                    Interlocked.Increment(ref _pooled);
+                    lock (PoolLock)
+                    {
+                        if (Pool.Count < MaxPooled)
+                        {
+                            Pool.Push(this);
+                        }
+                    }
                 }
             }
         }
@@ -1610,7 +1729,11 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
     private const int SharedBatchThreshold = 16;
 
     private readonly ConcurrentBag<RedisConnection> _idleExclusive = [];
-    private readonly ConcurrentDictionary<RedisConnection, byte> _rentedExclusive = new();
+    // 在租的独占连接：池释放时逐条中断，唤醒持有方的阻塞读写。
+    // 用加锁的 HashSet 而不是 ConcurrentDictionary——每次租还就是一次插入加一次删除，
+    // ConcurrentDictionary 的每次插入都要新建节点（实测 40 B/次），HashSet 的增删不分配。
+    private readonly Lock _rentedLock = new();
+    private readonly HashSet<RedisConnection> _rentedExclusive = [];
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly SemaphoreSlim _limiter;
     private readonly object _sharedLock = new();
@@ -1745,17 +1868,21 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
 
             RedisConnection? bestFit = null;
             RedisConnection? leastBusy = null;
+            int bestFitPending = -1;
+            int leastBusyPending = int.MaxValue;
             foreach (RedisConnection candidate in _shared)
             {
                 int pending = candidate.PendingCount;
-                if (leastBusy is null || pending < leastBusy.PendingCount)
+                if (pending < leastBusyPending)
                 {
+                    leastBusyPending = pending;
                     leastBusy = candidate;
                 }
 
                 // 优先堆到"未达批量阈值且最忙"的连接上，提高合并写命中率。
-                if (pending < SharedBatchThreshold && (bestFit is null || pending > bestFit.PendingCount))
+                if (pending < SharedBatchThreshold && pending > bestFitPending)
                 {
+                    bestFitPending = pending;
                     bestFit = candidate;
                 }
             }
@@ -1889,14 +2016,27 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
     {
         // 池被拓扑刷新替换后不能再新建到旧端点的连接：调用方会捕获 ODE 并重新解析。
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+        // 只有调用方真带了可取消令牌才需要联动 CTS：池释放由 _disposeCts.Token 自己就能打断等许可。
+        // 无条件新建 linked CTS 曾让每次独占租用多分配 208 B（同步 GET 的一半）。
+        CancellationToken waitToken = _disposeCts.Token;
+        CancellationTokenSource? linked = null;
         try
         {
-            _limiter.Wait(linked.Token);
+            if (cancellationToken.CanBeCanceled)
+            {
+                linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+                waitToken = linked.Token;
+            }
+
+            _limiter.Wait(waitToken);
         }
         catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
             throw new ObjectDisposedException(nameof(RedisConnectionPool));
+        }
+        finally
+        {
+            linked?.Dispose();
         }
 
         try
@@ -1907,10 +2047,10 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
             {
                 if (connection.IsConnected)
                 {
-                    _rentedExclusive[connection] = 0;
+                    MarkRented(connection);
                     if (Volatile.Read(ref _disposed) != 0)
                     {
-                        _rentedExclusive.TryRemove(connection, out _);
+                        UnmarkRented(connection);
                         connection.DisposeSync();
                         throw new ObjectDisposedException(nameof(RedisConnectionPool));
                     }
@@ -1927,10 +2067,10 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
             {
                 connection.ConnectSync(cancellationToken);
                 ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-                _rentedExclusive[connection] = 0;
+                MarkRented(connection);
                 if (Volatile.Read(ref _disposed) != 0)
                 {
-                    _rentedExclusive.TryRemove(connection, out _);
+                    UnmarkRented(connection);
                     connection.DisposeSync();
                     throw new ObjectDisposedException(nameof(RedisConnectionPool));
                 }
@@ -1952,7 +2092,7 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
 
     public void ReturnSync(RedisConnection connection)
     {
-        _rentedExclusive.TryRemove(connection, out _);
+        UnmarkRented(connection);
         try
         {
             if (connection.IsConnected && Volatile.Read(ref _disposed) == 0)
@@ -1974,17 +2114,29 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
     {
         // 池被拓扑刷新替换后不能再新建到旧端点的连接：调用方会捕获 ODE 并重新解析。
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+        // 同 RentSync：没有可取消令牌就不建联动 CTS，直接用池的释放令牌等许可。
+        CancellationToken waitToken = _disposeCts.Token;
+        CancellationTokenSource? linked = null;
         try
         {
-            if (!_limiter.Wait(0, linked.Token))
+            if (cancellationToken.CanBeCanceled)
             {
-                await _limiter.WaitAsync(linked.Token);
+                linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+                waitToken = linked.Token;
+            }
+
+            if (!_limiter.Wait(0, waitToken))
+            {
+                await _limiter.WaitAsync(waitToken);
             }
         }
         catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
             throw new ObjectDisposedException(nameof(RedisConnectionPool));
+        }
+        finally
+        {
+            linked?.Dispose();
         }
 
         try
@@ -1995,10 +2147,10 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
             {
                 if (connection.IsConnected)
                 {
-                    _rentedExclusive[connection] = 0;
+                    MarkRented(connection);
                     if (Volatile.Read(ref _disposed) != 0)
                     {
-                        _rentedExclusive.TryRemove(connection, out _);
+                        UnmarkRented(connection);
                         await connection.DisposeAsync();
                         throw new ObjectDisposedException(nameof(RedisConnectionPool));
                     }
@@ -2015,10 +2167,10 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
             {
                 await connection.ConnectAsync(cancellationToken);
                 ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-                _rentedExclusive[connection] = 0;
+                MarkRented(connection);
                 if (Volatile.Read(ref _disposed) != 0)
                 {
-                    _rentedExclusive.TryRemove(connection, out _);
+                    UnmarkRented(connection);
                     await connection.DisposeAsync();
                     throw new ObjectDisposedException(nameof(RedisConnectionPool));
                 }
@@ -2040,7 +2192,7 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
 
     public async ValueTask ReturnAsync(RedisConnection connection)
     {
-        _rentedExclusive.TryRemove(connection, out _);
+        UnmarkRented(connection);
         try
         {
             if (connection.IsConnected && Volatile.Read(ref _disposed) == 0)
@@ -2056,6 +2208,22 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
         finally
         {
             _limiter.Release();
+        }
+    }
+
+    private void MarkRented(RedisConnection connection)
+    {
+        lock (_rentedLock)
+        {
+            _rentedExclusive.Add(connection);
+        }
+    }
+
+    private void UnmarkRented(RedisConnection connection)
+    {
+        lock (_rentedLock)
+        {
+            _rentedExclusive.Remove(connection);
         }
     }
 
@@ -2166,9 +2334,17 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
             await connection.DisposeAsync();
         }
 
-        foreach (RedisConnection connection in _rentedExclusive.Keys)
+        // 在租连接只中断、不等归还：持有方可能正阻塞在读写上，等它反而会把释放卡住。
+        // 快照与清空在同一把锁内完成，归还路径随后的 UnmarkRented 落在空集上，无事可做。
+        RedisConnection[] rented;
+        lock (_rentedLock)
         {
-            _rentedExclusive.TryRemove(connection, out _);
+            rented = [.. _rentedExclusive];
+            _rentedExclusive.Clear();
+        }
+
+        foreach (RedisConnection connection in rented)
+        {
             connection.Abort();
         }
     }
@@ -2204,9 +2380,16 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
             connection.DisposeSync();
         }
 
-        foreach (RedisConnection connection in _rentedExclusive.Keys)
+        // 同 DisposeAsync：在租连接只中断、不等归还。
+        RedisConnection[] rented;
+        lock (_rentedLock)
         {
-            _rentedExclusive.TryRemove(connection, out _);
+            rented = [.. _rentedExclusive];
+            _rentedExclusive.Clear();
+        }
+
+        foreach (RedisConnection connection in rented)
+        {
             connection.Abort();
         }
     }

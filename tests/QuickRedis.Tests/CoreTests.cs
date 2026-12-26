@@ -52,6 +52,20 @@ public class CoreTests
     }
 
     [Fact]
+    public void endpoint_to_string_masks_the_password()
+    {
+        // 端点对象会被写进日志和异常消息：密码不能跟着 ToString 出去，其余字段照常可见。
+        RedisEndPoint ep = RedisEndPoint.Parse("example.com:6380,password=s3cret,user=usr,defaultDatabase=7");
+        string text = ep.ToString();
+        Assert.DoesNotContain("s3cret", text, StringComparison.Ordinal);
+        Assert.Contains("Password = ***", text, StringComparison.Ordinal);
+        Assert.Contains("Host = example.com", text, StringComparison.Ordinal);
+        Assert.Contains("User = \"usr\"", text, StringComparison.Ordinal);
+
+        Assert.Contains("Password = null", new RedisEndPoint("127.0.0.1").ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void connection_string_rejects_misplaced_options_and_bad_values()
     {
         // 此前 "password=secret" 会被当成主机名连出去，越界值也照收
