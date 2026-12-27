@@ -342,6 +342,41 @@ public class CoreTests
     }
 
     /// <summary>
+    /// 回归（审查 #3）：异步命令的校验/释放错误必须由返回的 ValueTask 承载（faulted），
+    /// 不能因为去掉 async 状态机而变成同步抛出——否则调用方先拿任务再 await 的写法会改变行为。
+    /// </summary>
+    [Fact]
+    public async Task async_validation_and_dispose_errors_are_faulted_valuetasks()
+    {
+        await using var client = QuickRedisClient.Standalone("127.0.0.1:6379"); // 靶无关：校验在请求发出前完成
+        ValueTask<bool> keepTtl = client.SetAsync("k", "v", TimeSpan.FromSeconds(1), keepTtl: true);
+        Assert.True(keepTtl.IsFaulted);
+        await Assert.ThrowsAsync<ArgumentException>(() => keepTtl.AsTask());
+
+        ValueTask<long> invalidZAdd = client.ZAddAsync("k", [new KeyValuePair<double, string>(1, "m")], ZAddFlags.Increment);
+        Assert.True(invalidZAdd.IsFaulted);
+        await Assert.ThrowsAsync<ArgumentException>(() => invalidZAdd.AsTask());
+
+        ValueTask<long> invalidRange = client.ZRangeStoreAsync("dst", "src", "-", "+", offset: 0);
+        Assert.True(invalidRange.IsFaulted);
+        await Assert.ThrowsAsync<ArgumentException>(() => invalidRange.AsTask());
+
+        ValueTask<bool> invalidOptions = client.SetAsync("k", "v", new SetOptions(KeepTtl: true, ExpireAt: DateTimeOffset.UtcNow));
+        Assert.True(invalidOptions.IsFaulted);
+        await Assert.ThrowsAsync<ArgumentException>(() => invalidOptions.AsTask());
+
+        using QuickRedisClient disposed = QuickRedisClient.Standalone("127.0.0.1:6379"); // 靶无关：释放后拒绝命令不发起 I/O
+        disposed.Dispose();
+        ValueTask<bool> afterDispose = disposed.SetAsync("k", "v");
+        Assert.True(afterDispose.IsFaulted);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => afterDispose.AsTask());
+
+        ValueTask<bool> disposedPing = disposed.PingAsync();
+        Assert.True(disposedPing.IsFaulted);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => disposedPing.AsTask());
+    }
+
+    /// <summary>
     /// 回归：超过 _line 初始容量（256B）的错误回复曾让读循环按旧数组切新长度而抛
     /// ArgumentOutOfRangeException，整条连接被打死（真实触发源：RDB 落盘失败后的长 -MISCONF 文本）。
     /// 异步/同步两条读取路径都要保住流对齐，后续命令不受影响。

@@ -7,8 +7,8 @@ public sealed partial class QuickRedisClient
     /// <summary>
     /// 发布消息，返回收到消息的订阅者数量。
     /// </summary>
-    public async ValueTask<long> PublishAsync(string channel, string message, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["PUBLISH", channel, message], channel, true, cancellationToken)).ToInt64();
+    public ValueTask<long> PublishAsync(string channel, string message, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["PUBLISH", channel, message], channel, true, cancellationToken);
 
     /// <summary>
     /// 创建专用订阅者（独立连接，不与命令池混用）。所有回复由单一接收循环读取，订阅/退订只写不读。

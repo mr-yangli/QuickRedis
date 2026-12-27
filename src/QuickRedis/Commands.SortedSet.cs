@@ -37,7 +37,7 @@ public sealed partial class QuickRedisClient
     // ---- Sorted Set 补充 ------------------------------------------------------------------
 
     /// <summary>带修饰符的 ZADD（NX/XX/GT/LT/CH）。GT/LT 需 Redis 6.2+。</summary>
-    public async ValueTask<long> ZAddAsync(
+    public ValueTask<long> ZAddAsync(
         string key,
         IEnumerable<KeyValuePair<double, string>> members,
         ZAddFlags flags,
@@ -46,15 +46,17 @@ public sealed partial class QuickRedisClient
     {
         if ((flags & ZAddFlags.Increment) != 0)
         {
-            throw new ArgumentException("INCR 请用 ZAddIncrAsync（返回值是分数而非计数）", nameof(flags));
+            return ValueTask.FromException<long>(new ArgumentException("INCR 请用 ZAddIncrAsync（返回值是分数而非计数）", nameof(flags)));
         }
 
         string[] arguments = ZAddArguments(key, members, flags, out int header);
-        return arguments.Length == header ? 0 : (await ExecuteAsync(arguments, key, true, cancellationToken)).ToInt64();
+        return arguments.Length == header
+            ? new ValueTask<long>(0)
+            : ExecuteScalarInt64Async(arguments, key, true, cancellationToken);
     }
 
     /// <summary>ZADD INCR：累加单个成员分数，返回新分数；NX/XX 条件不满足时返回 nil。</summary>
-    public async ValueTask<RedisValue> ZAddIncrAsync(
+    public ValueTask<RedisValue> ZAddIncrAsync(
         string key,
         double increment,
         string member,
@@ -66,7 +68,7 @@ public sealed partial class QuickRedisClient
         args.Advance(AppendZAddFlags(args.Free, flags | ZAddFlags.Increment));
         args.Add(increment.ToString("R", CultureInfo.InvariantCulture));
         args.Add(member);
-        return await ExecuteSpanAsync(args.Written, key, true, cancellationToken);
+        return ExecuteSpanAsync(args.Written, key, true, cancellationToken);
     }
 
     /// <summary>ZDIFF（Redis 6.2+）：第一个集合减去其余集合；多键需同槽（集群）。</summary>
@@ -92,25 +94,26 @@ public sealed partial class QuickRedisClient
     ) => ZReadSetOpAsync("ZINTER", keys, weights, aggregate, withScores, cancellationToken);
 
     /// <summary>ZDIFFSTORE（Redis 6.2+）：差集写入 destination，返回成员数。</summary>
-    public async ValueTask<long> ZDiffStoreAsync(string destination, IReadOnlyList<string> keys, CancellationToken cancellationToken = default)
+    public ValueTask<long> ZDiffStoreAsync(string destination, IReadOnlyList<string> keys, CancellationToken cancellationToken = default)
     {
         if (keys.Count == 0)
         {
-            throw new ArgumentException("至少需要一个源 key", nameof(keys));
+            return ValueTask.FromException<long>(new ArgumentException("至少需要一个源 key", nameof(keys)));
         }
 
-        return (await ExecuteAsync(
+        return ExecuteScalarInt64Async(
             ["ZDIFFSTORE", destination, keys.Count.ToString(CultureInfo.InvariantCulture), .. keys],
             destination,
             true,
-            cancellationToken)).ToInt64();
+            cancellationToken
+        );
     }
 
     /// <summary>
     /// ZRANGESTORE（Redis 6.2+）：把 ZRANGE 的结果写入 destination。
     /// byScore=true 时 start/stop 是分数边界；rev=true 反向；offset/count 只在 byScore 时有效。
     /// </summary>
-    public async ValueTask<long> ZRangeStoreAsync(
+    public ValueTask<long> ZRangeStoreAsync(
         string destination,
         string source,
         string start,
@@ -124,7 +127,7 @@ public sealed partial class QuickRedisClient
     {
         if ((offset.HasValue || count.HasValue) && (!byScore || !offset.HasValue || !count.HasValue))
         {
-            throw new ArgumentException("LIMIT 需要 byScore=true 且 offset/count 同时给出");
+            return ValueTask.FromException<long>(new ArgumentException("LIMIT 需要 byScore=true 且 offset/count 同时给出"));
         }
 
         var args = StackArgs.Of<string>("ZRANGESTORE", destination, source, start, stop);
@@ -145,7 +148,7 @@ public sealed partial class QuickRedisClient
             args.Add(count!.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        return (await ExecuteSpanAsync(args.Written, destination, true, cancellationToken)).ToInt64();
+        return ExecuteSpanInt64Async(args.Written, destination, true, cancellationToken);
     }
 
     /// <summary>ZRANGEBYLEX：按字典序取成员（要求集合内所有成员分数相同）。</summary>
@@ -157,12 +160,12 @@ public sealed partial class QuickRedisClient
         ZLexRangeAsync("ZREVRANGEBYLEX", key, max, min, offset, count, cancellationToken);
 
     /// <summary>ZLEXCOUNT：字典序区间内的成员数。</summary>
-    public async ValueTask<long> ZLexCountAsync(string key, string min, string max, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["ZLEXCOUNT", key, min, max], key, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> ZLexCountAsync(string key, string min, string max, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["ZLEXCOUNT", key, min, max], key, cancellationToken: cancellationToken);
 
     /// <summary>ZREMRANGEBYLEX：按字典序区间删除，返回删除数。</summary>
-    public async ValueTask<long> ZRemRangeByLexAsync(string key, string min, string max, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["ZREMRANGEBYLEX", key, min, max], key, true, cancellationToken)).ToInt64();
+    public ValueTask<long> ZRemRangeByLexAsync(string key, string min, string max, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["ZREMRANGEBYLEX", key, min, max], key, true, cancellationToken);
 
     /// <summary>BZPOPMIN：阻塞弹出最小成员；超时返回 null。</summary>
     public ValueTask<(string Key, string Member, double Score)?> BZPopMinAsync(IEnumerable<string> keys, double timeoutSeconds, CancellationToken cancellationToken = default) =>

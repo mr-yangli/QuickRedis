@@ -1,6 +1,8 @@
 using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Net.Sockets;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using QuickRedis.Internal;
 
@@ -174,7 +176,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                     // 错误回复已完整读取，连接健康：直接抛给调用方。
                     throw;
                 }
-                catch (Exception ex) when (connection is null && ex is EndOfStreamException or ObjectDisposedException or TimeoutException)
+                catch (Exception ex) when (connection is null && ex is (EndOfStreamException or ObjectDisposedException or TimeoutException))
                 {
                     // 尚未租到连接，命令一个字节都没写出：重试安全，不受写重发开关限制。
                     continue;
@@ -452,12 +454,26 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     /// 异步面的栈上参数入口（RedisValueInput 参数）：这里一次拷成精确大小的数组——
     /// 异步重试路径需要把参数留在堆上，但不必为此先建 List 再展开（那是 List 对象、扩容、展开三次分配）。
     /// </summary>
-    private ValueTask<RedisResult> ExecuteInputsSpanAsync(
+    private ValueTask<RedisValue> ExecuteInputsSpanAsync(
         string key,
         bool write,
         CancellationToken cancellationToken,
         scoped ReadOnlySpan<RedisValueInput> arguments
-    ) => ExecuteEncodedMultiplexedAsync(null, arguments.ToArray(), key, write, cancellationToken);
+    ) => ExecuteScalarInputsValueAsync(arguments.ToArray(), key, write, cancellationToken);
+
+    private ValueTask<long> ExecuteInputsSpanInt64Async(
+        string key,
+        bool write,
+        CancellationToken cancellationToken,
+        scoped ReadOnlySpan<RedisValueInput> arguments
+    ) => ExecuteScalarInputsInt64Async(arguments.ToArray(), key, write, cancellationToken);
+
+    private ValueTask<bool> ExecuteInputsSpanBooleanAsync(
+        string key,
+        bool write,
+        CancellationToken cancellationToken,
+        scoped ReadOnlySpan<RedisValueInput> arguments
+    ) => ExecuteScalarInputsBooleanAsync(arguments.ToArray(), key, write, cancellationToken);
 
     /// <summary>
     /// 同步命令：缓存就绪的拓扑走独占连接同步 I/O（零 Task.Run）；
@@ -495,7 +511,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                 // 重定向涉及拓扑刷新/ASK 批量，交给异步路径统一处理。
                 wantFallback = true;
             }
-            catch (RedisServerException ex) when (write && IsFailoverReadOnlyError(ex.RedisMessage) && _router is SentinelRouter or ClusterRouter)
+            catch (RedisServerException ex) when (write && IsFailoverReadOnlyError(ex.RedisMessage) && _router is (SentinelRouter or ClusterRouter))
             {
                 // 打到刚被降级的旧主（命令确定未生效）：同步路径不做异步刷新，交给回退路径按新主重试。
                 wantFallback = true;
@@ -590,7 +606,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
 
     /// <summary>
     /// 非阻塞热路径：参数列表直接进多路复用共享写缓冲编码（零中间 byte[]）；
-    /// 重定向时按需编码回退到 <see cref="ExecuteEncodedAsync"/> 的统一重试语义。
+    /// 重试/重定向/故障切换统一交给 <see cref="ExecuteRetryResultAsync"/>，不再复制一份重试决策。
     /// </summary>
     private async ValueTask<RedisResult> ExecuteEncodedMultiplexedAsync(
         string[]? stringArguments,
@@ -602,75 +618,20 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     {
         ThrowIfDisposed();
         int slot = Topology == RedisTopology.Cluster ? ComputeSlot(key) : 0;
-        bool failoverRetried = false;
-        for (int attempt = 0; attempt < 4; attempt++)
+        RedisConnectionPool pool = await _router.ResolveAsync(write || ServiceRouted(key), slot, cancellationToken);
+        try
         {
-            RedisConnectionPool pool = await _router.ResolveAsync(write || ServiceRouted(key), slot, cancellationToken);
-            try
-            {
-                return stringArguments is not null
-                    ? await pool.SendAsync(stringArguments, cancellationToken)
-                    : await pool.SendAsync(inputArguments!, cancellationToken);
-            }
-            catch (RedisServerException ex) when (TryParseRedirect(ex.RedisMessage, out char kind, out int redirectedSlot, out string endpoint))
-            {
-                await _router.HandleRedirectAsync(
-                    new RedisRedirectException(kind, redirectedSlot, endpoint),
-                    cancellationToken
-                );
-                slot = redirectedSlot;
-                if (kind == 'A')
-                {
-                    byte[] command = stringArguments is not null
-                        ? RespWriter.Encode(stringArguments)
-                        : RespWriter.EncodeInputs(inputArguments!);
-                    return await SendAskingAsync(endpoint, command, cancellationToken);
-                }
-            }
-            catch (RedisServerException ex) when (write && !failoverRetried && IsFailoverReadOnlyError(ex.RedisMessage))
-            {
-                // 打到刚被降级的旧主：命令没生效，刷新拓扑后按新主重试一次（只一次，避免哨兵还没切换时来回打转）。
-                if (!await TryRefreshAfterFailoverAsync(cancellationToken))
-                {
-                    throw;
-                }
-
-                failoverRetried = true;
-                continue;
-            }
-            catch (RedisServerException)
-            {
-                // 普通服务端错误：读循环按命令归属抛回，连接不受影响。
-                throw;
-            }
-            catch (Exception ex) when (ex is EndOfStreamException or ObjectDisposedException)
-            {
-                // 连接失效（异常由读循环标记故障），换一条连接重试；
-                // ObjectDisposedException 走同一条路——刷新把旧池换掉时命令的载体就没了，
-                // 拓扑已经是新的，下一次 ResolveAsync 就能落到现役节点。
-                if (!MayResendOnDisconnect(write))
-                {
-                    throw WriteRetrySuppressed(ex);
-                }
-
-                // 主节点崩溃时旧池里的连接会整批断开：顺手刷新，下一次解析才可能落到新主。
-                await TryRefreshAfterFailoverAsync(cancellationToken);
-                continue;
-            }
-            catch (SocketException) when (write && !failoverRetried && _router is SentinelRouter)
-            {
-                // 旧主端口已无人监听：连接阶段就失败（没有 EOS 可依据），刷新拓扑再试一次。
-                if (!await TryRefreshAfterFailoverAsync(cancellationToken))
-                {
-                    throw;
-                }
-
-                failoverRetried = true;
-                continue;
-            }
+            return stringArguments is not null
+                ? await pool.SendAsync(stringArguments, cancellationToken)
+                : await pool.SendAsync(inputArguments!, cancellationToken);
         }
-
-        throw new RedisException("Redis 请求重试次数已用尽");
+        catch (Exception ex) when (ShouldRetry(ex, write))
+        {
+            byte[] command = stringArguments is not null
+                ? RespWriter.Encode(stringArguments)
+                : RespWriter.EncodeInputs(inputArguments!);
+            return await ExecuteRetryResultAsync(ex, command, key, write, cancellationToken);
+        }
     }
 
     /// <summary>
@@ -687,9 +648,30 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
     {
         ThrowIfDisposed();
         int slot = Topology == RedisTopology.Cluster ? ComputeSlot(key) : 0;
-        bool failoverRetried = false;
+        return await ExecuteEncodedCoreAsync(
+            command,
+            key,
+            slot,
+            write,
+            blocking,
+            failoverRetried: false,
+            maxAttempts: 4,
+            cancellationToken
+        );
+    }
 
-        for (int attempt = 0; attempt < 4; attempt++)
+    private async ValueTask<RedisResult> ExecuteEncodedCoreAsync(
+        byte[] command,
+        string key,
+        int slot,
+        bool write,
+        bool blocking,
+        bool failoverRetried,
+        int maxAttempts,
+        CancellationToken cancellationToken
+    )
+    {
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
             RedisConnectionPool pool = await _router.ResolveAsync(write || ServiceRouted(key), slot, cancellationToken);
 
@@ -729,7 +711,7 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
                     // 普通服务端错误：回复已完整读取，连接健康，直接抛给调用方。
                     throw;
                 }
-                catch (Exception ex) when (connection is null && ex is EndOfStreamException or ObjectDisposedException or TimeoutException)
+                catch (Exception ex) when (connection is null && ex is (EndOfStreamException or ObjectDisposedException or TimeoutException))
                 {
                     // 尚未租到连接，命令一个字节都没写出：重试安全，不受写重发开关限制。
                     continue;
@@ -848,21 +830,26 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         params RedisValueInput[] arguments
     )
     {
+        return await ExecuteInputsAsync(key, true, cancellationToken, BuildEvalPreEncodedCommand(key, script, arguments));
+    }
+
+    internal ValueTask<RedisValue> EvalPreEncodedAsync(
+        string key,
+        byte[] script,
+        CancellationToken cancellationToken,
+        params RedisValueInput[] arguments
+    ) => ExecuteScalarInputsValueAsync(BuildEvalPreEncodedCommand(key, script, arguments), key, true, cancellationToken);
+
+    private static RedisValueInput[] BuildEvalPreEncodedCommand(string key, byte[] script, RedisValueInput[] arguments)
+    {
         var command = new RedisValueInput[arguments.Length + 4];
         command[0] = "EVAL";
         command[1] = script;
         command[2] = "1";
         command[3] = key;
         arguments.CopyTo(command, 4);
-        return await ExecuteInputsAsync(key, true, cancellationToken, command);
+        return command;
     }
-
-    internal async ValueTask<RedisValue> EvalPreEncodedAsync(
-        string key,
-        byte[] script,
-        CancellationToken cancellationToken,
-        params RedisValueInput[] arguments
-    ) => (await EvalPreEncodedResultAsync(key, script, cancellationToken, arguments)).AsValue();
 
     internal RedisResult EvalPreEncodedResultSync(
         string key,
@@ -915,37 +902,426 @@ public sealed partial class QuickRedisClient : IRedisClient, ISyncRedisClient, I
         return results[1];
     }
 
-    /// <summary>异步面取标量回复的便捷入口（数组形参）：集合表达式产出的数组原样下传。</summary>
-    private async ValueTask<RedisValue> ExecuteAsync(
+    /// <summary>
+    /// 异步面标量热路径：结果由 <see cref="PendingCommand"/> 以 IValueTaskSource&lt;RedisValue&gt; 直接交付，
+    /// 省掉一层"取结果再转标量"的续体；重试/重定向/故障切换统一落到冷路径 <see cref="ExecuteEncodedAsync"/>。
+    /// </summary>
+    private ValueTask<RedisValue> ExecuteScalarValueAsync(
         string[] arguments,
         string key,
         bool write = false,
         CancellationToken cancellationToken = default
     )
     {
-        RedisResult result = await ExecuteResultAsync(arguments, key, write, false, cancellationToken);
-        return result.AsValue();
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return DisposedValueTask<RedisValue>();
+        }
+
+        int slot = Topology == RedisTopology.Cluster ? ComputeSlot(key) : 0;
+        ValueTask<RedisConnectionPool> picked = _router.ResolveAsync(write || ServiceRouted(key), slot, cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? ExecuteScalarValueHotAsync(picked.Result, arguments, key, write, cancellationToken)
+            : ExecuteScalarValueAfterPickAsync(picked, arguments, key, write, cancellationToken);
     }
 
-    /// <summary>
-    /// 异步面取标量回复的便捷入口（栈上参数，<see cref="StackArgs{T}"/>）。span 不能出现在 async 方法的形参里，
-    /// 所以同步完成时直接取值返回，只有真的挂起才落到 <see cref="AwaitScalarAsync"/> 的状态机。
-    /// </summary>
-    private ValueTask<RedisValue> ExecuteSpanAsync(
-        scoped ReadOnlySpan<string> arguments,
+    private ValueTask<RedisValue> ExecuteScalarInputsValueAsync(
+        RedisValueInput[] arguments,
         string key,
         bool write = false,
         CancellationToken cancellationToken = default
     )
     {
-        ValueTask<RedisResult> task = ExecuteResultSpanAsync(arguments, key, write, false, cancellationToken);
-        return task.IsCompletedSuccessfully
-            ? new ValueTask<RedisValue>(task.Result.AsValue())
-            : new ValueTask<RedisValue>(AwaitScalarAsync(task));
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return DisposedValueTask<RedisValue>();
+        }
+
+        int slot = Topology == RedisTopology.Cluster ? ComputeSlot(key) : 0;
+        ValueTask<RedisConnectionPool> picked = _router.ResolveAsync(write || ServiceRouted(key), slot, cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? ExecuteScalarInputsValueHotAsync(picked.Result, arguments, key, write, cancellationToken)
+            : ExecuteScalarInputsValueAfterPickAsync(picked, arguments, key, write, cancellationToken);
     }
 
-    private static async Task<RedisValue> AwaitScalarAsync(ValueTask<RedisResult> task) =>
-        (await task.ConfigureAwait(false)).AsValue();
+    private static ValueTask<T> DisposedValueTask<T>() =>
+        ValueTask.FromException<T>(new ObjectDisposedException(nameof(QuickRedisClient)));
+
+    // 池解析同步完成时热帧只需 pool + 参数，不携带 key/slot/router，减少 runtime-async 挂起帧体积。
+    private async ValueTask<RedisValue> ExecuteScalarValueHotAsync(
+        RedisConnectionPool pool,
+        string[] arguments,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            return await pool.SendValueAsync(arguments, cancellationToken);
+        }
+        catch (Exception ex) when (ShouldRetry(ex, write))
+        {
+            return await ExecuteScalarRetryAsync(ex, RespWriter.Encode(arguments), key, write, cancellationToken);
+        }
+    }
+
+    private async ValueTask<RedisValue> ExecuteScalarInputsValueHotAsync(
+        RedisConnectionPool pool,
+        RedisValueInput[] arguments,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            return await pool.SendValueAsync(arguments, cancellationToken);
+        }
+        catch (Exception ex) when (ShouldRetry(ex, write))
+        {
+            return await ExecuteScalarRetryAsync(ex, RespWriter.EncodeInputs(arguments), key, write, cancellationToken);
+        }
+    }
+
+    private async ValueTask<RedisValue> ExecuteScalarValueAfterPickAsync(
+        ValueTask<RedisConnectionPool> picked,
+        string[] arguments,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    ) => await ExecuteScalarValueHotAsync(await picked.ConfigureAwait(false), arguments, key, write, cancellationToken).ConfigureAwait(false);
+
+    private async ValueTask<RedisValue> ExecuteScalarInputsValueAfterPickAsync(
+        ValueTask<RedisConnectionPool> picked,
+        RedisValueInput[] arguments,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    ) => await ExecuteScalarInputsValueHotAsync(await picked.ConfigureAwait(false), arguments, key, write, cancellationToken).ConfigureAwait(false);
+
+    private ValueTask<long> ExecuteScalarInt64Async(
+        string[] arguments,
+        string key,
+        bool write = false,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return DisposedValueTask<long>();
+        }
+
+        int slot = Topology == RedisTopology.Cluster ? ComputeSlot(key) : 0;
+        ValueTask<RedisConnectionPool> picked = _router.ResolveAsync(write || ServiceRouted(key), slot, cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? ExecuteScalarInt64HotAsync(picked.Result, arguments, key, write, cancellationToken)
+            : ExecuteScalarInt64AfterPickAsync(picked, arguments, key, write, cancellationToken);
+    }
+
+    private async ValueTask<long> ExecuteScalarInt64HotAsync(
+        RedisConnectionPool pool,
+        string[] arguments,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            return await pool.SendInt64Async(arguments, cancellationToken);
+        }
+        catch (Exception ex) when (ShouldRetry(ex, write))
+        {
+            return await ExecuteScalarRetryInt64Async(ex, RespWriter.Encode(arguments), key, write, cancellationToken);
+        }
+    }
+
+    private async ValueTask<long> ExecuteScalarInt64AfterPickAsync(
+        ValueTask<RedisConnectionPool> picked,
+        string[] arguments,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    ) => await ExecuteScalarInt64HotAsync(await picked.ConfigureAwait(false), arguments, key, write, cancellationToken).ConfigureAwait(false);
+
+    private ValueTask<bool> ExecuteScalarBooleanAsync(
+        string[] arguments,
+        string key,
+        bool write = false,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return DisposedValueTask<bool>();
+        }
+
+        int slot = Topology == RedisTopology.Cluster ? ComputeSlot(key) : 0;
+        ValueTask<RedisConnectionPool> picked = _router.ResolveAsync(write || ServiceRouted(key), slot, cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? ExecuteScalarBooleanHotAsync(picked.Result, arguments, key, write, cancellationToken)
+            : ExecuteScalarBooleanAfterPickAsync(picked, arguments, key, write, cancellationToken);
+    }
+
+    private async ValueTask<bool> ExecuteScalarBooleanHotAsync(
+        RedisConnectionPool pool,
+        string[] arguments,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            return await pool.SendBooleanAsync(arguments, cancellationToken);
+        }
+        catch (Exception ex) when (ShouldRetry(ex, write))
+        {
+            return await ExecuteScalarRetryBooleanAsync(ex, RespWriter.Encode(arguments), key, write, cancellationToken);
+        }
+    }
+
+    private async ValueTask<bool> ExecuteScalarBooleanAfterPickAsync(
+        ValueTask<RedisConnectionPool> picked,
+        string[] arguments,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    ) => await ExecuteScalarBooleanHotAsync(await picked.ConfigureAwait(false), arguments, key, write, cancellationToken).ConfigureAwait(false);
+
+    private async ValueTask<long> ExecuteScalarRetryInt64Async(
+        Exception cause,
+        byte[] command,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    ) => (await ExecuteRetryResultAsync(cause, command, key, write, cancellationToken)).AsValue().ToInt64();
+
+    private async ValueTask<bool> ExecuteScalarRetryBooleanAsync(
+        Exception cause,
+        byte[] command,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    ) => (await ExecuteRetryResultAsync(cause, command, key, write, cancellationToken)).AsValue().ToBoolean();
+
+    private async ValueTask<RedisValue> ExecuteScalarRetryAsync(
+        Exception cause,
+        byte[] command,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    ) => (await ExecuteRetryResultAsync(cause, command, key, write, cancellationToken)).AsValue();
+
+    private async ValueTask<RedisResult> ExecuteRetryResultAsync(
+        Exception cause,
+        byte[] command,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    )
+    {
+        int slot = Topology == RedisTopology.Cluster ? ComputeSlot(key) : 0;
+        bool failoverRetried = false;
+
+        if (cause is RedisServerException serverException)
+        {
+            if (TryParseRedirect(serverException.RedisMessage, out char kind, out int redirectedSlot, out string endpoint))
+            {
+                await _router.HandleRedirectAsync(
+                    new RedisRedirectException(kind, redirectedSlot, endpoint),
+                    cancellationToken
+                );
+                if (kind == 'A')
+                {
+                    return await SendAskingAsync(endpoint, command, cancellationToken);
+                }
+
+                slot = redirectedSlot;
+            }
+            else if (write && IsFailoverReadOnlyError(serverException.RedisMessage))
+            {
+                if (!await TryRefreshAfterFailoverAsync(cancellationToken))
+                {
+                    Rethrow(cause);
+                }
+
+                failoverRetried = true;
+            }
+            else
+            {
+                Rethrow(cause);
+            }
+        }
+        else if (cause is EndOfStreamException or ObjectDisposedException)
+        {
+            // 断连重发闸门必须在发起新请求之前落地，不能指望冷路径的 catch 替我们拦下。
+            if (!MayResendOnDisconnect(write))
+            {
+                throw WriteRetrySuppressed(cause);
+            }
+
+            await TryRefreshAfterFailoverAsync(cancellationToken);
+        }
+        else if (cause is SocketException && write && _router is SentinelRouter)
+        {
+            if (!await TryRefreshAfterFailoverAsync(cancellationToken))
+            {
+                Rethrow(cause);
+            }
+
+            failoverRetried = true;
+        }
+        else
+        {
+            Rethrow(cause);
+        }
+
+        // 首次失败已在此消费，冷路径只剩 3 次尝试；从已更新的 slot/failoverRetried 继续。
+        return await ExecuteEncodedCoreAsync(
+            command,
+            key,
+            slot,
+            write,
+            blocking: false,
+            failoverRetried,
+            maxAttempts: 3,
+            cancellationToken
+        );
+    }
+
+    [DoesNotReturn]
+    private static void Rethrow(Exception exception) => ExceptionDispatchInfo.Capture(exception).Throw();
+
+    private ValueTask<long> ExecuteScalarInputsInt64Async(
+        RedisValueInput[] arguments,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    )
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return DisposedValueTask<long>();
+        }
+
+        int slot = Topology == RedisTopology.Cluster ? ComputeSlot(key) : 0;
+        ValueTask<RedisConnectionPool> picked = _router.ResolveAsync(write || ServiceRouted(key), slot, cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? ExecuteScalarInputsInt64HotAsync(picked.Result, arguments, key, write, cancellationToken)
+            : ExecuteScalarInputsInt64AfterPickAsync(picked, arguments, key, write, cancellationToken);
+    }
+
+    private async ValueTask<long> ExecuteScalarInputsInt64HotAsync(
+        RedisConnectionPool pool,
+        RedisValueInput[] arguments,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            return await pool.SendInt64Async(arguments, cancellationToken);
+        }
+        catch (Exception ex) when (ShouldRetry(ex, write))
+        {
+            return await ExecuteScalarRetryInt64Async(ex, RespWriter.EncodeInputs(arguments), key, write, cancellationToken);
+        }
+    }
+
+    private async ValueTask<long> ExecuteScalarInputsInt64AfterPickAsync(
+        ValueTask<RedisConnectionPool> picked,
+        RedisValueInput[] arguments,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    ) => await ExecuteScalarInputsInt64HotAsync(await picked.ConfigureAwait(false), arguments, key, write, cancellationToken).ConfigureAwait(false);
+
+    private ValueTask<bool> ExecuteScalarInputsBooleanAsync(
+        RedisValueInput[] arguments,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    )
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return DisposedValueTask<bool>();
+        }
+
+        int slot = Topology == RedisTopology.Cluster ? ComputeSlot(key) : 0;
+        ValueTask<RedisConnectionPool> picked = _router.ResolveAsync(write || ServiceRouted(key), slot, cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? ExecuteScalarInputsBooleanHotAsync(picked.Result, arguments, key, write, cancellationToken)
+            : ExecuteScalarInputsBooleanAfterPickAsync(picked, arguments, key, write, cancellationToken);
+    }
+
+    private async ValueTask<bool> ExecuteScalarInputsBooleanHotAsync(
+        RedisConnectionPool pool,
+        RedisValueInput[] arguments,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            return await pool.SendBooleanAsync(arguments, cancellationToken);
+        }
+        catch (Exception ex) when (ShouldRetry(ex, write))
+        {
+            return await ExecuteScalarRetryBooleanAsync(ex, RespWriter.EncodeInputs(arguments), key, write, cancellationToken);
+        }
+    }
+
+    private async ValueTask<bool> ExecuteScalarInputsBooleanAfterPickAsync(
+        ValueTask<RedisConnectionPool> picked,
+        RedisValueInput[] arguments,
+        string key,
+        bool write,
+        CancellationToken cancellationToken
+    ) => await ExecuteScalarInputsBooleanHotAsync(await picked.ConfigureAwait(false), arguments, key, write, cancellationToken).ConfigureAwait(false);
+
+    private bool ShouldRetry(Exception ex, bool write) => ex switch
+    {
+        RedisServerException rse => TryParseRedirect(rse.RedisMessage, out _, out _, out _)
+            || (write && IsFailoverReadOnlyError(rse.RedisMessage)),
+        EndOfStreamException or ObjectDisposedException => true,
+        SocketException => write && _router is SentinelRouter,
+        _ => false
+    };
+
+    /// <summary>异步面取标量回复的便捷入口（数组形参）：集合表达式产出的数组原样下传。</summary>
+    private ValueTask<RedisValue> ExecuteAsync(
+        string[] arguments,
+        string key,
+        bool write = false,
+        CancellationToken cancellationToken = default
+    ) => ExecuteScalarValueAsync(arguments, key, write, cancellationToken);
+
+    /// <summary>异步面取标量回复的便捷入口（栈上参数，<see cref="StackArgs{T}"/>）。</summary>
+    private ValueTask<RedisValue> ExecuteSpanAsync(
+        scoped ReadOnlySpan<string> arguments,
+        string key,
+        bool write = false,
+        CancellationToken cancellationToken = default
+    ) => ExecuteScalarValueAsync(arguments.ToArray(), key, write, cancellationToken);
+
+    private ValueTask<long> ExecuteSpanInt64Async(
+        scoped ReadOnlySpan<string> arguments,
+        string key,
+        bool write = false,
+        CancellationToken cancellationToken = default
+    ) => ExecuteScalarInt64Async(arguments.ToArray(), key, write, cancellationToken);
+
+    private ValueTask<bool> ExecuteSpanBooleanAsync(
+        scoped ReadOnlySpan<string> arguments,
+        string key,
+        bool write = false,
+        CancellationToken cancellationToken = default
+    ) => ExecuteScalarBooleanAsync(arguments.ToArray(), key, write, cancellationToken);
 
     private static bool TryParseRedirect(string message, out char kind, out int slot, out string endpoint)
     {

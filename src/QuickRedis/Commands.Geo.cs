@@ -38,7 +38,7 @@ public sealed partial class QuickRedisClient
     // ---- Geo 补充 -------------------------------------------------------------------------
 
     /// <summary>GEOADD 带 NX/XX/CH（CH 需 Redis 3.2+，NX/XX 互斥由服务器判定）。</summary>
-    public async ValueTask<long> GeoAddAsync(
+    public ValueTask<long> GeoAddAsync(
         string key,
         IEnumerable<(double Longitude, double Latitude, string Member)> positions,
         bool nx,
@@ -48,7 +48,9 @@ public sealed partial class QuickRedisClient
     )
     {
         string[] arguments = GeoAddArguments(key, positions, nx, xx, ch, out int header);
-        return arguments.Length == header ? 0 : (await ExecuteAsync(arguments, key, true, cancellationToken)).ToInt64();
+        return arguments.Length == header
+            ? new ValueTask<long>(0)
+            : ExecuteScalarInt64Async(arguments, key, true, cancellationToken);
     }
 
     /// <summary>GEOSEARCH（Redis 6.2+）：以经纬度为圆心、半径查询。</summary>
@@ -192,23 +194,23 @@ public sealed partial class QuickRedisClient
         BitFieldCoreAsync("BITFIELD_RO", key, operations, cancellationToken);
 
     /// <summary>BITCOUNT 带索引单位：bitIndex=true 时 start/end 按位计（Redis 7.0+），false 时按字节且不写单位词，因此 5.0 也可用。</summary>
-    public async ValueTask<long> BitCountAsync(string key, long start, long end, bool bitIndex, CancellationToken cancellationToken = default)
+    public ValueTask<long> BitCountAsync(string key, long start, long end, bool bitIndex, CancellationToken cancellationToken = default)
     {
         // BYTE 本来就是服务端默认单位，写出来反而只有 7.0+ 认（5.0.14 直接 ERR syntax error）；
         // 只有按位计才需要显式关键字。
         string[] args = bitIndex
             ? ["BITCOUNT", key, Fmt(start), Fmt(end), "BIT"]
             : ["BITCOUNT", key, Fmt(start), Fmt(end)];
-        return (await ExecuteAsync(args, key, cancellationToken: cancellationToken)).ToInt64();
+        return ExecuteScalarInt64Async(args, key, cancellationToken: cancellationToken);
     }
 
     /// <summary>BITPOS 带索引单位：bitIndex=true 需 Redis 7.0+，false 时省略单位词以兼容低版本。</summary>
-    public async ValueTask<long> BitPosAsync(string key, bool bit, long start, long end, bool bitIndex, CancellationToken cancellationToken = default)
+    public ValueTask<long> BitPosAsync(string key, bool bit, long start, long end, bool bitIndex, CancellationToken cancellationToken = default)
     {
         string[] args = bitIndex
             ? ["BITPOS", key, bit ? "1" : "0", Fmt(start), Fmt(end), "BIT"]
             : ["BITPOS", key, bit ? "1" : "0", Fmt(start), Fmt(end)];
-        return (await ExecuteAsync(args, key, cancellationToken: cancellationToken)).ToInt64();
+        return ExecuteScalarInt64Async(args, key, cancellationToken: cancellationToken);
     }
 
     private async ValueTask<RedisValue[]> BitFieldCoreAsync(string command, string key, IReadOnlyList<BitFieldOperation> operations, CancellationToken cancellationToken)

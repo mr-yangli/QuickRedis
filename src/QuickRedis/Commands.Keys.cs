@@ -39,37 +39,37 @@ public sealed partial class QuickRedisClient
     // ---- Key / 过期 补充 -------------------------------------------------------------------
 
     /// <summary>EXPIRE 带条件（Redis 7.0+）。</summary>
-    public async ValueTask<bool> ExpireAsync(string key, TimeSpan expiry, ExpireCondition condition, CancellationToken cancellationToken = default)
+    public ValueTask<bool> ExpireAsync(string key, TimeSpan expiry, ExpireCondition condition, CancellationToken cancellationToken = default)
     {
         // 与不带条件的 ExpireAsync 一致使用毫秒：EXPIRE 的秒精度会把 500ms 截断成 0，
         // 而 EXPIRE key 0 会立即删除键。
         var args = StackArgs.Of<string>("PEXPIRE", key, ((long)expiry.TotalMilliseconds).ToString(CultureInfo.InvariantCulture));
         args.Advance(AppendCondition(args.Free, condition));
-        return (await ExecuteSpanAsync(args.Written, key, true, cancellationToken)).ToBoolean();
+        return ExecuteSpanBooleanAsync(args.Written, key, true, cancellationToken);
     }
 
     /// <summary>PEXPIRE（毫秒）带条件（Redis 7.0+）。</summary>
-    public async ValueTask<bool> PExpireAsync(string key, long milliseconds, ExpireCondition condition = ExpireCondition.None, CancellationToken cancellationToken = default)
+    public ValueTask<bool> PExpireAsync(string key, long milliseconds, ExpireCondition condition = ExpireCondition.None, CancellationToken cancellationToken = default)
     {
         var args = StackArgs.Of<string>("PEXPIRE", key, milliseconds.ToString(CultureInfo.InvariantCulture));
         args.Advance(AppendCondition(args.Free, condition));
-        return (await ExecuteSpanAsync(args.Written, key, true, cancellationToken)).ToBoolean();
+        return ExecuteSpanBooleanAsync(args.Written, key, true, cancellationToken);
     }
 
     /// <summary>EXPIREAT 带条件（Redis 7.0+）。</summary>
-    public async ValueTask<bool> ExpireAtAsync(string key, DateTimeOffset when, ExpireCondition condition, CancellationToken cancellationToken = default)
+    public ValueTask<bool> ExpireAtAsync(string key, DateTimeOffset when, ExpireCondition condition, CancellationToken cancellationToken = default)
     {
         var args = StackArgs.Of<string>("EXPIREAT", key, when.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture));
         args.Advance(AppendCondition(args.Free, condition));
-        return (await ExecuteSpanAsync(args.Written, key, true, cancellationToken)).ToBoolean();
+        return ExecuteSpanBooleanAsync(args.Written, key, true, cancellationToken);
     }
 
     /// <summary>PEXPIREAT（Unix 毫秒）带条件（Redis 7.0+）。</summary>
-    public async ValueTask<bool> PExpireAtAsync(string key, long unixMilliseconds, ExpireCondition condition = ExpireCondition.None, CancellationToken cancellationToken = default)
+    public ValueTask<bool> PExpireAtAsync(string key, long unixMilliseconds, ExpireCondition condition = ExpireCondition.None, CancellationToken cancellationToken = default)
     {
         var args = StackArgs.Of<string>("PEXPIREAT", key, unixMilliseconds.ToString(CultureInfo.InvariantCulture));
         args.Advance(AppendCondition(args.Free, condition));
-        return (await ExecuteSpanAsync(args.Written, key, true, cancellationToken)).ToBoolean();
+        return ExecuteSpanBooleanAsync(args.Written, key, true, cancellationToken);
     }
 
     /// <summary>
@@ -78,16 +78,16 @@ public sealed partial class QuickRedisClient
     /// "IDLE 5000 KEEPTTL"、"GET IDLE 5000" 四种写法一律 ERR syntax error），
     /// 而 <c>OBJECT IDLETIME</c> 在该版本只读不写；空闲时长因此不可由客户端设定。
     /// </summary>
-    public async ValueTask<bool> SetAsync(string key, RedisValueInput value, SetOptions options, CancellationToken cancellationToken = default)
+    public ValueTask<bool> SetAsync(string key, RedisValueInput value, SetOptions options, CancellationToken cancellationToken = default)
     {
         if (options.ExpireAt.HasValue && options.ExpireAtMs.HasValue)
         {
-            throw new ArgumentException("EXAT 与 PXAT 不能同时使用", nameof(options));
+            return ValueTask.FromException<bool>(new ArgumentException("EXAT 与 PXAT 不能同时使用", nameof(options)));
         }
 
         if (options.KeepTtl && (options.ExpireAt.HasValue || options.ExpireAtMs.HasValue))
         {
-            throw new ArgumentException("KEEPTTL 不能与 EXAT/PXAT 同时使用", nameof(options));
+            return ValueTask.FromException<bool>(new ArgumentException("KEEPTTL 不能与 EXAT/PXAT 同时使用", nameof(options)));
         }
 
         var args = StackArgs.Of<RedisValueInput>("SET", key, value);
@@ -112,11 +112,11 @@ public sealed partial class QuickRedisClient
             args.Add("KEEPTTL");
         }
 
-        return (await ExecuteInputsSpanAsync(key, true, cancellationToken, args.Written)).AsValue().ToBoolean();
+        return ExecuteInputsSpanBooleanAsync(key, true, cancellationToken, args.Written);
     }
 
     /// <summary>SET … GET（Redis 6.2+）：写入并返回旧值（键原本不存在时为 nil）。</summary>
-    public async ValueTask<RedisValue> SetGetAsync(
+    public ValueTask<RedisValue> SetGetAsync(
         string key,
         RedisValueInput value,
         TimeSpan? expiry = null,
@@ -127,7 +127,7 @@ public sealed partial class QuickRedisClient
     {
         if (onlyIfNotExists && onlyIfExists)
         {
-            throw new ArgumentException("NX 与 XX 不能同时使用", nameof(onlyIfExists));
+            return ValueTask.FromException<RedisValue>(new ArgumentException("NX 与 XX 不能同时使用", nameof(onlyIfExists)));
         }
 
         var args = StackArgs.Of<RedisValueInput>("SET", key, value);
@@ -148,19 +148,19 @@ public sealed partial class QuickRedisClient
         }
 
         args.Add("GET");
-        return (await ExecuteInputsSpanAsync(key, true, cancellationToken, args.Written)).AsValue();
+        return ExecuteInputsSpanAsync(key, true, cancellationToken, args.Written);
     }
 
     /// <summary>GETEX … EXAT（Unix 秒）。</summary>
-    public async ValueTask<RedisValue> GetExAsync(string key, DateTimeOffset expireAt, CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["GETEX", key, "EXAT", expireAt.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture)], key, true, cancellationToken);
+    public ValueTask<RedisValue> GetExAsync(string key, DateTimeOffset expireAt, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["GETEX", key, "EXAT", expireAt.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture)], key, true, cancellationToken);
 
     /// <summary>GETEX … PXAT（Unix 毫秒）。</summary>
-    public async ValueTask<RedisValue> GetExAsync(string key, long expireAtUnixMilliseconds, CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["GETEX", key, "PXAT", expireAtUnixMilliseconds.ToString(CultureInfo.InvariantCulture)], key, true, cancellationToken);
+    public ValueTask<RedisValue> GetExAsync(string key, long expireAtUnixMilliseconds, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["GETEX", key, "PXAT", expireAtUnixMilliseconds.ToString(CultureInfo.InvariantCulture)], key, true, cancellationToken);
 
     /// <summary>COPY 到指定 db（集群不支持跨 db）。</summary>
-    public async ValueTask<bool> CopyAsync(string source, string destination, int database, bool replace = false, CancellationToken cancellationToken = default)
+    public ValueTask<bool> CopyAsync(string source, string destination, int database, bool replace = false, CancellationToken cancellationToken = default)
     {
         var args = StackArgs.Of<string>(
             "COPY",
@@ -174,26 +174,26 @@ public sealed partial class QuickRedisClient
             args.Add("REPLACE");
         }
 
-        return (await ExecuteSpanAsync(args.Written, source, true, cancellationToken)).ToBoolean();
+        return ExecuteSpanBooleanAsync(args.Written, source, true, cancellationToken);
     }
 
     // ---- OBJECT / MEMORY ------------------------------------------------------------------
 
     /// <summary>OBJECT ENCODING：内部编码（如 listpack/quicklist/skiplist）。</summary>
-    public async ValueTask<RedisValue> ObjectEncodingAsync(string key, CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["OBJECT", "ENCODING", key], key, cancellationToken: cancellationToken);
+    public ValueTask<RedisValue> ObjectEncodingAsync(string key, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["OBJECT", "ENCODING", key], key, cancellationToken: cancellationToken);
 
     /// <summary>OBJECT IDLETIME：空闲秒数。</summary>
-    public async ValueTask<long> ObjectIdleTimeAsync(string key, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["OBJECT", "IDLETIME", key], key, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> ObjectIdleTimeAsync(string key, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["OBJECT", "IDLETIME", key], key, cancellationToken: cancellationToken);
 
     /// <summary>OBJECT REFCOUNT：引用计数。</summary>
-    public async ValueTask<long> ObjectRefCountAsync(string key, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["OBJECT", "REFCOUNT", key], key, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> ObjectRefCountAsync(string key, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["OBJECT", "REFCOUNT", key], key, cancellationToken: cancellationToken);
 
     /// <summary>OBJECT FREQ：LFU 访问频次（需 maxmemory-policy 为 LFU）。</summary>
-    public async ValueTask<long> ObjectFreqAsync(string key, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["OBJECT", "FREQ", key], key, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> ObjectFreqAsync(string key, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["OBJECT", "FREQ", key], key, cancellationToken: cancellationToken);
 
     /// <summary>MEMORY USAGE：键占用字节数（samples 控制嵌套类型抽样精度）。</summary>
     public async ValueTask<long?> MemoryUsageAsync(string key, long? samples = null, CancellationToken cancellationToken = default)
@@ -206,8 +206,8 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>MEMORY DOCTOR：内存问题诊断文本。</summary>
-    public async ValueTask<RedisValue> MemoryDoctorAsync(CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["MEMORY", "DOCTOR"], string.Empty, cancellationToken: cancellationToken);
+    public ValueTask<RedisValue> MemoryDoctorAsync(CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["MEMORY", "DOCTOR"], string.Empty, cancellationToken: cancellationToken);
 
     /// <summary>MEMORY STATS：内存统计（扁平 map 数组）。</summary>
     public ValueTask<RedisResult> MemoryStatsAsync(CancellationToken cancellationToken = default) =>
@@ -243,7 +243,7 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>SORT … STORE：排序结果写入 destination，返回元素数。</summary>
-    public async ValueTask<long> SortStoreAsync(
+    public ValueTask<long> SortStoreAsync(
         string key,
         string destination,
         string? by = null,
@@ -253,16 +253,16 @@ public sealed partial class QuickRedisClient
         bool alpha = false,
         bool desc = false,
         CancellationToken cancellationToken = default
-    ) => (await ExecuteResultAsync(
+    ) => ExecuteScalarInt64Async(
         BuildSortArgs("SORT", key, by, get, offset, count, alpha, desc, destination),
         key,
         true,
-        false,
-        cancellationToken)).AsValue().ToInt64();
+        cancellationToken
+    );
 
     /// <summary>PTTL：剩余毫秒（-1 无过期，-2 键不存在）。</summary>
-    public async ValueTask<long> PTtlAsync(string key, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["PTTL", key], key, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> PTtlAsync(string key, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["PTTL", key], key, cancellationToken: cancellationToken);
 
     /// <summary>SORT_RO（Redis 7.0+）：只读版 SORT，不支持 STORE。</summary>
     public async ValueTask<RedisValue[]> SortRoAsync(
@@ -287,8 +287,8 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>LCS：最长公共子序列（Redis 7.0+），返回子序列字符串。</summary>
-    public async ValueTask<RedisValue> LcsAsync(string key1, string key2, CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["LCS", key1, key2], key1, cancellationToken: cancellationToken);
+    public ValueTask<RedisValue> LcsAsync(string key1, string key2, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["LCS", key1, key2], key1, cancellationToken: cancellationToken);
 
     /// <summary>LCS IDX：返回匹配区间结构（Redis 7.0+）。</summary>
     public ValueTask<RedisResult> LcsIdxAsync(string key1, string key2, long? minMatchLen = null, bool withMatchLen = false, CancellationToken cancellationToken = default)
@@ -323,16 +323,17 @@ public sealed partial class QuickRedisClient
             cancellationToken)).AsValue().ToInt64();
 
     /// <summary>FLUSHALL：清空所有库；async=true 后台回收。</summary>
-    public async ValueTask<bool> FlushAllAsync(bool async = false, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(async ? ["FLUSHALL", "ASYNC"] : ["FLUSHALL"], string.Empty, true, cancellationToken)).ToBoolean();
+    public ValueTask<bool> FlushAllAsync(bool async = false, CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(async ? ["FLUSHALL", "ASYNC"] : ["FLUSHALL"], string.Empty, true, cancellationToken);
 
     /// <summary>SWAPDB：交换两个库。</summary>
-    public async ValueTask<bool> SwapDbAsync(int database1, int database2, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(
+    public ValueTask<bool> SwapDbAsync(int database1, int database2, CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(
             ["SWAPDB", database1.ToString(CultureInfo.InvariantCulture), database2.ToString(CultureInfo.InvariantCulture)],
             string.Empty,
             true,
-            cancellationToken)).ToBoolean();
+            cancellationToken
+        );
 
     internal static string[] BuildSortArgs(
         string command,

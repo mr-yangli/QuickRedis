@@ -8,24 +8,24 @@ public sealed partial class QuickRedisClient
     // ---- List --------------------------------------------------------------------------
 
     /// <summary>LPUSH：左端入列，返回新长度</summary>
-    public async ValueTask<long> LPushAsync(string key, params string[] values) =>
-        (await ExecuteAsync(["LPUSH", key, .. values], key, true)).ToInt64();
+    public ValueTask<long> LPushAsync(string key, params string[] values) =>
+        ExecuteScalarInt64Async(["LPUSH", key, .. values], key, true);
 
     /// <summary>RPUSH：右端入列，返回新长度</summary>
-    public async ValueTask<long> RPushAsync(string key, params string[] values) =>
-        (await ExecuteAsync(["RPUSH", key, .. values], key, true)).ToInt64();
+    public ValueTask<long> RPushAsync(string key, params string[] values) =>
+        ExecuteScalarInt64Async(["RPUSH", key, .. values], key, true);
 
     /// <summary>LPOP：左端弹出</summary>
-    public async ValueTask<RedisValue> LPopAsync(string key, CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["LPOP", key], key, true, cancellationToken);
+    public ValueTask<RedisValue> LPopAsync(string key, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["LPOP", key], key, true, cancellationToken);
 
     /// <summary>RPOP：右端弹出</summary>
-    public async ValueTask<RedisValue> RPopAsync(string key, CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["RPOP", key], key, true, cancellationToken);
+    public ValueTask<RedisValue> RPopAsync(string key, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["RPOP", key], key, true, cancellationToken);
 
     /// <summary>LLEN：列表长度</summary>
-    public async ValueTask<long> LLenAsync(string key, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["LLEN", key], key, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> LLenAsync(string key, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["LLEN", key], key, cancellationToken: cancellationToken);
 
     /// <summary>LRANGE：按下标区间取元素</summary>
     public async ValueTask<RedisValue[]> LRangeAsync(string key, long start, long stop, CancellationToken cancellationToken = default)
@@ -39,45 +39,45 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>LINDEX：按下标取元素（支持负下标）</summary>
-    public async ValueTask<RedisValue> LIndexAsync(string key, long index, CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["LINDEX", key, index.ToString(CultureInfo.InvariantCulture)], key, cancellationToken: cancellationToken);
+    public ValueTask<RedisValue> LIndexAsync(string key, long index, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["LINDEX", key, index.ToString(CultureInfo.InvariantCulture)], key, cancellationToken: cancellationToken);
 
     /// <summary>LREM：按值删除元素，count 控制方向与数量</summary>
-    public async ValueTask<long> LRemAsync(string key, long count, string value, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(
+    public ValueTask<long> LRemAsync(string key, long count, string value, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(
             ["LREM", key, count.ToString(CultureInfo.InvariantCulture), value],
             key,
             true,
             cancellationToken
-        )).ToInt64();
+        );
 
     /// <summary>LSET：按下标覆写元素</summary>
-    public async ValueTask<bool> LSetAsync(string key, long index, string value, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(
+    public ValueTask<bool> LSetAsync(string key, long index, string value, CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(
             ["LSET", key, index.ToString(CultureInfo.InvariantCulture), value],
             key,
             true,
             cancellationToken
-        )).AsSpan.SequenceEqual("OK"u8);
+        );
 
     /// <summary>LTRIM：裁剪到指定区间</summary>
-    public async ValueTask<bool> LTrimAsync(string key, long start, long stop, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(
+    public ValueTask<bool> LTrimAsync(string key, long start, long stop, CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(
             ["LTRIM", key, start.ToString(CultureInfo.InvariantCulture), stop.ToString(CultureInfo.InvariantCulture)],
             key,
             true,
             cancellationToken
-        )).ToBoolean();
+        );
 
     // ---- Set ---------------------------------------------------------------------------
 
     /// <summary>SADD：添加成员，返回新增数</summary>
-    public async ValueTask<long> SAddAsync(string key, params string[] members) =>
-        (await ExecuteAsync(["SADD", key, .. members], key, true)).ToInt64();
+    public ValueTask<long> SAddAsync(string key, params string[] members) =>
+        ExecuteScalarInt64Async(["SADD", key, .. members], key, true);
 
     /// <summary>SREM：删除成员，返回删除数</summary>
-    public async ValueTask<long> SRemAsync(string key, params string[] members) =>
-        (await ExecuteAsync(["SREM", key, .. members], key, true)).ToInt64();
+    public ValueTask<long> SRemAsync(string key, params string[] members) =>
+        ExecuteScalarInt64Async(["SREM", key, .. members], key, true);
 
     /// <summary>SMEMBERS：全部成员</summary>
     public async ValueTask<RedisValue[]> SMembersAsync(string key, CancellationToken cancellationToken = default)
@@ -87,16 +87,16 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>SISMEMBER：成员是否存在</summary>
-    public async ValueTask<bool> SIsMemberAsync(string key, string member, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["SISMEMBER", key, member], key, cancellationToken: cancellationToken)).ToBoolean();
+    public ValueTask<bool> SIsMemberAsync(string key, string member, CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(["SISMEMBER", key, member], key, cancellationToken: cancellationToken);
 
     /// <summary>SCARD：成员数</summary>
-    public async ValueTask<long> SCardAsync(string key, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["SCARD", key], key, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> SCardAsync(string key, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["SCARD", key], key, cancellationToken: cancellationToken);
 
     /// <summary>SPOP：随机弹出成员</summary>
-    public async ValueTask<RedisValue> SPopAsync(string key, CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["SPOP", key], key, true, cancellationToken);
+    public ValueTask<RedisValue> SPopAsync(string key, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["SPOP", key], key, true, cancellationToken);
 
     /// <summary>SRANDMEMBER：随机取成员（不删除）</summary>
     public async ValueTask<RedisValue[]> SRandMemberAsync(string key, int count, CancellationToken cancellationToken = default)
@@ -148,23 +148,25 @@ public sealed partial class QuickRedisClient
     // ---- Sorted Set ---------------------------------------------------------------------
 
     /// <summary>ZADD：添加/更新成员分数，返回新增数</summary>
-    public async ValueTask<long> ZAddAsync(string key, IEnumerable<KeyValuePair<double, string>> members, CancellationToken cancellationToken = default)
+    public ValueTask<long> ZAddAsync(string key, IEnumerable<KeyValuePair<double, string>> members, CancellationToken cancellationToken = default)
     {
         string[] arguments = ZAddArguments(key, members, ZAddFlags.None, out int header);
-        return arguments.Length == header ? 0 : (await ExecuteAsync(arguments, key, true, cancellationToken)).ToInt64();
+        return arguments.Length == header
+            ? new ValueTask<long>(0)
+            : ExecuteScalarInt64Async(arguments, key, true, cancellationToken);
     }
 
     /// <summary>ZREM：删除成员，返回删除数</summary>
-    public async ValueTask<long> ZRemAsync(string key, params string[] members) =>
-        (await ExecuteAsync(["ZREM", key, .. members], key, true)).ToInt64();
+    public ValueTask<long> ZRemAsync(string key, params string[] members) =>
+        ExecuteScalarInt64Async(["ZREM", key, .. members], key, true);
 
     /// <summary>ZSCORE：取成员分数</summary>
-    public async ValueTask<RedisValue> ZScoreAsync(string key, string member, CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["ZSCORE", key, member], key, cancellationToken: cancellationToken);
+    public ValueTask<RedisValue> ZScoreAsync(string key, string member, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["ZSCORE", key, member], key, cancellationToken: cancellationToken);
 
     /// <summary>ZCARD：成员数</summary>
-    public async ValueTask<long> ZCardAsync(string key, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["ZCARD", key], key, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> ZCardAsync(string key, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["ZCARD", key], key, cancellationToken: cancellationToken);
 
     /// <summary>ZRANGE：按排名区间取成员</summary>
     public async ValueTask<RedisValue[]> ZRangeAsync(string key, long start, long stop, bool withScores = false, CancellationToken cancellationToken = default)
@@ -194,8 +196,8 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>ZINCRBY：累加成员分数并返回新分数</summary>
-    public async ValueTask<RedisValue> ZIncrByAsync(string key, double increment, string member, CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(
+    public ValueTask<RedisValue> ZIncrByAsync(string key, double increment, string member, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(
             ["ZINCRBY", key, increment.ToString("R", CultureInfo.InvariantCulture), member],
             key,
             true,
@@ -205,20 +207,20 @@ public sealed partial class QuickRedisClient
     // ---- List 补充 -----------------------------------------------------------------------
 
     /// <summary>LINSERT：在基准元素前/后插入</summary>
-    public async ValueTask<long> LInsertAsync(string key, bool before, string pivot, string value, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["LINSERT", key, before ? "BEFORE" : "AFTER", pivot, value], key, true, cancellationToken)).ToInt64();
+    public ValueTask<long> LInsertAsync(string key, bool before, string pivot, string value, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["LINSERT", key, before ? "BEFORE" : "AFTER", pivot, value], key, true, cancellationToken);
 
     /// <summary>LPUSHX：键存在时才左端入列</summary>
-    public async ValueTask<long> LPushXAsync(string key, params string[] values) =>
-        (await ExecuteAsync(["LPUSHX", key, .. values], key, true)).ToInt64();
+    public ValueTask<long> LPushXAsync(string key, params string[] values) =>
+        ExecuteScalarInt64Async(["LPUSHX", key, .. values], key, true);
 
     /// <summary>RPUSHX：键存在时才右端入列</summary>
-    public async ValueTask<long> RPushXAsync(string key, params string[] values) =>
-        (await ExecuteAsync(["RPUSHX", key, .. values], key, true)).ToInt64();
+    public ValueTask<long> RPushXAsync(string key, params string[] values) =>
+        ExecuteScalarInt64Async(["RPUSHX", key, .. values], key, true);
 
     /// <summary>LMOVE（6.2+）：在两列表之间原子搬运一个元素</summary>
-    public async ValueTask<RedisValue> LMoveAsync(string source, string destination, RedisListSide from, RedisListSide to, CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(
+    public ValueTask<RedisValue> LMoveAsync(string source, string destination, RedisListSide from, RedisListSide to, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(
             ["LMOVE", source, destination, from == RedisListSide.Left ? "LEFT" : "RIGHT", to == RedisListSide.Left ? "LEFT" : "RIGHT"],
             source,
             true,
@@ -226,8 +228,8 @@ public sealed partial class QuickRedisClient
         );
 
     /// <summary>RPOPLPUSH：右端弹出并左端压入目标列表</summary>
-    public async ValueTask<RedisValue> RPopLPushAsync(string source, string destination, CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["RPOPLPUSH", source, destination], source, true, cancellationToken);
+    public ValueTask<RedisValue> RPopLPushAsync(string source, string destination, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["RPOPLPUSH", source, destination], source, true, cancellationToken);
 
     /// <summary>
     /// 元素首次出现的位置；不存在返回 null。rank 为负从尾部查起。
@@ -295,31 +297,31 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>SMOVE：在两集合间原子移动成员</summary>
-    public async ValueTask<bool> SMoveAsync(string source, string destination, string member, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["SMOVE", source, destination, member], source, true, cancellationToken)).ToBoolean();
+    public ValueTask<bool> SMoveAsync(string source, string destination, string member, CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(["SMOVE", source, destination, member], source, true, cancellationToken);
 
     /// <summary>SUNIONSTORE：并集写入目标键</summary>
-    public async ValueTask<long> SUnionStoreAsync(string destination, params string[] keys) =>
-        (await ExecuteAsync(["SUNIONSTORE", destination, .. keys], destination, true)).ToInt64();
+    public ValueTask<long> SUnionStoreAsync(string destination, params string[] keys) =>
+        ExecuteScalarInt64Async(["SUNIONSTORE", destination, .. keys], destination, true);
 
     /// <summary>SINTERSTORE：交集写入目标键</summary>
-    public async ValueTask<long> SInterStoreAsync(string destination, params string[] keys) =>
-        (await ExecuteAsync(["SINTERSTORE", destination, .. keys], destination, true)).ToInt64();
+    public ValueTask<long> SInterStoreAsync(string destination, params string[] keys) =>
+        ExecuteScalarInt64Async(["SINTERSTORE", destination, .. keys], destination, true);
 
     /// <summary>SDIFFSTORE：差集写入目标键</summary>
-    public async ValueTask<long> SDiffStoreAsync(string destination, params string[] keys) =>
-        (await ExecuteAsync(["SDIFFSTORE", destination, .. keys], destination, true)).ToInt64();
+    public ValueTask<long> SDiffStoreAsync(string destination, params string[] keys) =>
+        ExecuteScalarInt64Async(["SDIFFSTORE", destination, .. keys], destination, true);
 
     /// <summary>SINTERCARD（7.0+）：交集基数，可限量</summary>
-    public async ValueTask<long> SInterCardAsync(IEnumerable<string> keys, long? limit = null, CancellationToken cancellationToken = default)
+    public ValueTask<long> SInterCardAsync(IEnumerable<string> keys, long? limit = null, CancellationToken cancellationToken = default)
     {
         string[] keyArray = keys.ToArray();
         if (keyArray.Length == 0)
         {
-            throw new ArgumentException("至少需要一个 key", nameof(keys));
+            return ValueTask.FromException<long>(new ArgumentException("至少需要一个 key", nameof(keys)));
         }
 
-        return (await ExecuteAsync(
+        return ExecuteScalarInt64Async(
             Concat(
                 keyArray,
                 limit.HasValue ? ["LIMIT", limit.Value.ToString(CultureInfo.InvariantCulture)] : [],
@@ -328,7 +330,7 @@ public sealed partial class QuickRedisClient
             ),
             keyArray[0],
             cancellationToken: cancellationToken
-        )).ToInt64();
+        );
     }
 
     /// <summary>SSCAN：增量遍历集合成员</summary>
@@ -341,8 +343,8 @@ public sealed partial class QuickRedisClient
     // ---- Sorted Set 补充 ------------------------------------------------------------------
 
     /// <summary>ZCOUNT：分数区间内成员数</summary>
-    public async ValueTask<long> ZCountAsync(string key, string min, string max, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["ZCOUNT", key, min, max], key, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> ZCountAsync(string key, string min, string max, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["ZCOUNT", key, min, max], key, cancellationToken: cancellationToken);
 
     /// <summary>
     /// 按分数区间取成员；min/max 支持 "-inf"/"+inf" 与开区间 "(1.5"。LIMIT 需同时给 offset 与 count。
@@ -379,17 +381,17 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>ZREMRANGEBYSCORE：按分数区间删除</summary>
-    public async ValueTask<long> ZRemRangeByScoreAsync(string key, string min, string max, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["ZREMRANGEBYSCORE", key, min, max], key, true, cancellationToken)).ToInt64();
+    public ValueTask<long> ZRemRangeByScoreAsync(string key, string min, string max, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["ZREMRANGEBYSCORE", key, min, max], key, true, cancellationToken);
 
     /// <summary>ZREMRANGEBYRANK：按排名区间删除</summary>
-    public async ValueTask<long> ZRemRangeByRankAsync(string key, long start, long stop, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(
+    public ValueTask<long> ZRemRangeByRankAsync(string key, long start, long stop, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(
             ["ZREMRANGEBYRANK", key, start.ToString(CultureInfo.InvariantCulture), stop.ToString(CultureInfo.InvariantCulture)],
             key,
             true,
             cancellationToken
-        )).ToInt64();
+        );
 
     /// <summary>
     /// 弹出分数最小的成员，返回 成员/分数 交替的扁平数组。
@@ -448,7 +450,7 @@ public sealed partial class QuickRedisClient
     public ValueTask<long> ZInterStoreAsync(string destination, IReadOnlyList<string> keys, IReadOnlyList<double>? weights = null, string? aggregate = null, CancellationToken cancellationToken = default) =>
         ZStoreAsync("ZINTERSTORE", destination, keys, weights, aggregate, cancellationToken);
 
-    private async ValueTask<long> ZStoreAsync(string command, string destination, IReadOnlyList<string> keys, IReadOnlyList<double>? weights, string? aggregate, CancellationToken cancellationToken)
+    private ValueTask<long> ZStoreAsync(string command, string destination, IReadOnlyList<string> keys, IReadOnlyList<double>? weights, string? aggregate, CancellationToken cancellationToken)
     {
         if (keys.Count == 0)
         {
@@ -460,12 +462,12 @@ public sealed partial class QuickRedisClient
             throw new ArgumentException("weights 数量必须与 keys 一致", nameof(weights));
         }
 
-        return (await ExecuteAsync(
+        return ExecuteScalarInt64Async(
             ZSetOpArguments(command, destination, keys, weights, aggregate, withScores: false),
             destination,
             true,
             cancellationToken
-        )).ToInt64();
+        );
     }
 
     /// <summary>

@@ -219,8 +219,8 @@ public sealed partial class QuickRedisClient
         ExecuteResultAsync(["CLUSTER", "SHARDS"], string.Empty, false, false, cancellationToken);
 
     /// <summary>CLUSTER KEYSLOT：键所属槽（服务器真值，可用于校验客户端槽位计算）。</summary>
-    public async ValueTask<long> ClusterKeySlotAsync(string key, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["CLUSTER", "KEYSLOT", key], key, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> ClusterKeySlotAsync(string key, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["CLUSTER", "KEYSLOT", key], key, cancellationToken: cancellationToken);
 
     /// <summary>CLUSTER COUNTKEYSINSLOT：按槽路由到持有该槽的节点（该命令是节点本地的，随机节点只会返回它自己的份额）。</summary>
     public async ValueTask<long> ClusterCountKeysInSlotAsync(int slot, CancellationToken cancellationToken = default) =>
@@ -246,16 +246,16 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>CLUSTER MYID：本节点 ID。</summary>
-    public async ValueTask<RedisValue> ClusterMyIdAsync(CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["CLUSTER", "MYID"], string.Empty, cancellationToken: cancellationToken);
+    public ValueTask<RedisValue> ClusterMyIdAsync(CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["CLUSTER", "MYID"], string.Empty, cancellationToken: cancellationToken);
 
     // ---- 分片 Pub/Sub（Redis 7.0+）----------------------------------------------------------
     // 分片频道按槽路由到持有该槽的节点，因此 SPUBLISH 必须带 key 定槽；
     // SSUBSCRIBE 需要常驻连接且订阅者要按槽分布，属订阅者改造，暂只提供发布与查询。
 
     /// <summary>SPUBLISH：向分片频道发布，返回接收者数（按 channel 定槽）。</summary>
-    public async ValueTask<long> SPublishAsync(string channel, string message, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["SPUBLISH", channel, message], channel, true, cancellationToken)).ToInt64();
+    public ValueTask<long> SPublishAsync(string channel, string message, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["SPUBLISH", channel, message], channel, true, cancellationToken);
 
     /// <summary>PUBSUB SHARDCHANNELS：列出活跃分片频道。</summary>
     public async ValueTask<RedisValue[]> PubSubShardChannelsAsync(string? pattern = null, CancellationToken cancellationToken = default)
@@ -270,6 +270,6 @@ public sealed partial class QuickRedisClient
         ExecuteResultAsync(["PUBSUB", "SHARDNUMSUB", .. channels], string.Empty, false, false, cancellationToken);
 
     /// <summary>PUBSUB NUMPAT：活跃模式订阅数。</summary>
-    public async ValueTask<long> PubSubNumPatAsync(CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["PUBSUB", "NUMPAT"], string.Empty, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> PubSubNumPatAsync(CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["PUBSUB", "NUMPAT"], string.Empty, cancellationToken: cancellationToken);
 }

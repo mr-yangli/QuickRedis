@@ -66,7 +66,9 @@ internal sealed class RedisConnection : IAsyncDisposable
     /// <summary>
     /// 在途命令数（多路复用调度用）。
     /// </summary>
-    public int PendingCount => _pending.Count;
+    private int _pendingCount;
+
+    public int PendingCount => Volatile.Read(ref _pendingCount);
 
     /// <summary>最近一次使用时刻（TickCount64），空闲连接逐出用。</summary>
     internal long LastUsedTicks => Volatile.Read(ref _lastUsedTicks);
@@ -340,29 +342,94 @@ internal sealed class RedisConnection : IAsyncDisposable
         // 门只是防止两个写者同时进 socket。写失败仍由 FailAll 归到所有在途命令，本条命令拿到同一个错误。
         // 实测（同机 BDN，40 迭代，未被触碰的同步行作对照）：GetAsync 50.59 µs/1116 B → 45.42 µs/1016 B，
         // PingAsync −10%/−9%，32 并发 −2.3%/−10%；对照组 SyncGet/SyncSet 只漂 1–3%。
+        TryDrainInline(inline);
+        return pending.WaitAsync(cancellationToken);
+    }
+
+    public ValueTask<RedisValue> SendMultiplexedValueAsync(string[] arguments, CancellationToken cancellationToken = default)
+    {
+        (PendingCommand pending, bool inline) = EnqueueEncoded(arguments);
+        return SendAndAwaitValueAsync(pending, inline, cancellationToken);
+    }
+
+    public ValueTask<RedisValue> SendMultiplexedValueAsync(RedisValueInput[] arguments, CancellationToken cancellationToken = default)
+    {
+        (PendingCommand pending, bool inline) = EnqueueEncoded(arguments);
+        return SendAndAwaitValueAsync(pending, inline, cancellationToken);
+    }
+
+    public ValueTask<long> SendMultiplexedInt64Async(string[] arguments, CancellationToken cancellationToken = default)
+    {
+        (PendingCommand pending, bool inline) = EnqueueEncoded(arguments);
+        return SendAndAwaitInt64Async(pending, inline, cancellationToken);
+    }
+
+    public ValueTask<long> SendMultiplexedInt64Async(RedisValueInput[] arguments, CancellationToken cancellationToken = default)
+    {
+        (PendingCommand pending, bool inline) = EnqueueEncoded(arguments);
+        return SendAndAwaitInt64Async(pending, inline, cancellationToken);
+    }
+
+    public ValueTask<bool> SendMultiplexedBooleanAsync(string[] arguments, CancellationToken cancellationToken = default)
+    {
+        (PendingCommand pending, bool inline) = EnqueueEncoded(arguments);
+        return SendAndAwaitBooleanAsync(pending, inline, cancellationToken);
+    }
+
+    public ValueTask<bool> SendMultiplexedBooleanAsync(RedisValueInput[] arguments, CancellationToken cancellationToken = default)
+    {
+        (PendingCommand pending, bool inline) = EnqueueEncoded(arguments);
+        return SendAndAwaitBooleanAsync(pending, inline, cancellationToken);
+    }
+
+    private ValueTask<long> SendAndAwaitInt64Async(PendingCommand pending, bool inline, CancellationToken cancellationToken)
+    {
+        TryDrainInline(inline);
+        return pending.WaitInt64Async(cancellationToken);
+    }
+
+    private ValueTask<bool> SendAndAwaitBooleanAsync(PendingCommand pending, bool inline, CancellationToken cancellationToken)
+    {
+        TryDrainInline(inline);
+        return pending.WaitBooleanAsync(cancellationToken);
+    }
+
+    private ValueTask<RedisValue> SendAndAwaitValueAsync(
+        PendingCommand pending,
+        bool inline,
+        CancellationToken cancellationToken
+    )
+    {
+        TryDrainInline(inline);
+        return pending.WaitValueAsync(cancellationToken);
+    }
+
+    /// <summary>空闲时由调用方抢到写门直接刷出，不 await 写完成（回复由读循环按序交付）。</summary>
+    private bool TryDrainInline(bool inline)
+    {
         if (!inline || !_writeGate.Wait(0))
         {
             SignalFlush();
-            return pending.WaitAsync(cancellationToken);
+            return false;
         }
 
-        _ = DrainInlineAsync();
-        return pending.WaitAsync(cancellationToken);
+        _ = DrainInlineFireAndForgetAsync();
+        return true;
+    }
 
-        async ValueTask DrainInlineAsync()
+    private async ValueTask DrainInlineFireAndForgetAsync()
+    {
+        try
         {
-            try
-            {
-                await DrainAndWriteAsync();
-            }
-            catch (Exception ex)
-            {
-                FailAll(ex);
-            }
-            finally
-            {
-                _writeGate.Release();
-            }
+            await DrainAndWriteAsync();
+        }
+        catch (Exception ex)
+        {
+            FailAll(ex);
+        }
+        finally
+        {
+            _writeGate.Release();
         }
     }
 
@@ -382,7 +449,7 @@ internal sealed class RedisConnection : IAsyncDisposable
         lock (_enqueueLock)
         {
             ThrowIfFaulted();
-            bool idle = _pending.Count == 0;
+            bool idle = PendingCount == 0;
             UpdateBurstScore(idle);
             inline = idle;
             // 批量段直写 _unsent：先冲刷 accum，保住与 _pending 一致的线上序。
@@ -392,6 +459,7 @@ internal sealed class RedisConnection : IAsyncDisposable
                 var pending = PendingCommand.Lease();
                 pendings[i] = pending;
                 _pending.Enqueue(pending);
+                Interlocked.Increment(ref _pendingCount);
                 _unsent.Enqueue(new WriteSegment(commands[i], commands[i].Length, pooled: false));
             }
 
@@ -421,13 +489,14 @@ internal sealed class RedisConnection : IAsyncDisposable
         {
             ThrowIfFaulted();
             Touch();
-            bool idle = _pending.Count == 0;
+            bool idle = PendingCount == 0;
             UpdateBurstScore(idle);
             // 空闲且近期无积压：调用方直写（单发延迟关键路径，无写循环唤醒）；
             // 并发在途或突发余温未退：交给写循环合并，避免每批首条命令单独写一次。
             inline = idle && _burstScore == 0;
             pending = PendingCommand.Lease();
             _pending.Enqueue(pending);
+            Interlocked.Increment(ref _pendingCount);
             NudgeWatchdog();
             try
             {
@@ -459,11 +528,12 @@ internal sealed class RedisConnection : IAsyncDisposable
         {
             ThrowIfFaulted();
             Touch();
-            bool idle = _pending.Count == 0;
+            bool idle = PendingCount == 0;
             UpdateBurstScore(idle);
             inline = idle && _burstScore == 0;
             pending = PendingCommand.Lease();
             _pending.Enqueue(pending);
+            Interlocked.Increment(ref _pendingCount);
             NudgeWatchdog();
             try
             {
@@ -500,11 +570,12 @@ internal sealed class RedisConnection : IAsyncDisposable
         {
             ThrowIfFaulted();
             Touch();
-            bool idle = _pending.Count == 0;
+            bool idle = PendingCount == 0;
             UpdateBurstScore(idle);
             inline = idle && _burstScore == 0;
             pending = PendingCommand.Lease();
             _pending.Enqueue(pending);
+            Interlocked.Increment(ref _pendingCount);
             NudgeWatchdog();
             try
             {
@@ -910,6 +981,7 @@ internal sealed class RedisConnection : IAsyncDisposable
                     throw new InvalidDataException("Redis 回复与在途命令不匹配");
                 }
 
+                Interlocked.Decrement(ref _pendingCount);
                 if (result.IsError)
                 {
                     pending.TrySetException(new RedisServerException(result.ErrorMessage!));
@@ -944,6 +1016,7 @@ internal sealed class RedisConnection : IAsyncDisposable
         {
             while (_pending.TryDequeue(out PendingCommand? pending))
             {
+                Interlocked.Decrement(ref _pendingCount);
                 failed.Add(pending);
             }
 
@@ -1567,7 +1640,8 @@ internal sealed class RedisConnection : IAsyncDisposable
     /// <see cref="IValueTaskSource{RedisResult}.GetResult"/> 之后；代际号保证迟到的取消回调
     /// 不会毒化已复用的新租约。
     /// </summary>
-    internal sealed class PendingCommand : IValueTaskSource<RedisResult>
+    internal sealed class PendingCommand : IValueTaskSource<RedisResult>, IValueTaskSource<RedisValue>,
+        IValueTaskSource<long>, IValueTaskSource<bool>
     {
         // 租出在调用方线程、归还常在读循环/续体线程：ConcurrentBag 的线程本地段在这种跨线程租还下
         // 容易落到偷取路径；小锁 + 全局栈让最近归还的对象立刻可复用（依然保持 LIFO 热缓存），
@@ -1581,6 +1655,8 @@ internal sealed class RedisConnection : IAsyncDisposable
         private int _completed;
         private bool _canceled;
         private int _generation;
+        private int _waitGeneration;
+        private bool _deferPoolReturn;
         private long _enqueuedAtTicks;
 
         /// <summary>入队时刻（TickCount64），多路复用看门狗据此判定命令响应超时。</summary>
@@ -1588,31 +1664,74 @@ internal sealed class RedisConnection : IAsyncDisposable
 
         public ValueTask<RedisResult> WaitAsync(CancellationToken cancellationToken)
         {
-            int generation = _generation;
             ValueTask<RedisResult> task = new(this, _core.Version);
-            return cancellationToken.CanBeCanceled
-                ? WaitWithCancellationAsync(task, cancellationToken, generation)
-                : task;
+            return PrepareWait(task, cancellationToken);
         }
 
+        /// <summary>标量投影版等待：把 AsValue 并入完成源的 GetResult，调用方少挂一层续体。</summary>
+        public ValueTask<RedisValue> WaitValueAsync(CancellationToken cancellationToken)
+        {
+            ValueTask<RedisValue> task = new(this, _core.Version);
+            return PrepareWait(task, cancellationToken);
+        }
+
+        /// <summary>整数投影：把 ToInt64 并入完成源的 GetResult。</summary>
+        public ValueTask<long> WaitInt64Async(CancellationToken cancellationToken)
+        {
+            ValueTask<long> task = new(this, _core.Version);
+            return PrepareWait(task, cancellationToken);
+        }
+
+        /// <summary>布尔投影：把 ToBoolean 并入完成源的 GetResult。</summary>
+        public ValueTask<bool> WaitBooleanAsync(CancellationToken cancellationToken)
+        {
+            ValueTask<bool> task = new(this, _core.Version);
+            return PrepareWait(task, cancellationToken);
+        }
+
+        private ValueTask<T> PrepareWait<T>(ValueTask<T> task, CancellationToken cancellationToken)
+        {
+            if (!cancellationToken.CanBeCanceled)
+            {
+                return task;
+            }
+
+            _deferPoolReturn = true;
+            Volatile.Write(ref _waitGeneration, _generation);
+            return WaitWithCancellationAsync(task, cancellationToken);
+        }
+
+        /// <summary>
+        /// 可取消等待的唯一实现，四项时序约束缺一不可：
+        /// 1) _waitGeneration 在注册前写好，迟到的旧代际回调会被 TrySetCanceled 拒绝；
+        /// 2) _deferPoolReturn 让 GetResultCore 不提前回池，归还推迟到本方法 finally；
+        /// 3) finally 在 using 释放取消注册之后才 ReturnToPool，迟到回调不可能碰到新租约；
+        /// 4) Register 自身抛错时 _completed 仍为 0，命令还在队列里，绝不能提前回池复用。
+        /// </summary>
         // 命令真挂起时，这个状态机每个可取消命令都要装箱一次；改用池化构建器把箱子留在池里。
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        private async ValueTask<RedisResult> WaitWithCancellationAsync(
-            ValueTask<RedisResult> task,
-            CancellationToken cancellationToken,
-            int generation
+        private async ValueTask<T> WaitWithCancellationAsync<T>(
+            ValueTask<T> task,
+            CancellationToken cancellationToken
         )
         {
-            // 状态携带租约代际：迟到的取消（对象已归还并被新命令租走）直接失效。
-            using (cancellationToken.Register(static state =>
+            try
             {
-                var (pending, generation) = ((PendingCommand, int))state!;
-                pending.TrySetCanceled(generation);
-            }, (this, generation)))
+                using (cancellationToken.Register(static state => ((PendingCommand)state!).TrySetCanceledForWait(), this))
+                {
+                    return await task;
+                }
+            }
+            finally
             {
-                return await task;
+                if (Volatile.Read(ref _completed) != 0)
+                {
+                    ReturnToPool();
+                }
             }
         }
+
+        private void TrySetCanceledForWait() => TrySetCanceled(Volatile.Read(ref _waitGeneration));
 
         public void TrySetResult(RedisResult result)
         {
@@ -1681,13 +1800,15 @@ internal sealed class RedisConnection : IAsyncDisposable
                 _generation++;
                 _completed = 0;
                 _canceled = false;
+                _waitGeneration = 0;
+                _deferPoolReturn = false;
                 _enqueuedAtTicks = Environment.TickCount64;
                 _core.Reset();
                 _core.RunContinuationsAsynchronously = true;
             }
         }
 
-        RedisResult IValueTaskSource<RedisResult>.GetResult(short token)
+        private RedisResult GetResultCore(short token)
         {
             try
             {
@@ -1696,23 +1817,69 @@ internal sealed class RedisConnection : IAsyncDisposable
             finally
             {
                 // 正常完成（含服务端错误回复）可复用；取消完成的交由 GC。finally 保证异常路径同样归还。
-                // 软上限：满 1024 后新完成的对象不入池，交给 GC 回收。
-                if (!_canceled)
+                // 可取消等待的归还推迟到取消注册释放之后（见 WaitWithCancellationAsync）。
+                if (!_deferPoolReturn)
                 {
-                    lock (PoolLock)
-                    {
-                        if (Pool.Count < MaxPooled)
-                        {
-                            Pool.Push(this);
-                        }
-                    }
+                    ReturnToPool();
                 }
             }
         }
 
+        private void ReturnToPool()
+        {
+            if (_canceled)
+            {
+                return;
+            }
+
+            // 软上限：满 1024 后新完成的对象不入池，交给 GC 回收。
+            lock (PoolLock)
+            {
+                if (Pool.Count < MaxPooled)
+                {
+                    Pool.Push(this);
+                }
+            }
+        }
+
+        RedisResult IValueTaskSource<RedisResult>.GetResult(short token) => GetResultCore(token);
+
         ValueTaskSourceStatus IValueTaskSource<RedisResult>.GetStatus(short token) => _core.GetStatus(token);
 
         void IValueTaskSource<RedisResult>.OnCompleted(
+            Action<object?> continuation,
+            object? state,
+            short token,
+            ValueTaskSourceOnCompletedFlags flags
+        ) => _core.OnCompleted(continuation, state, token, flags);
+
+        RedisValue IValueTaskSource<RedisValue>.GetResult(short token) => GetResultCore(token).AsValue();
+
+        ValueTaskSourceStatus IValueTaskSource<RedisValue>.GetStatus(short token) => _core.GetStatus(token);
+
+        void IValueTaskSource<RedisValue>.OnCompleted(
+            Action<object?> continuation,
+            object? state,
+            short token,
+            ValueTaskSourceOnCompletedFlags flags
+        ) => _core.OnCompleted(continuation, state, token, flags);
+
+        long IValueTaskSource<long>.GetResult(short token) => GetResultCore(token).AsValue().ToInt64();
+
+        ValueTaskSourceStatus IValueTaskSource<long>.GetStatus(short token) => _core.GetStatus(token);
+
+        void IValueTaskSource<long>.OnCompleted(
+            Action<object?> continuation,
+            object? state,
+            short token,
+            ValueTaskSourceOnCompletedFlags flags
+        ) => _core.OnCompleted(continuation, state, token, flags);
+
+        bool IValueTaskSource<bool>.GetResult(short token) => GetResultCore(token).AsValue().ToBoolean();
+
+        ValueTaskSourceStatus IValueTaskSource<bool>.GetStatus(short token) => _core.GetStatus(token);
+
+        void IValueTaskSource<bool>.OnCompleted(
             Action<object?> continuation,
             object? state,
             short token,
@@ -1825,6 +1992,90 @@ internal sealed class RedisConnectionPool : IAsyncDisposable
             ? picked.Result.SendMultiplexedAsync(arguments, cancellationToken)
             : SendAfterPickAsync(picked, arguments, cancellationToken);
     }
+
+    public ValueTask<RedisValue> SendValueAsync(string[] arguments, CancellationToken cancellationToken = default)
+    {
+        ValueTask<RedisConnection> picked = PickSharedAsync(cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? picked.Result.SendMultiplexedValueAsync(arguments, cancellationToken)
+            : SendValueAfterPickAsync(picked, arguments, cancellationToken);
+    }
+
+    public ValueTask<RedisValue> SendValueAsync(RedisValueInput[] arguments, CancellationToken cancellationToken = default)
+    {
+        ValueTask<RedisConnection> picked = PickSharedAsync(cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? picked.Result.SendMultiplexedValueAsync(arguments, cancellationToken)
+            : SendValueAfterPickAsync(picked, arguments, cancellationToken);
+    }
+
+    private static async ValueTask<RedisValue> SendValueAfterPickAsync(
+        ValueTask<RedisConnection> picked,
+        string[] arguments,
+        CancellationToken cancellationToken
+    ) => await (await picked.ConfigureAwait(false)).SendMultiplexedValueAsync(arguments, cancellationToken).ConfigureAwait(false);
+
+    private static async ValueTask<RedisValue> SendValueAfterPickAsync(
+        ValueTask<RedisConnection> picked,
+        RedisValueInput[] arguments,
+        CancellationToken cancellationToken
+    ) => await (await picked.ConfigureAwait(false)).SendMultiplexedValueAsync(arguments, cancellationToken).ConfigureAwait(false);
+
+    public ValueTask<long> SendInt64Async(string[] arguments, CancellationToken cancellationToken = default)
+    {
+        ValueTask<RedisConnection> picked = PickSharedAsync(cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? picked.Result.SendMultiplexedInt64Async(arguments, cancellationToken)
+            : SendInt64AfterPickAsync(picked, arguments, cancellationToken);
+    }
+
+    private static async ValueTask<long> SendInt64AfterPickAsync(
+        ValueTask<RedisConnection> picked,
+        string[] arguments,
+        CancellationToken cancellationToken
+    ) => await (await picked.ConfigureAwait(false)).SendMultiplexedInt64Async(arguments, cancellationToken).ConfigureAwait(false);
+
+    public ValueTask<long> SendInt64Async(RedisValueInput[] arguments, CancellationToken cancellationToken = default)
+    {
+        ValueTask<RedisConnection> picked = PickSharedAsync(cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? picked.Result.SendMultiplexedInt64Async(arguments, cancellationToken)
+            : SendInt64AfterPickAsync(picked, arguments, cancellationToken);
+    }
+
+    private static async ValueTask<long> SendInt64AfterPickAsync(
+        ValueTask<RedisConnection> picked,
+        RedisValueInput[] arguments,
+        CancellationToken cancellationToken
+    ) => await (await picked.ConfigureAwait(false)).SendMultiplexedInt64Async(arguments, cancellationToken).ConfigureAwait(false);
+
+    public ValueTask<bool> SendBooleanAsync(string[] arguments, CancellationToken cancellationToken = default)
+    {
+        ValueTask<RedisConnection> picked = PickSharedAsync(cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? picked.Result.SendMultiplexedBooleanAsync(arguments, cancellationToken)
+            : SendBooleanAfterPickAsync(picked, arguments, cancellationToken);
+    }
+
+    private static async ValueTask<bool> SendBooleanAfterPickAsync(
+        ValueTask<RedisConnection> picked,
+        string[] arguments,
+        CancellationToken cancellationToken
+    ) => await (await picked.ConfigureAwait(false)).SendMultiplexedBooleanAsync(arguments, cancellationToken).ConfigureAwait(false);
+
+    public ValueTask<bool> SendBooleanAsync(RedisValueInput[] arguments, CancellationToken cancellationToken = default)
+    {
+        ValueTask<RedisConnection> picked = PickSharedAsync(cancellationToken);
+        return picked.IsCompletedSuccessfully
+            ? picked.Result.SendMultiplexedBooleanAsync(arguments, cancellationToken)
+            : SendBooleanAfterPickAsync(picked, arguments, cancellationToken);
+    }
+
+    private static async ValueTask<bool> SendBooleanAfterPickAsync(
+        ValueTask<RedisConnection> picked,
+        RedisValueInput[] arguments,
+        CancellationToken cancellationToken
+    ) => await (await picked.ConfigureAwait(false)).SendMultiplexedBooleanAsync(arguments, cancellationToken).ConfigureAwait(false);
 
     private static async ValueTask<RedisResult> SendAfterPickAsync(
         ValueTask<RedisConnection> picked,

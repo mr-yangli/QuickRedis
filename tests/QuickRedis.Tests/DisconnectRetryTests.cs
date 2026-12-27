@@ -28,14 +28,24 @@ public class DisconnectRetryTests
         private readonly int _dropAtCommandIndex;
         private readonly int _malformedAtCommandIndex;
         private readonly int _shortReplyAtCommandIndex;
+        private readonly int _replyDelayMs;
+        private readonly bool _dropAllCommands;
         private readonly CancellationTokenSource _stop = new();
         private int _received;
 
-        public FakeRedis(int dropAtCommandIndex, int malformedAtCommandIndex = -1, int shortReplyAtCommandIndex = -1)
+        public FakeRedis(
+            int dropAtCommandIndex,
+            int malformedAtCommandIndex = -1,
+            int shortReplyAtCommandIndex = -1,
+            int replyDelayMs = 0,
+            bool dropAllCommands = false
+        )
         {
             _dropAtCommandIndex = dropAtCommandIndex;
             _malformedAtCommandIndex = malformedAtCommandIndex;
             _shortReplyAtCommandIndex = shortReplyAtCommandIndex;
+            _replyDelayMs = replyDelayMs;
+            _dropAllCommands = dropAllCommands;
             _listener = new TcpListener(IPAddress.Loopback, 0);
             _listener.Start();
             Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -87,7 +97,7 @@ public class DisconnectRetryTests
 
                     int index = Interlocked.Increment(ref _received);
                     _verbs.Enqueue(command[0].ToUpperInvariant());
-                    if (index == _dropAtCommandIndex)
+                    if (_dropAllCommands || index == _dropAtCommandIndex)
                     {
                         // 关键：命令已被"执行"，但回复永远不到——客户端只能靠策略决定是否重发。
                         client.Close();
@@ -104,6 +114,11 @@ public class DisconnectRetryTests
                     {
                         await stream.WriteAsync(ShortArrayReply, 0, ShortArrayReply.Length);
                         continue;
+                    }
+
+                    if (_replyDelayMs > 0)
+                    {
+                        await Task.Delay(_replyDelayMs);
                     }
 
                     await stream.WriteAsync(OkReply, 0, OkReply.Length);
@@ -335,5 +350,59 @@ public class DisconnectRetryTests
         Assert.Equal("OK", value.ToString());
         Assert.Equal(2, fake.Received);
         Assert.Equal(new[] { "GET", "GET" }, fake.ReceivedVerbs);
+    }
+
+    /// <summary>
+    /// 回归（审查 #1）：热路径首次断连失败已被消费掉一次尝试，冷路径最多只能再发 3 次；
+    /// 旧实现从 4 次尝试重新起算，最坏总尝试次数变成 5 次。
+    /// </summary>
+    [Fact]
+    public async Task disconnect_retry_budget_never_exceeds_four_total_attempts()
+    {
+        using FakeRedis fake = new(dropAtCommandIndex: -1, dropAllCommands: true);
+        await using var client = QuickRedisClient.Standalone(fake.ConnectionString);
+
+        RedisException error = await Assert.ThrowsAsync<RedisException>(async () => await client.GetAsync("k"));
+        Assert.Contains("重试次数已用尽", error.Message, StringComparison.Ordinal);
+        Assert.Equal(4, fake.Received);
+    }
+
+    /// <summary>
+    /// 回归（审查 #2）：并发取消与高频复用交错时，旧租约的取消回调不得毒化后续同连接命令；
+    /// 回池对象若提前复用或代际判断失效，后续命令会误抛 OperationCanceledException 或回复错配。
+    /// </summary>
+    [Fact]
+    public async Task cancelled_waits_do_not_poison_reused_pending_commands()
+    {
+        using FakeRedis fake = new(dropAtCommandIndex: -1, replyDelayMs: 1);
+        await using var client = QuickRedisClient.Standalone(fake.ConnectionString.Replace("maxPoolSize=4", "maxPoolSize=1"));
+
+        int cancelled = 0;
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(worker => Task.Run(async () =>
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                using var cts = new CancellationTokenSource();
+                ValueTask<RedisValue> pending = client.GetAsync($"k:{worker}:{i}", cts.Token);
+                if ((i & 1) == 0)
+                {
+                    cts.Cancel();
+                }
+
+                try
+                {
+                    Assert.Equal("OK", (await pending).ToString());
+                }
+                catch (OperationCanceledException)
+                {
+                    Interlocked.Increment(ref cancelled);
+                }
+
+                // 紧跟在被取消/完成的命令之后复用同一条共享连接，后续无令牌命令必须正常完成。
+                Assert.Equal("OK", (await client.GetAsync($"ok:{worker}:{i}")).ToString());
+            }
+        })));
+
+        Assert.True(cancelled > 0, "至少应有一次等待被取消以覆盖复用路径");
     }
 }

@@ -16,12 +16,12 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>SLOWLOG LEN：慢日志条数。</summary>
-    public async ValueTask<long> SlowLogLenAsync(CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["SLOWLOG", "LEN"], string.Empty, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> SlowLogLenAsync(CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["SLOWLOG", "LEN"], string.Empty, cancellationToken: cancellationToken);
 
     /// <summary>SLOWLOG RESET：清空慢日志。</summary>
-    public async ValueTask<bool> SlowLogResetAsync(CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["SLOWLOG", "RESET"], string.Empty, true, cancellationToken)).ToBoolean();
+    public ValueTask<bool> SlowLogResetAsync(CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(["SLOWLOG", "RESET"], string.Empty, true, cancellationToken);
 
     // ---- ACL（Redis 6.0+）-------------------------------------------------------------------
 
@@ -51,8 +51,8 @@ public sealed partial class QuickRedisClient
     // ---- CLIENT -----------------------------------------------------------------------------
 
     /// <summary>CLIENT LIST：连接列表（文本，每行一个连接）。</summary>
-    public async ValueTask<RedisValue> ClientListAsync(CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["CLIENT", "LIST"], string.Empty, cancellationToken: cancellationToken);
+    public ValueTask<RedisValue> ClientListAsync(CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["CLIENT", "LIST"], string.Empty, cancellationToken: cancellationToken);
 
     /// <summary>
     /// CLIENT ID：本连接 ID。走独占连接——在共享连接池上它只会随机命中某条池化连接，"本连接"无从谈起。
@@ -69,24 +69,25 @@ public sealed partial class QuickRedisClient
         (await ExecuteResultAsync(["CLIENT", "GETREDIR"], string.Empty, false, true, cancellationToken)).AsValue().ToInt64();
 
     /// <summary>CLIENT UNBLOCK：解除某连接的阻塞（timeout=true 按超时处理，否则按错误处理）。</summary>
-    public async ValueTask<bool> ClientUnblockAsync(long clientId, bool timeout = false, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(
+    public ValueTask<bool> ClientUnblockAsync(long clientId, bool timeout = false, CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(
             ["CLIENT", "UNBLOCK", clientId.ToString(CultureInfo.InvariantCulture), timeout ? "TIMEOUT" : "ERROR"],
             string.Empty,
             true,
-            cancellationToken)).ToBoolean();
+            cancellationToken
+        );
 
     // ---- COMMAND / LATENCY ------------------------------------------------------------------
 
     /// <summary>COMMAND COUNT：服务器支持的命令数。</summary>
-    public async ValueTask<long> CommandCountAsync(CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["COMMAND", "COUNT"], string.Empty, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> CommandCountAsync(CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["COMMAND", "COUNT"], string.Empty, cancellationToken: cancellationToken);
 
     /// <summary>COMMAND INFO：命令元信息（嵌套数组）。</summary>
-    public async ValueTask<RedisResult> CommandInfoAsync(IEnumerable<string> commands, CancellationToken cancellationToken = default)
+    public ValueTask<RedisResult> CommandInfoAsync(IEnumerable<string> commands, CancellationToken cancellationToken = default)
     {
         string[] names = commands.ToArray();
-        return await ExecuteResultAsync(["COMMAND", "INFO", .. names], string.Empty, false, false, cancellationToken);
+        return ExecuteResultAsync(["COMMAND", "INFO", .. names], string.Empty, false, false, cancellationToken);
     }
 
     /// <summary>LATENCY LATEST：最新延迟事件（嵌套数组）。</summary>
@@ -98,9 +99,9 @@ public sealed partial class QuickRedisClient
         ExecuteResultAsync(["LATENCY", "HISTORY", eventName], string.Empty, false, false, cancellationToken);
 
     /// <summary>LATENCY RESET：重置延迟统计，返回被重置的事件数。</summary>
-    public async ValueTask<long> LatencyResetAsync(IEnumerable<string>? eventNames = null, CancellationToken cancellationToken = default)
+    public ValueTask<long> LatencyResetAsync(IEnumerable<string>? eventNames = null, CancellationToken cancellationToken = default)
     {
         string[] args = eventNames is null ? ["LATENCY", "RESET"] : ["LATENCY", "RESET", .. eventNames];
-        return (await ExecuteAsync(args, string.Empty, true, cancellationToken)).ToInt64();
+        return ExecuteScalarInt64Async(args, string.Empty, true, cancellationToken);
     }
 }

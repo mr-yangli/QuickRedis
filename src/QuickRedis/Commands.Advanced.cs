@@ -10,7 +10,7 @@ public sealed partial class QuickRedisClient
     // ---- Script -------------------------------------------------------------------------
 
     /// <summary>EVAL：执行 Lua 脚本</summary>
-    public async ValueTask<RedisValue> EvalAsync(
+    public ValueTask<RedisValue> EvalAsync(
         string script,
         IReadOnlyList<string> keys,
         IReadOnlyList<string> arguments,
@@ -18,8 +18,7 @@ public sealed partial class QuickRedisClient
     )
     {
         string key = keys.Count > 0 ? keys[0] : string.Empty;
-        RedisResult result = await ExecuteResultAsync(ScriptArguments("EVAL", script, keys, arguments), key, true, false, cancellationToken);
-        return result.AsValue();
+        return ExecuteAsync(ScriptArguments("EVAL", script, keys, arguments), key, true, cancellationToken);
     }
 
     /// <summary>EVAL：执行 Lua 脚本</summary>
@@ -59,19 +58,16 @@ public sealed partial class QuickRedisClient
         );
 
     /// <summary>EVALSHA：按脚本摘要执行</summary>
-    public async ValueTask<RedisValue> EvalShaAsync(
+    public ValueTask<RedisValue> EvalShaAsync(
         string sha1,
         IReadOnlyList<string> keys,
         IReadOnlyList<string> arguments,
         CancellationToken cancellationToken = default
-    )
-    {
-        return await ExecuteAsync(ScriptArguments("EVALSHA", sha1, keys, arguments), keys.Count > 0 ? keys[0] : string.Empty, true, cancellationToken);
-    }
+    ) => ExecuteAsync(ScriptArguments("EVALSHA", sha1, keys, arguments), keys.Count > 0 ? keys[0] : string.Empty, true, cancellationToken);
 
     /// <summary>SCRIPT LOAD：把脚本载入服务器缓存，返回 sha1</summary>
-    public async ValueTask<RedisValue> ScriptLoadAsync(string script, CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["SCRIPT", "LOAD", script], string.Empty, true, cancellationToken);
+    public ValueTask<RedisValue> ScriptLoadAsync(string script, CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["SCRIPT", "LOAD", script], string.Empty, true, cancellationToken);
 
     /// <summary>SCRIPT EXISTS：查询脚本是否已在缓存</summary>
     public async ValueTask<bool[]> ScriptExistsAsync(params string[] sha1s)
@@ -87,24 +83,24 @@ public sealed partial class QuickRedisClient
     // ---- Server -------------------------------------------------------------------------
 
     /// <summary>PING：连通性探测</summary>
-    public async ValueTask<bool> PingAsync(CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["PING"], string.Empty, cancellationToken: cancellationToken)).AsSpan.SequenceEqual("PONG"u8);
+    public ValueTask<bool> PingAsync(CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(["PING"], string.Empty, cancellationToken: cancellationToken);
 
     /// <summary>INFO：服务器信息（分节返回，节点本地）</summary>
-    public async ValueTask<RedisValue> InfoAsync(string section = "server", CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["INFO", section], string.Empty, cancellationToken: cancellationToken);
+    public ValueTask<RedisValue> InfoAsync(string section = "server", CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["INFO", section], string.Empty, cancellationToken: cancellationToken);
 
     /// <summary>DBSIZE：当前库键数（节点本地）</summary>
-    public async ValueTask<long> DbSizeAsync(CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["DBSIZE"], string.Empty, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> DbSizeAsync(CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["DBSIZE"], string.Empty, cancellationToken: cancellationToken);
 
     /// <summary>CLUSTER INFO：集群状态（节点本地）</summary>
-    public async ValueTask<RedisValue> ClusterInfoAsync(CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["CLUSTER", "INFO"], string.Empty, cancellationToken: cancellationToken);
+    public ValueTask<RedisValue> ClusterInfoAsync(CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["CLUSTER", "INFO"], string.Empty, cancellationToken: cancellationToken);
 
     /// <summary>CLUSTER NODES：节点表</summary>
-    public async ValueTask<RedisValue> ClusterNodesAsync(CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["CLUSTER", "NODES"], string.Empty, cancellationToken: cancellationToken);
+    public ValueTask<RedisValue> ClusterNodesAsync(CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["CLUSTER", "NODES"], string.Empty, cancellationToken: cancellationToken);
 
     /// <summary>
     /// 服务器时间（Unix 秒 + 微秒）。
@@ -131,8 +127,8 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>CONFIG SET：改服务器配置项</summary>
-    public async ValueTask<bool> ConfigSetAsync(string parameter, string value, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["CONFIG", "SET", parameter, value], string.Empty, true, cancellationToken)).ToBoolean();
+    public ValueTask<bool> ConfigSetAsync(string parameter, string value, CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(["CONFIG", "SET", parameter, value], string.Empty, true, cancellationToken);
 
     /// <summary>CLIENT SETNAME：给本连接命名</summary>
     /// <summary>
@@ -151,7 +147,7 @@ public sealed partial class QuickRedisClient
 
         // 先让服务端确认接受，再落地池级覆盖：反过来（先覆盖再发命令）一旦服务端拒绝，
         // 这条坏名字就永久留在 EffectiveEndPoint 上，此后每条新建连接都会在握手阶段失败。
-        bool applied = (await ExecuteAsync(["CLIENT", "SETNAME", name], string.Empty, true, cancellationToken)).ToBoolean();
+        bool applied = await ExecuteScalarBooleanAsync(["CLIENT", "SETNAME", name], string.Empty, true, cancellationToken);
         if (applied)
         {
             _router.SetClientName(name);
@@ -165,39 +161,39 @@ public sealed partial class QuickRedisClient
         (await ExecuteResultAsync(["CLIENT", "GETNAME"], string.Empty, false, true, cancellationToken)).AsValue();
 
     /// <summary>SCRIPT FLUSH：清空脚本缓存</summary>
-    public async ValueTask<bool> ScriptFlushAsync(CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["SCRIPT", "FLUSH"], string.Empty, true, cancellationToken)).ToBoolean();
+    public ValueTask<bool> ScriptFlushAsync(CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(["SCRIPT", "FLUSH"], string.Empty, true, cancellationToken);
 
     // ---- Bitmap / HyperLogLog / Geo / Stream ----------------------------------------------
 
     /// <summary>SETBIT：置指定位，返回旧值</summary>
-    public async ValueTask<bool> SetBitAsync(string key, long offset, bool value, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["SETBIT", key, offset.ToString(CultureInfo.InvariantCulture), value ? "1" : "0"], key, true, cancellationToken)).ToBoolean();
+    public ValueTask<bool> SetBitAsync(string key, long offset, bool value, CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(["SETBIT", key, offset.ToString(CultureInfo.InvariantCulture), value ? "1" : "0"], key, true, cancellationToken);
 
     /// <summary>GETBIT：读取指定位</summary>
-    public async ValueTask<bool> GetBitAsync(string key, long offset, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["GETBIT", key, offset.ToString(CultureInfo.InvariantCulture)], key, cancellationToken: cancellationToken)).ToBoolean();
+    public ValueTask<bool> GetBitAsync(string key, long offset, CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(["GETBIT", key, offset.ToString(CultureInfo.InvariantCulture)], key, cancellationToken: cancellationToken);
 
     /// <summary>BITCOUNT：统计置位的数量，可带区间与位/字节单位</summary>
-    public async ValueTask<long> BitCountAsync(string key, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["BITCOUNT", key], key, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> BitCountAsync(string key, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["BITCOUNT", key], key, cancellationToken: cancellationToken);
 
     /// <summary>BITCOUNT：统计置位的数量，可带区间与位/字节单位</summary>
-    public async ValueTask<long> BitCountAsync(string key, long start, long end, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(
+    public ValueTask<long> BitCountAsync(string key, long start, long end, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(
             ["BITCOUNT", key, start.ToString(CultureInfo.InvariantCulture), end.ToString(CultureInfo.InvariantCulture)],
             key,
             cancellationToken: cancellationToken
-        )).ToInt64();
+        );
 
     /// <summary>
     /// 第一个置位/清零位的位置；空串查 1 返回 -1。
     /// </summary>
-    public async ValueTask<long> BitPosAsync(string key, bool bit, long? start = null, long? end = null, CancellationToken cancellationToken = default)
+    public ValueTask<long> BitPosAsync(string key, bool bit, long? start = null, long? end = null, CancellationToken cancellationToken = default)
     {
         if (start.HasValue != end.HasValue)
         {
-            throw new ArgumentException("start 与 end 需同时提供");
+            return ValueTask.FromException<long>(new ArgumentException("start 与 end 需同时提供"));
         }
 
         var args = StackArgs.Of<string>("BITPOS", key, bit ? "1" : "0");
@@ -207,44 +203,46 @@ public sealed partial class QuickRedisClient
             args.Add(end!.Value.ToString(CultureInfo.InvariantCulture));
         }
 
-        return (await ExecuteSpanAsync(args.Written, key, cancellationToken: cancellationToken)).ToInt64();
+        return ExecuteSpanInt64Async(args.Written, key, cancellationToken: cancellationToken);
     }
 
     /// <summary>
     /// 位运算（AND/OR/XOR/NOT）写入 destination，返回目标长度（字节）。
     /// </summary>
-    public async ValueTask<long> BitOpAsync(string operation, string destination, params string[] keys) =>
-        (await ExecuteAsync(["BITOP", operation, destination, .. keys], destination, true)).ToInt64();
+    public ValueTask<long> BitOpAsync(string operation, string destination, params string[] keys) =>
+        ExecuteScalarInt64Async(["BITOP", operation, destination, .. keys], destination, true);
 
     /// <summary>PFADD：向 HyperLogLog 添加元素</summary>
-    public async ValueTask<long> PfAddAsync(string key, params string[] elements) =>
-        (await ExecuteAsync(["PFADD", key, .. elements], key, true)).ToInt64();
+    public ValueTask<long> PfAddAsync(string key, params string[] elements) =>
+        ExecuteScalarInt64Async(["PFADD", key, .. elements], key, true);
 
     /// <summary>PFCOUNT：估算基数</summary>
-    public async ValueTask<long> PfCountAsync(params string[] keys)
+    public ValueTask<long> PfCountAsync(params string[] keys)
     {
         if (keys.Length == 0)
         {
-            throw new ArgumentException("至少需要一个 key", nameof(keys));
+            return ValueTask.FromException<long>(new ArgumentException("至少需要一个 key", nameof(keys)));
         }
 
-        return (await ExecuteAsync(["PFCOUNT", .. keys], keys[0])).ToInt64();
+        return ExecuteScalarInt64Async(["PFCOUNT", .. keys], keys[0]);
     }
 
     /// <summary>PFMERGE：合并多个 HyperLogLog</summary>
-    public async ValueTask<bool> PfMergeAsync(string destination, params string[] sources) =>
-        (await ExecuteAsync(["PFMERGE", destination, .. sources], destination, true)).ToBoolean();
+    public ValueTask<bool> PfMergeAsync(string destination, params string[] sources) =>
+        ExecuteScalarBooleanAsync(["PFMERGE", destination, .. sources], destination, true);
 
     /// <summary>GEOADD：添加地理坐标，可带 NX/XX/CH</summary>
-    public async ValueTask<long> GeoAddAsync(string key, IEnumerable<(double Longitude, double Latitude, string Member)> positions, CancellationToken cancellationToken = default)
+    public ValueTask<long> GeoAddAsync(string key, IEnumerable<(double Longitude, double Latitude, string Member)> positions, CancellationToken cancellationToken = default)
     {
         string[] arguments = GeoAddArguments(key, positions, nx: false, xx: false, ch: false, out int header);
-        return arguments.Length == header ? 0 : (await ExecuteAsync(arguments, key, true, cancellationToken)).ToInt64();
+        return arguments.Length == header
+            ? new ValueTask<long>(0)
+            : ExecuteScalarInt64Async(arguments, key, true, cancellationToken);
     }
 
     /// <summary>GEODIST：两点间距离</summary>
-    public async ValueTask<RedisValue> GeoDistanceAsync(string key, string member1, string member2, string unit = "km", CancellationToken cancellationToken = default) =>
-        await ExecuteAsync(["GEODIST", key, member1, member2, unit], key, cancellationToken: cancellationToken);
+    public ValueTask<RedisValue> GeoDistanceAsync(string key, string member1, string member2, string unit = "km", CancellationToken cancellationToken = default) =>
+        ExecuteAsync(["GEODIST", key, member1, member2, unit], key, cancellationToken: cancellationToken);
 
     /// <summary>
     /// 成员坐标；不存在的成员对应位置为 null。
@@ -281,20 +279,25 @@ public sealed partial class QuickRedisClient
     /// <summary>
     /// 追加流条目，返回条目 ID（如 "1638126030001-0"）。id 传 null 用 "*" 自动生成。
     /// </summary>
-    public async ValueTask<RedisValue> XAddAsync(
+    public ValueTask<RedisValue> XAddAsync(
         string key,
         IEnumerable<KeyValuePair<string, RedisValueInput>> entries,
         string? id = null,
         CancellationToken cancellationToken = default
     )
     {
+        if (entries is null)
+        {
+            return ValueTask.FromException<RedisValue>(new ArgumentNullException(nameof(entries)));
+        }
+
         RedisValueInput[] arguments = XAddArguments(key, entries, id ?? "*", trim: null, noMkStream: false, out int header);
         if (arguments.Length == header)
         {
-            throw new ArgumentException("XADD 至少需要一个 field/value 对", nameof(entries));
+            return ValueTask.FromException<RedisValue>(new ArgumentException("XADD 至少需要一个 field/value 对", nameof(entries)));
         }
 
-        return (await ExecuteInputsAsync(key, true, cancellationToken, arguments)).AsValue();
+        return ExecuteScalarInputsValueAsync(arguments, key, true, cancellationToken);
     }
 
     /// <summary>XADD：追加流条目，返回条目 ID</summary>
@@ -302,8 +305,8 @@ public sealed partial class QuickRedisClient
         XAddAsync(key, [new KeyValuePair<string, RedisValueInput>(field, value)], null, cancellationToken);
 
     /// <summary>XLEN：流长度</summary>
-    public async ValueTask<long> XLenAsync(string key, CancellationToken cancellationToken = default) =>
-        (await ExecuteAsync(["XLEN", key], key, cancellationToken: cancellationToken)).ToInt64();
+    public ValueTask<long> XLenAsync(string key, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["XLEN", key], key, cancellationToken: cancellationToken);
 
     /// <summary>
     /// 按 ID 区间读流：每项为 [id, [field, value, ...]]。start/end 默认 "-" / "+"。
@@ -362,11 +365,11 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>XDEL：删除条目，返回删除数</summary>
-    public async ValueTask<long> XDelAsync(string key, params string[] ids) =>
-        (await ExecuteAsync(["XDEL", key, .. ids], key, true)).ToInt64();
+    public ValueTask<long> XDelAsync(string key, params string[] ids) =>
+        ExecuteScalarInt64Async(["XDEL", key, .. ids], key, true);
 
     /// <summary>XTRIM：按 MAXLEN/MINID 裁剪流</summary>
-    public async ValueTask<long> XTrimAsync(string key, long maxLen, bool approximate = true, CancellationToken cancellationToken = default)
+    public ValueTask<long> XTrimAsync(string key, long maxLen, bool approximate = true, CancellationToken cancellationToken = default)
     {
         // 精确模式不带修饰符（MAXLEN n 默认精确；"=" 需要 Redis 6.2+）。
         var args = StackArgs.Of<string>("XTRIM", key, "MAXLEN");
@@ -376,11 +379,11 @@ public sealed partial class QuickRedisClient
         }
 
         args.Add(maxLen.ToString(CultureInfo.InvariantCulture));
-        return (await ExecuteSpanAsync(args.Written, key, true, cancellationToken)).ToInt64();
+        return ExecuteSpanInt64Async(args.Written, key, true, cancellationToken);
     }
 
     /// <summary>XGROUP CREATE：创建消费者组</summary>
-    public async ValueTask<bool> XGroupCreateAsync(string key, string group, string id = "$", bool mkStream = false, CancellationToken cancellationToken = default)
+    public ValueTask<bool> XGroupCreateAsync(string key, string group, string id = "$", bool mkStream = false, CancellationToken cancellationToken = default)
     {
         var args = StackArgs.Of<string>("XGROUP", "CREATE", key, group, id);
         if (mkStream)
@@ -388,12 +391,12 @@ public sealed partial class QuickRedisClient
             args.Add("MKSTREAM");
         }
 
-        return (await ExecuteSpanAsync(args.Written, key, true, cancellationToken)).ToBoolean();
+        return ExecuteSpanBooleanAsync(args.Written, key, true, cancellationToken);
     }
 
     /// <summary>XACK：确认条目，返回确认数</summary>
-    public async ValueTask<long> XAckAsync(string key, string group, params string[] ids) =>
-        (await ExecuteAsync(["XACK", key, group, .. ids], key, true)).ToInt64();
+    public ValueTask<long> XAckAsync(string key, string group, params string[] ids) =>
+        ExecuteScalarInt64Async(["XACK", key, group, .. ids], key, true);
 
     // ---- Pipeline ------------------------------------------------------------------------
 

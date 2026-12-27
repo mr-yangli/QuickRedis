@@ -15,7 +15,7 @@ public sealed partial class QuickRedisClient
     ) => ExecuteAsync(["GET", key], key, cancellationToken: cancellationToken);
 
     /// <summary>SET：写入字符串值，可带过期/NX/XX/KEEPTTL；返回是否写入</summary>
-    public async ValueTask<bool> SetAsync(
+    public ValueTask<bool> SetAsync(
         string key,
         RedisValueInput value,
         TimeSpan? expiry = null,
@@ -27,7 +27,7 @@ public sealed partial class QuickRedisClient
         if (keepTtl && expiry.HasValue)
         {
             // Redis 允许 NX/XX 与 KEEPTTL 组合，只拒绝 KEEPTTL 与 EX/PX/EXAT/PXAT 同时出现。
-            throw new ArgumentException("KEEPTTL 不能与过期时间同时使用", nameof(keepTtl));
+            return ValueTask.FromException<bool>(new ArgumentException("KEEPTTL 不能与过期时间同时使用", nameof(keepTtl)));
         }
 
         var args = StackArgs.Of<RedisValueInput>("SET", key, value);
@@ -47,19 +47,17 @@ public sealed partial class QuickRedisClient
             args.Add("KEEPTTL");
         }
 
-        return (
-            await ExecuteInputsSpanAsync(key, true, cancellationToken, args.Written)
-        ).AsValue().AsSpan.SequenceEqual("OK"u8);
+        return ExecuteInputsSpanBooleanAsync(key, true, cancellationToken, args.Written);
     }
 
     /// <summary>SETNX：仅在键不存在时写入并设过期</summary>
-    public async ValueTask<bool> SetNxAsync(
+    public ValueTask<bool> SetNxAsync(
         string key,
         RedisValueInput value,
         int expireSeconds,
         CancellationToken cancellationToken = default
     ) =>
-        await SetAsync(
+        SetAsync(
             key,
             value,
             TimeSpan.FromSeconds(expireSeconds),
@@ -69,54 +67,43 @@ public sealed partial class QuickRedisClient
         );
 
     /// <summary>INCR：整数自增 1</summary>
-    public async ValueTask<long> IncrAsync(
+    public ValueTask<long> IncrAsync(
         string key,
         CancellationToken cancellationToken = default
-    ) => (await ExecuteAsync(["INCR", key], key, true, cancellationToken)).ToInt64();
+    ) => ExecuteScalarInt64Async(["INCR", key], key, true, cancellationToken);
 
     /// <summary>INCRBY：整数按增量变化</summary>
-    public async ValueTask<long> IncrByAsync(
+    public ValueTask<long> IncrByAsync(
         string key,
         long value,
         CancellationToken cancellationToken = default
-    ) =>
-        (
-            await ExecuteAsync(
-                ["INCRBY", key, value.ToString(CultureInfo.InvariantCulture)],
-                key,
-                true,
-                cancellationToken
-            )
-        ).ToInt64();
+    ) => ExecuteScalarInt64Async(["INCRBY", key, value.ToString(CultureInfo.InvariantCulture)], key, true, cancellationToken);
 
     /// <summary>DECR：整数自减 1</summary>
-    public async ValueTask<long> DecrAsync(
+    public ValueTask<long> DecrAsync(
         string key,
         CancellationToken cancellationToken = default
-    ) => (await ExecuteAsync(["DECR", key], key, true, cancellationToken)).ToInt64();
+    ) => ExecuteScalarInt64Async(["DECR", key], key, true, cancellationToken);
 
     /// <summary>APPEND：追加到字符串尾部，返回新长度</summary>
-    public async ValueTask<long> AppendAsync(
+    public ValueTask<long> AppendAsync(
         string key,
         RedisValueInput value,
         CancellationToken cancellationToken = default
-    ) =>
-        (await ExecuteInputsAsync(key, true, cancellationToken, "APPEND", key, value))
-            .AsValue()
-            .ToInt64();
+    ) => ExecuteScalarInputsInt64Async(["APPEND", key, value], key, true, cancellationToken);
 
     /// <summary>STRLEN：字符串长度（字节）</summary>
-    public async ValueTask<long> StrLenAsync(
+    public ValueTask<long> StrLenAsync(
         string key,
         CancellationToken cancellationToken = default
-    ) => (await ExecuteAsync(["STRLEN", key], key, cancellationToken: cancellationToken)).ToInt64();
+    ) => ExecuteScalarInt64Async(["STRLEN", key], key, cancellationToken: cancellationToken);
 
     /// <summary>GETSET：写入新值并返回旧值</summary>
-    public async ValueTask<RedisValue> GetSetAsync(
+    public ValueTask<RedisValue> GetSetAsync(
         string key,
         RedisValueInput value,
         CancellationToken cancellationToken = default
-    ) => (await ExecuteInputsAsync(key, true, cancellationToken, "GETSET", key, value)).AsValue();
+    ) => ExecuteScalarInputsValueAsync(["GETSET", key, value], key, true, cancellationToken);
 
     /// <summary>MGET：批量取值，缺失位置为 nil（集群下需同槽）</summary>
     public async ValueTask<RedisValue[]> MGetAsync(
@@ -153,17 +140,17 @@ public sealed partial class QuickRedisClient
             return;
         }
 
-        await ExecuteInputsAsync(firstKey, true, cancellationToken, arguments);
+        await ExecuteScalarInputsValueAsync(arguments, firstKey, true, cancellationToken);
     }
 
     // ---- Hash --------------------------------------------------------------------------
 
     /// <summary>HGET：取哈希字段值</summary>
-    public async ValueTask<RedisValue> HGetAsync(
+    public ValueTask<RedisValue> HGetAsync(
         string key,
         string field,
         CancellationToken cancellationToken = default
-    ) => await ExecuteAsync(["HGET", key, field], key, cancellationToken: cancellationToken);
+    ) => ExecuteAsync(["HGET", key, field], key, cancellationToken: cancellationToken);
 
     /// <summary>HSET：设置哈希字段，返回新增字段数</summary>
     public ValueTask<long> HSetAsync(
@@ -173,12 +160,12 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     ) => HSetAsyncCore(key, field, value, cancellationToken);
 
-    private async ValueTask<long> HSetAsyncCore(
+    private ValueTask<long> HSetAsyncCore(
         string key,
         string field,
         RedisValueInput value,
         CancellationToken cancellationToken
-    ) => (await ExecuteInputsAsync(key, true, cancellationToken, "HSET", key, field, value)).AsValue().ToInt64();
+    ) => ExecuteScalarInputsInt64Async(["HSET", key, field, value], key, true, cancellationToken);
 
     /// <summary>HSET 批量：一次设置多个字段（发 HSET；HMSET 自 4.0 起废弃，两面统一）</summary>
     public async ValueTask HMSetAsync(
@@ -202,7 +189,7 @@ public sealed partial class QuickRedisClient
             args[count++] = field.Value;
         }
 
-        await ExecuteInputsAsync(key, true, cancellationToken, args);
+        await ExecuteScalarInputsValueAsync(args, key, true, cancellationToken);
     }
 
     /// <summary>HSET 批量：一次设置多个字段（发 HSET；HMSET 自 4.0 起废弃，两面统一）</summary>
@@ -348,7 +335,7 @@ public sealed partial class QuickRedisClient
         HDelAsync(key, (IEnumerable<string>)fields);
 
     /// <summary>HDEL：删除字段，返回删除数</summary>
-    public async ValueTask<long> HDelAsync(
+    public ValueTask<long> HDelAsync(
         string key,
         IEnumerable<string> fields,
         CancellationToken cancellationToken = default
@@ -357,31 +344,28 @@ public sealed partial class QuickRedisClient
         string[] fieldArray = fields.ToArray();
         if (fieldArray.Length == 0)
         {
-            return 0;
+            return new ValueTask<long>(0);
         }
 
         string[] args = new string[fieldArray.Length + 2];
         args[0] = "HDEL";
         args[1] = key;
         fieldArray.CopyTo(args, 2);
-        return (await ExecuteAsync(args, key, true, cancellationToken)).ToInt64();
+        return ExecuteScalarInt64Async(args, key, true, cancellationToken);
     }
 
     /// <summary>HEXISTS：字段是否存在</summary>
-    public async ValueTask<bool> HExistsAsync(
+    public ValueTask<bool> HExistsAsync(
         string key,
         string field,
         CancellationToken cancellationToken = default
-    ) =>
-        (
-            await ExecuteAsync(["HEXISTS", key, field], key, cancellationToken: cancellationToken)
-        ).ToBoolean();
+    ) => ExecuteScalarBooleanAsync(["HEXISTS", key, field], key, cancellationToken: cancellationToken);
 
     /// <summary>HLEN：字段数量</summary>
-    public async ValueTask<long> HLenAsync(
+    public ValueTask<long> HLenAsync(
         string key,
         CancellationToken cancellationToken = default
-    ) => (await ExecuteAsync(["HLEN", key], key, cancellationToken: cancellationToken)).ToInt64();
+    ) => ExecuteScalarInt64Async(["HLEN", key], key, cancellationToken: cancellationToken);
 
     /// <summary>HKEYS：全部字段名</summary>
     public async ValueTask<RedisValue[]> HKeysAsync(
@@ -412,20 +396,17 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>HINCRBY：哈希字段整数增减</summary>
-    public async ValueTask<long> HIncrByAsync(
+    public ValueTask<long> HIncrByAsync(
         string key,
         string field,
         long value,
         CancellationToken cancellationToken = default
-    ) =>
-        (
-            await ExecuteAsync(
-                ["HINCRBY", key, field, value.ToString(CultureInfo.InvariantCulture)],
-                key,
-                true,
-                cancellationToken
-            )
-        ).ToInt64();
+    ) => ExecuteScalarInt64Async(
+        ["HINCRBY", key, field, value.ToString(CultureInfo.InvariantCulture)],
+        key,
+        true,
+        cancellationToken
+    );
 
     // ---- Key ---------------------------------------------------------------------------
 
@@ -434,7 +415,7 @@ public sealed partial class QuickRedisClient
         DelAsync((IEnumerable<string>)keys, CancellationToken.None);
 
     /// <summary>DEL：删除键，返回删除数</summary>
-    public async ValueTask<long> DelAsync(
+    public ValueTask<long> DelAsync(
         IEnumerable<string> keys,
         CancellationToken cancellationToken
     )
@@ -442,130 +423,112 @@ public sealed partial class QuickRedisClient
         string[] keyArray = keys.ToArray();
         if (keyArray.Length == 0)
         {
-            return 0;
+            return new ValueTask<long>(0);
         }
 
         string[] args = new string[keyArray.Length + 1];
         args[0] = "DEL";
         keyArray.CopyTo(args, 1);
-        return (await ExecuteAsync(args, keyArray[0], true, cancellationToken)).ToInt64();
+        return ExecuteScalarInt64Async(args, keyArray[0], true, cancellationToken);
     }
 
     /// <summary>EXISTS：键是否存在</summary>
-    public async ValueTask<bool> ExistsAsync(
+    public ValueTask<bool> ExistsAsync(
         string key,
         CancellationToken cancellationToken = default
-    ) =>
-        (
-            await ExecuteAsync(["EXISTS", key], key, cancellationToken: cancellationToken)
-        ).ToBoolean();
+    ) => ExecuteScalarBooleanAsync(["EXISTS", key], key, cancellationToken: cancellationToken);
 
     /// <summary>EXPIRE：设置相对过期</summary>
-    public async ValueTask<bool> ExpireAsync(
+    public ValueTask<bool> ExpireAsync(
         string key,
         TimeSpan expiry,
         CancellationToken cancellationToken = default
-    ) =>
-        (
-            await ExecuteAsync(
-                [
-                    "PEXPIRE",
-                    key,
-                    ((long)expiry.TotalMilliseconds).ToString(CultureInfo.InvariantCulture),
-                ],
-                key,
-                true,
-                cancellationToken
-            )
-        ).ToBoolean();
+    ) => ExecuteScalarBooleanAsync(
+        [
+            "PEXPIRE",
+            key,
+            ((long)expiry.TotalMilliseconds).ToString(CultureInfo.InvariantCulture),
+        ],
+        key,
+        true,
+        cancellationToken
+    );
 
     /// <summary>EXPIREAT：设置绝对过期时刻</summary>
-    public async ValueTask<bool> ExpireAtAsync(
+    public ValueTask<bool> ExpireAtAsync(
         string key,
         DateTimeOffset when,
         CancellationToken cancellationToken = default
-    ) =>
-        (
-            await ExecuteAsync(
-                [
-                    "PEXPIREAT",
-                    key,
-                    when.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture),
-                ],
-                key,
-                true,
-                cancellationToken
-            )
-        ).ToBoolean();
+    ) => ExecuteScalarBooleanAsync(
+        [
+            "PEXPIREAT",
+            key,
+            when.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture),
+        ],
+        key,
+        true,
+        cancellationToken
+    );
 
     /// <summary>TTL：剩余秒数（-1 无过期，-2 键不存在）</summary>
-    public async ValueTask<long> TtlAsync(
+    public ValueTask<long> TtlAsync(
         string key,
         CancellationToken cancellationToken = default
-    ) => (await ExecuteAsync(["TTL", key], key, cancellationToken: cancellationToken)).ToInt64();
+    ) => ExecuteScalarInt64Async(["TTL", key], key, cancellationToken: cancellationToken);
 
     /// <summary>PERSIST：移除过期时间</summary>
-    public async ValueTask<bool> PersistAsync(
+    public ValueTask<bool> PersistAsync(
         string key,
         CancellationToken cancellationToken = default
-    ) => (await ExecuteAsync(["PERSIST", key], key, true, cancellationToken)).ToBoolean();
+    ) => ExecuteScalarBooleanAsync(["PERSIST", key], key, true, cancellationToken);
 
     /// <summary>TYPE：键的数据类型</summary>
-    public async ValueTask<RedisValue> TypeAsync(
+    public ValueTask<RedisValue> TypeAsync(
         string key,
         CancellationToken cancellationToken = default
-    ) => await ExecuteAsync(["TYPE", key], key, cancellationToken: cancellationToken);
+    ) => ExecuteAsync(["TYPE", key], key, cancellationToken: cancellationToken);
 
     /// <summary>RENAME：重命名（覆盖已有目标键）</summary>
-    public async ValueTask<bool> RenameAsync(
+    public ValueTask<bool> RenameAsync(
         string key,
         string newKey,
         CancellationToken cancellationToken = default
-    )
-    {
-        return (
-            await ExecuteAsync(["RENAME", key, newKey], key, true, cancellationToken)
-        ).AsSpan.SequenceEqual("OK"u8);
-    }
+    ) => ExecuteScalarBooleanAsync(["RENAME", key, newKey], key, true, cancellationToken);
 
     // ---- String 补充 ---------------------------------------------------------------------
 
     /// <summary>DECRBY：整数按减量变化</summary>
-    public async ValueTask<long> DecrByAsync(
+    public ValueTask<long> DecrByAsync(
         string key,
         long value,
         CancellationToken cancellationToken = default
-    ) =>
-        (
-            await ExecuteAsync(
-                ["DECRBY", key, value.ToString(CultureInfo.InvariantCulture)],
-                key,
-                true,
-                cancellationToken
-            )
-        ).ToInt64();
+    ) => ExecuteScalarInt64Async(
+        ["DECRBY", key, value.ToString(CultureInfo.InvariantCulture)],
+        key,
+        true,
+        cancellationToken
+    );
 
     /// <summary>INCRBYFLOAT：浮点增量变化</summary>
-    public async ValueTask<RedisValue> IncrByFloatAsync(
+    public ValueTask<RedisValue> IncrByFloatAsync(
         string key,
         double value,
         CancellationToken cancellationToken = default
-    ) =>
-        await ExecuteAsync(
-            ["INCRBYFLOAT", key, value.ToString("R", CultureInfo.InvariantCulture)],
-            key,
-            true,
-            cancellationToken
-        );
+    ) => ExecuteAsync(
+        ["INCRBYFLOAT", key, value.ToString("R", CultureInfo.InvariantCulture)],
+        key,
+        true,
+        cancellationToken
+    );
 
     /// <summary>GETDEL（6.2+）：取值并删除键</summary>
-    public async ValueTask<RedisValue> GetDelAsync(
+    public ValueTask<RedisValue> GetDelAsync(
         string key,
         CancellationToken cancellationToken = default
-    ) => await ExecuteAsync(["GETDEL", key], key, true, cancellationToken);
+    ) => ExecuteAsync(["GETDEL", key], key, true, cancellationToken);
 
     /// <summary>GETEX：取值并按需设置过期</summary>
-    public async ValueTask<RedisValue> GetExAsync(
+    public ValueTask<RedisValue> GetExAsync(
         string key,
         TimeSpan? expiry = null,
         bool persist = false,
@@ -574,7 +537,7 @@ public sealed partial class QuickRedisClient
     {
         if (expiry.HasValue && persist)
         {
-            throw new ArgumentException("过期时间与 PERSIST 不能同时使用", nameof(persist));
+            return ValueTask.FromException<RedisValue>(new ArgumentException("过期时间与 PERSIST 不能同时使用", nameof(persist)));
         }
 
         var args = StackArgs.Of<string>("GETEX", key);
@@ -588,47 +551,38 @@ public sealed partial class QuickRedisClient
             args.Add("PERSIST");
         }
 
-        return await ExecuteSpanAsync(args.Written, key, true, cancellationToken);
+        return ExecuteSpanAsync(args.Written, key, true, cancellationToken);
     }
 
     /// <summary>GETRANGE：取子串（含端点，支持负下标）</summary>
-    public async ValueTask<RedisValue> GetRangeAsync(
+    public ValueTask<RedisValue> GetRangeAsync(
         string key,
         long start,
         long end,
         CancellationToken cancellationToken = default
-    ) =>
-        await ExecuteAsync(
-            [
-                "GETRANGE",
-                key,
-                start.ToString(CultureInfo.InvariantCulture),
-                end.ToString(CultureInfo.InvariantCulture),
-            ],
+    ) => ExecuteAsync(
+        [
+            "GETRANGE",
             key,
-            cancellationToken: cancellationToken
-        );
+            start.ToString(CultureInfo.InvariantCulture),
+            end.ToString(CultureInfo.InvariantCulture),
+        ],
+        key,
+        cancellationToken: cancellationToken
+    );
 
     /// <summary>SETRANGE：从偏移处覆写子串</summary>
-    public async ValueTask<long> SetRangeAsync(
+    public ValueTask<long> SetRangeAsync(
         string key,
         long offset,
         RedisValueInput value,
         CancellationToken cancellationToken = default
-    ) =>
-        (
-            await ExecuteInputsAsync(
-                key,
-                true,
-                cancellationToken,
-                "SETRANGE",
-                key,
-                offset.ToString(CultureInfo.InvariantCulture),
-                value
-            )
-        )
-            .AsValue()
-            .ToInt64();
+    ) => ExecuteInputsSpanInt64Async(
+        key,
+        true,
+        cancellationToken,
+        ["SETRANGE", key, offset.ToString(CultureInfo.InvariantCulture), value]
+    );
 
     /// <summary>SETEX：写入并设置过期秒数</summary>
     public ValueTask<bool> SetExAsync(
@@ -639,7 +593,7 @@ public sealed partial class QuickRedisClient
     ) => SetAsync(key, value, expiry, false, false, cancellationToken);
 
     /// <summary>MSETNX：批量写入，任一键已存在则整批不写</summary>
-    public async ValueTask<bool> MSetNxAsync(
+    public ValueTask<bool> MSetNxAsync(
         IEnumerable<KeyValuePair<string, RedisValueInput>> items,
         CancellationToken cancellationToken = default
     )
@@ -647,50 +601,41 @@ public sealed partial class QuickRedisClient
         RedisValueInput[] arguments = MSetArguments("MSETNX", items, out string firstKey);
         if (arguments.Length == 1)
         {
-            return false;
+            return new ValueTask<bool>(false);
         }
 
-        return (await ExecuteInputsAsync(firstKey, true, cancellationToken, arguments))
-            .AsValue()
-            .ToBoolean();
+        return ExecuteScalarInputsBooleanAsync(arguments, firstKey, true, cancellationToken);
     }
 
     // ---- Hash 补充 -----------------------------------------------------------------------
 
     /// <summary>HSETNX：字段已存在时不覆盖</summary>
-    public async ValueTask<bool> HSetNxAsync(
+    public ValueTask<bool> HSetNxAsync(
         string key,
         string field,
         RedisValueInput value,
         CancellationToken cancellationToken = default
-    ) =>
-        (await ExecuteInputsAsync(key, true, cancellationToken, "HSETNX", key, field, value))
-            .AsValue()
-            .ToBoolean();
+    ) => ExecuteScalarInputsBooleanAsync(["HSETNX", key, field, value], key, true, cancellationToken);
 
     /// <summary>HINCRBYFLOAT：哈希字段浮点增减</summary>
-    public async ValueTask<RedisValue> HIncrByFloatAsync(
+    public ValueTask<RedisValue> HIncrByFloatAsync(
         string key,
         string field,
         double value,
         CancellationToken cancellationToken = default
-    ) =>
-        await ExecuteAsync(
-            ["HINCRBYFLOAT", key, field, value.ToString("R", CultureInfo.InvariantCulture)],
-            key,
-            true,
-            cancellationToken
-        );
+    ) => ExecuteAsync(
+        ["HINCRBYFLOAT", key, field, value.ToString("R", CultureInfo.InvariantCulture)],
+        key,
+        true,
+        cancellationToken
+    );
 
     /// <summary>HSTRLEN：字段值的长度</summary>
-    public async ValueTask<long> HStrLenAsync(
+    public ValueTask<long> HStrLenAsync(
         string key,
         string field,
         CancellationToken cancellationToken = default
-    ) =>
-        (
-            await ExecuteAsync(["HSTRLEN", key, field], key, cancellationToken: cancellationToken)
-        ).ToInt64();
+    ) => ExecuteScalarInt64Async(["HSTRLEN", key, field], key, cancellationToken: cancellationToken);
 
     /// <summary>HRANDFIELD（6.2+）：随机取字段</summary>
     public async ValueTask<RedisValue[]> HRandFieldAsync(
@@ -736,14 +681,14 @@ public sealed partial class QuickRedisClient
     // ---- Key 补充 ------------------------------------------------------------------------
 
     /// <summary>UNLINK：异步删除（后台回收），返回删除数</summary>
-    public async ValueTask<long> UnlinkAsync(params string[] keys)
+    public ValueTask<long> UnlinkAsync(params string[] keys)
     {
         if (keys.Length == 0)
         {
-            return 0;
+            return new ValueTask<long>(0);
         }
 
-        return (await ExecuteAsync(["UNLINK", .. keys], keys[0], true)).ToInt64();
+        return ExecuteScalarInt64Async(["UNLINK", .. keys], keys[0], true);
     }
 
     /// <summary>
@@ -807,51 +752,45 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>RANDOMKEY：随机取一个键</summary>
-    public async ValueTask<RedisValue> RandomKeyAsync(
+    public ValueTask<RedisValue> RandomKeyAsync(
         CancellationToken cancellationToken = default
-    ) => await ExecuteAsync(["RANDOMKEY"], string.Empty, cancellationToken: cancellationToken);
+    ) => ExecuteAsync(["RANDOMKEY"], string.Empty, cancellationToken: cancellationToken);
 
     /// <summary>RENAMENX：目标键不存在时才重命名</summary>
-    public async ValueTask<bool> RenameNxAsync(
+    public ValueTask<bool> RenameNxAsync(
         string key,
         string newKey,
         CancellationToken cancellationToken = default
-    ) => (await ExecuteAsync(["RENAMENX", key, newKey], key, true, cancellationToken)).ToBoolean();
+    ) => ExecuteScalarBooleanAsync(["RENAMENX", key, newKey], key, true, cancellationToken);
 
     /// <summary>TOUCH：批量刷新访问时长（LFU/LRU 语义）</summary>
-    public async ValueTask<long> TouchAsync(params string[] keys)
+    public ValueTask<long> TouchAsync(params string[] keys)
     {
         if (keys.Length == 0)
         {
-            return 0;
+            return new ValueTask<long>(0);
         }
 
         // TOUCH 在服务器侧是 readonly fast，标成写会白占主节点
-        return (await ExecuteAsync(["TOUCH", .. keys], keys[0], false)).ToInt64();
+        return ExecuteScalarInt64Async(["TOUCH", .. keys], keys[0], false);
     }
 
     /// <summary>
     /// key 的过期 Unix 时间戳（秒）；-1 永不过期，-2 不存在。
     /// </summary>
-    public async ValueTask<long> ExpireTimeAsync(
+    public ValueTask<long> ExpireTimeAsync(
         string key,
         CancellationToken cancellationToken = default
-    ) =>
-        (
-            await ExecuteAsync(["EXPIRETIME", key], key, cancellationToken: cancellationToken)
-        ).ToInt64();
+    ) => ExecuteScalarInt64Async(["EXPIRETIME", key], key, cancellationToken: cancellationToken);
 
     /// <summary>PEXPIRETIME（7.0+）：过期时刻的 Unix 毫秒</summary>
-    public async ValueTask<long> PExpireTimeAsync(
+    public ValueTask<long> PExpireTimeAsync(
         string key,
         CancellationToken cancellationToken = default
-    ) =>
-        (
-            await ExecuteAsync(["PEXPIRETIME", key], key, cancellationToken: cancellationToken)
-        ).ToInt64();
+    ) => ExecuteScalarInt64Async(["PEXPIRETIME", key], key, cancellationToken: cancellationToken);
 
     /// <summary>COPY（6.2+）：复制键到目标名/目标库</summary>
-    public async ValueTask<bool> CopyAsync(
+    public ValueTask<bool> CopyAsync(
         string source,
         string destination,
         bool replace = false,
@@ -864,17 +803,17 @@ public sealed partial class QuickRedisClient
             args.Add("REPLACE");
         }
 
-        return (await ExecuteSpanAsync(args.Written, source, true, cancellationToken)).ToBoolean();
+        return ExecuteSpanBooleanAsync(args.Written, source, true, cancellationToken);
     }
 
     /// <summary>DUMP：导出键的二进制序列化表示</summary>
-    public async ValueTask<RedisValue> DumpAsync(
+    public ValueTask<RedisValue> DumpAsync(
         string key,
         CancellationToken cancellationToken = default
-    ) => await ExecuteAsync(["DUMP", key], key, cancellationToken: cancellationToken);
+    ) => ExecuteAsync(["DUMP", key], key, cancellationToken: cancellationToken);
 
     /// <summary>RESTORE：从 DUMP 载荷重建键</summary>
-    public async ValueTask<bool> RestoreAsync(
+    public ValueTask<bool> RestoreAsync(
         string key,
         long ttlMilliseconds,
         RedisValueInput payload,
@@ -893,13 +832,11 @@ public sealed partial class QuickRedisClient
             args.Add("REPLACE");
         }
 
-        return (await ExecuteInputsSpanAsync(key, true, cancellationToken, args.Written))
-            .AsValue()
-            .ToBoolean();
+        return ExecuteInputsSpanBooleanAsync(key, true, cancellationToken, args.Written);
     }
 
     /// <summary>EXISTS：批量统计存在的键数</summary>
-    public async ValueTask<long> ExistsManyAsync(
+    public ValueTask<long> ExistsManyAsync(
         IEnumerable<string> keys,
         CancellationToken cancellationToken = default
     )
@@ -907,15 +844,13 @@ public sealed partial class QuickRedisClient
         string[] keyArray = keys.ToArray();
         if (keyArray.Length == 0)
         {
-            return 0;
+            return new ValueTask<long>(0);
         }
 
-        return (
-            await ExecuteAsync(
-                ["EXISTS", .. keyArray],
-                keyArray[0],
-                cancellationToken: cancellationToken
-            )
-        ).ToInt64();
+        return ExecuteScalarInt64Async(
+            ["EXISTS", .. keyArray],
+            keyArray[0],
+            cancellationToken: cancellationToken
+        );
     }
 }

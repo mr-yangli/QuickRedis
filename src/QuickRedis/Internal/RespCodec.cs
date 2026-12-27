@@ -652,10 +652,71 @@ internal sealed class RespReader(Stream stream)
         if (line.SequenceEqual("OK"u8)) return OkBytes;
         if (line.SequenceEqual("PONG"u8)) return PongBytes;
         if (line.SequenceEqual("QUEUED"u8)) return QueuedBytes;
+
+        // 高频整数回复（INCR/HSET/DEL/EXISTS/TTL…）通常是 :0 / :1 / :-1 这类小数字，
+        // 共享只读静态字节可省掉每次 32 B 的 byte[] 分配；RedisValue.ToArray 本就会 Clone 一份，外部无法改写。
+        if (line.Length is >= 1 and <= 3)
+        {
+            int start = line[0] == (byte)'-' ? 1 : 0;
+            bool negative = start == 1;
+            if (start < line.Length)
+            {
+                int value = 0;
+                bool digits = true;
+                for (int i = start; i < line.Length; i++)
+                {
+                    byte b = line[i];
+                    if (b < (byte)'0' || b > (byte)'9')
+                    {
+                        digits = false;
+                        break;
+                    }
+
+                    value = value * 10 + (b - (byte)'0');
+                }
+
+                if (digits)
+                {
+                    int index = negative ? (value == 1 ? 0 : -1) : value + 1;
+                    if ((uint)index < (uint)SmallIntegers.Length)
+                    {
+                        return SmallIntegers[index];
+                    }
+                }
+            }
+        }
+
         return line.ToArray();
     }
 
     private static readonly byte[] OkBytes = "OK"u8.ToArray();
     private static readonly byte[] PongBytes = "PONG"u8.ToArray();
     private static readonly byte[] QueuedBytes = "QUEUED"u8.ToArray();
+
+    // 索引 0 = "-1"，索引 1..256 = "0".."255"
+    private static readonly byte[][] SmallIntegers = BuildSmallIntegers();
+
+    private static byte[][] BuildSmallIntegers()
+    {
+        var table = new byte[257][];
+        table[0] = "-1"u8.ToArray();
+        for (int i = 0; i <= 255; i++)
+        {
+            int index = i + 1;
+            if (i < 10)
+            {
+                table[index] = [(byte)('0' + i)];
+            }
+            else if (i < 100)
+            {
+                table[index] = [(byte)('0' + i / 10), (byte)('0' + i % 10)];
+            }
+            else
+            {
+                table[index] = [(byte)('0' + i / 100), (byte)('0' + i / 10 % 10), (byte)('0' + i % 10)];
+            }
+        }
+
+        return table;
+    }
 }

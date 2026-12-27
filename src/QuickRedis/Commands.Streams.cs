@@ -35,7 +35,7 @@ public sealed partial class QuickRedisClient
     /// 报的是 "Invalid stream ID specified as stream command argument"，跟真实原因毫无关系（实测 5.0.14）。
     /// MAXLEN 本身自 5.0 起可用。
     /// </summary>
-    public async ValueTask<RedisValue> XAddAsync(
+    public ValueTask<RedisValue> XAddAsync(
         string key,
         IEnumerable<KeyValuePair<string, RedisValueInput>> entries,
         string? id,
@@ -44,21 +44,36 @@ public sealed partial class QuickRedisClient
         CancellationToken cancellationToken = default
     )
     {
+        if (entries is null)
+        {
+            return ValueTask.FromException<RedisValue>(new ArgumentNullException(nameof(entries)));
+        }
+
+        if (TrimValidationError(trim) is { } trimError)
+        {
+            return ValueTask.FromException<RedisValue>(trimError);
+        }
+
         RedisValueInput[] arguments = XAddArguments(key, entries, id ?? "*", trim, noMkStream, out int header);
         if (arguments.Length == header)
         {
-            throw new ArgumentException("XADD 至少需要一个 field/value 对", nameof(entries));
+            return ValueTask.FromException<RedisValue>(new ArgumentException("XADD 至少需要一个 field/value 对", nameof(entries)));
         }
 
-        return (await ExecuteInputsAsync(key, true, cancellationToken, arguments)).AsValue();
+        return ExecuteScalarInputsValueAsync(arguments, key, true, cancellationToken);
     }
 
     /// <summary>XTRIM 按 MAXLEN/MINID 裁剪（MINID 需 Redis 6.2+，LIMIT 需 6.2+）。</summary>
-    public async ValueTask<long> XTrimAsync(string key, StreamTrimOptions trim, CancellationToken cancellationToken = default)
+    public ValueTask<long> XTrimAsync(string key, StreamTrimOptions trim, CancellationToken cancellationToken = default)
     {
+        if (TrimValidationError(trim) is { } trimError)
+        {
+            return ValueTask.FromException<long>(trimError);
+        }
+
         var args = StackArgs.Of<RedisValueInput>("XTRIM", key);
-        args.Advance(AppendTrimArgs(args.Free, trim));
-        return (await ExecuteInputsSpanAsync(key, true, cancellationToken, args.Written)).AsValue().ToInt64();
+        args.Advance(WriteTrimArgs(args.Free, trim));
+        return ExecuteInputsSpanInt64Async(key, true, cancellationToken, args.Written);
     }
 
     /// <summary>XPENDING 摘要（不带区间参数）。</summary>
@@ -277,24 +292,24 @@ public sealed partial class QuickRedisClient
     }
 
     /// <summary>XGROUP SETID：重设组的最后交付 ID。</summary>
-    public async ValueTask<bool> XGroupSetIdAsync(string key, string group, string id, CancellationToken cancellationToken = default) =>
-        (await ExecuteResultAsync(["XGROUP", "SETID", key, group, id], key, true, false, cancellationToken)).AsValue().ToBoolean();
+    public ValueTask<bool> XGroupSetIdAsync(string key, string group, string id, CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(["XGROUP", "SETID", key, group, id], key, true, cancellationToken);
 
     /// <summary>XGROUP CREATECONSUMER：显式创建消费者（不存在时）。</summary>
-    public async ValueTask<bool> XGroupCreateConsumerAsync(string key, string group, string consumer, CancellationToken cancellationToken = default) =>
-        (await ExecuteResultAsync(["XGROUP", "CREATECONSUMER", key, group, consumer], key, true, false, cancellationToken)).AsValue().ToBoolean();
+    public ValueTask<bool> XGroupCreateConsumerAsync(string key, string group, string consumer, CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(["XGROUP", "CREATECONSUMER", key, group, consumer], key, true, cancellationToken);
 
     /// <summary>XGROUP DELCONSUMER：删除消费者，返回其待确认条目数。</summary>
-    public async ValueTask<long> XGroupDelConsumerAsync(string key, string group, string consumer, CancellationToken cancellationToken = default) =>
-        (await ExecuteResultAsync(["XGROUP", "DELCONSUMER", key, group, consumer], key, true, false, cancellationToken)).AsValue().ToInt64();
+    public ValueTask<long> XGroupDelConsumerAsync(string key, string group, string consumer, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["XGROUP", "DELCONSUMER", key, group, consumer], key, true, cancellationToken);
 
     /// <summary>XGROUP DESTROY：删除消费者组，返回被删除的组数。</summary>
-    public async ValueTask<long> XGroupDestroyAsync(string key, string group, CancellationToken cancellationToken = default) =>
-        (await ExecuteResultAsync(["XGROUP", "DESTROY", key, group], key, true, false, cancellationToken)).AsValue().ToInt64();
+    public ValueTask<long> XGroupDestroyAsync(string key, string group, CancellationToken cancellationToken = default) =>
+        ExecuteScalarInt64Async(["XGROUP", "DESTROY", key, group], key, true, cancellationToken);
 
     /// <summary>XSETID：重设流的最后 ID（不删除条目）。</summary>
-    public async ValueTask<bool> XSetIdAsync(string key, string lastId, CancellationToken cancellationToken = default) =>
-        (await ExecuteResultAsync(["XSETID", key, lastId], key, true, false, cancellationToken)).AsValue().ToBoolean();
+    public ValueTask<bool> XSetIdAsync(string key, string lastId, CancellationToken cancellationToken = default) =>
+        ExecuteScalarBooleanAsync(["XSETID", key, lastId], key, true, cancellationToken);
 
     /// <summary>把 XADD/XTRIM 的裁剪参数（MAXLEN/MINID、~、LIMIT）写进 target，返回写入个数；调用方随后 Advance。</summary>
     private static int AppendTrimArgs(Span<RedisValueInput> target, StreamTrimOptions? trim)
@@ -304,18 +319,44 @@ public sealed partial class QuickRedisClient
             return 0;
         }
 
+        if (TrimValidationError(trim) is { } error)
+        {
+            throw error;
+        }
+
+        return WriteTrimArgs(target, trim);
+    }
+
+    private static ArgumentException? TrimValidationError(StreamTrimOptions? trim)
+    {
+        if (trim is null)
+        {
+            return null;
+        }
+
         bool hasMaxLen = trim.MaxLen.HasValue;
         bool hasMinId = trim.MinId is not null;
         if (hasMaxLen == hasMinId)
         {
-            throw new ArgumentException("MAXLEN 与 MINID 必须二选一", nameof(trim));
+            return new ArgumentException("MAXLEN 与 MINID 必须二选一", nameof(trim));
         }
 
         if (trim.Limit.HasValue && !trim.Approximate)
         {
-            throw new ArgumentException("LIMIT 只在近似裁剪（~）时有效", nameof(trim));
+            return new ArgumentException("LIMIT 只在近似裁剪（~）时有效", nameof(trim));
         }
 
+        return null;
+    }
+
+    private static int WriteTrimArgs(Span<RedisValueInput> target, StreamTrimOptions? trim)
+    {
+        if (trim is null)
+        {
+            return 0;
+        }
+
+        bool hasMaxLen = trim.MaxLen.HasValue;
         int count = 0;
         target[count++] = hasMaxLen ? "MAXLEN" : "MINID";
         if (trim.Approximate)
