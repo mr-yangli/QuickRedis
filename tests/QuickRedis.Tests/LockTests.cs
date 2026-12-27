@@ -1,4 +1,9 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
 using QuickRedis;
 
 namespace QuickRedis.Tests;
@@ -154,6 +159,37 @@ public class LockTests
         finally
         {
             client.Del(key);
+        }
+    }
+
+    [Fact]
+    public async Task wait_timeout_is_not_bypassed_when_release_wakeup_skips_the_backoff()
+    {
+        // 旧实现在版本变化分支跳过等待的同时也跳过超时/取消检查：等待超时期间正好有同客户端释放
+        // 改变版本时，会再发一次 SET 才发现已超时。这里用假服务端卡住第二次 SET，超时后触发一次
+        // 版本递增并放行回复，断言等待方直接返回 null、不再多打一次 SET。
+        await VerifyAsync(syncSurface: false);
+        await VerifyAsync(syncSurface: true);
+
+        static async Task VerifyAsync(bool syncSurface)
+        {
+            using ControlledSetServer server = new();
+            // 靶无关：使用进程内假 RESP 服务端，不访问共享 Redis 靶。
+            RedisOptions options = RedisOptions.Standalone($"127.0.0.1:{server.Port}");
+            await using QuickRedisClient client = QuickRedisClient.Create(options);
+            string key = K(syncSurface ? "timeout-sync" : "timeout-async");
+            Task<QuickRedisLock?> waiting = syncSurface
+                ? Task.Run(() => client.Acquire(key, TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(100)))
+                : client.AcquireAsync(key, TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(100)).AsTask();
+
+            await server.SecondSetSeen.WaitAsync(TimeSpan.FromSeconds(5));
+            // 等待 100ms 的 waitTimeout 确实到期；3 倍余量避免计时器与线程池调度抖动。
+            await Task.Delay(300);
+            client.NotifyLockWaiters(key);
+            server.ReleaseSecondSet();
+
+            Assert.Null(await waiting.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(2, server.SetCount);
         }
     }
 
@@ -344,5 +380,124 @@ public class LockTests
                 TimeSpan.FromSeconds(1),
                 refreshInterval: TimeSpan.FromSeconds(1)
             ).AsTask());
+    }
+
+    /// <summary>最小假服务端：所有 SET 回 nil，第二次 SET 卡住等测试放行，并记录一共收到几次 SET。</summary>
+    private sealed class ControlledSetServer : IDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly ConcurrentBag<TcpClient> _clients = [];
+        private readonly CancellationTokenSource _stop = new();
+        private readonly TaskCompletionSource _secondSetSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _releaseSecondSet = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _setCount;
+
+        public ControlledSetServer()
+        {
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _ = Task.Run(AcceptLoopAsync);
+        }
+
+        public int Port { get; }
+
+        public Task SecondSetSeen => _secondSetSeen.Task;
+
+        public int SetCount => Volatile.Read(ref _setCount);
+
+        public void ReleaseSecondSet() => _releaseSecondSet.TrySetResult();
+
+        private async Task AcceptLoopAsync()
+        {
+            while (!_stop.IsCancellationRequested)
+            {
+                try
+                {
+                    TcpClient client = await _listener.AcceptTcpClientAsync(_stop.Token);
+                    _clients.Add(client);
+                    _ = Task.Run(() => ServeAsync(client));
+                }
+                catch (Exception ex) when (_stop.IsCancellationRequested && ex is OperationCanceledException or ObjectDisposedException or SocketException)
+                {
+                    return;
+                }
+            }
+        }
+
+        private async Task ServeAsync(TcpClient client)
+        {
+            try
+            {
+                NetworkStream stream = client.GetStream();
+                while (!_stop.IsCancellationRequested)
+                {
+                    string[] command = await ReadCommandAsync(stream);
+                    if (command.Length > 0 && string.Equals(command[0], "SET", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (Interlocked.Increment(ref _setCount) == 2)
+                        {
+                            _secondSetSeen.TrySetResult();
+                            await _releaseSecondSet.Task.WaitAsync(_stop.Token);
+                        }
+                    }
+
+                    await stream.WriteAsync("$-1\r\n"u8.ToArray(), _stop.Token);
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or IOException or SocketException)
+            {
+                // 停服或客户端断开
+            }
+        }
+
+        private async Task<string[]> ReadCommandAsync(NetworkStream stream)
+        {
+            string header = await ReadLineAsync(stream);
+            if (header.Length < 2 || header[0] != '*')
+            {
+                throw new IOException($"意外的 RESP 命令头：{header}");
+            }
+
+            int count = int.Parse(header[1..], CultureInfo.InvariantCulture);
+            string[] args = new string[count];
+            for (int i = 0; i < count; i++)
+            {
+                string lengthLine = await ReadLineAsync(stream);
+                int length = int.Parse(lengthLine[1..], CultureInfo.InvariantCulture);
+                byte[] body = new byte[length + 2];
+                await stream.ReadExactlyAsync(body, _stop.Token);
+                args[i] = Encoding.UTF8.GetString(body, 0, length);
+            }
+
+            return args;
+        }
+
+        private async Task<string> ReadLineAsync(NetworkStream stream)
+        {
+            List<byte> line = [];
+            byte[] one = new byte[1];
+            while (true)
+            {
+                await stream.ReadExactlyAsync(one, _stop.Token);
+                if (one[0] == (byte)'\n')
+                {
+                    return Encoding.UTF8.GetString([.. line]).TrimEnd('\r');
+                }
+
+                line.Add(one[0]);
+            }
+        }
+
+        public void Dispose()
+        {
+            ReleaseSecondSet();
+            _stop.Cancel();
+            foreach (TcpClient client in _clients)
+            {
+                client.Dispose();
+            }
+
+            _listener.Stop();
+        }
     }
 }

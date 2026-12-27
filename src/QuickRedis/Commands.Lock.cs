@@ -167,6 +167,13 @@ public sealed partial class QuickRedisClient
             long version = Volatile.Read(ref waiters.Version);
             while (true)
             {
+                // 版本变化分支会跳过下面的等待与检查，这里统一兜底：超时回 null，用户取消抛 OCE。
+                if (retryToken.IsCancellationRequested)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return null;
+                }
+
                 if (TryAcquireOnceSync(key, token, lockTimeout, cancellationToken))
                 {
                     return new QuickRedisLock(this, key, token, lockTimeout, refreshInterval);
@@ -241,6 +248,13 @@ public sealed partial class QuickRedisClient
             long version = Volatile.Read(ref waiters.Version);
             while (true)
             {
+                // 口径同同步面：版本变化分支也要先看等待超时/用户取消。
+                if (retryToken.IsCancellationRequested)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return null;
+                }
+
                 if (await TryAcquireOnceAsync(key, token, lockTimeout, cancellationToken))
                 {
                     return new QuickRedisLock(this, key, token, lockTimeout, refreshInterval);
